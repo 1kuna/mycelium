@@ -546,10 +546,10 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 			n.script(name, abs)
 		case info.Mode().IsRegular() && !n.files[name] && n.inputs[name] == "":
 			if n.dir != "" {
-				return "", fmt.Errorf("nothing sent. Git ignores %q. Check with git check-ignore -v -- %q", arg, arg)
+				return "", fmt.Errorf("nothing sent. %q is missing from the Git snapshot. Use --input %q to send it", arg, arg)
 			}
 			if n.production {
-				return "", fmt.Errorf("a production job needs committed source, and Git ignores %s. If it is data and not code, add --input %s", name, name)
+				return "", fmt.Errorf("a production job needs committed source, and %q is missing from the Git snapshot. For data files, use --input %q to send them", arg, arg)
 			}
 			if err := n.add(name, abs, false); err != nil {
 				return "", err
@@ -923,14 +923,10 @@ func (n *named) mentions() error {
 			if n.trackedOnly {
 				return fmt.Errorf("nothing sent. %s imports %s outside the Git snapshot. Use git add for project files or add %s", script, strings.Join(imports, ", "), add(imports))
 			}
-			return fmt.Errorf("%s imports %s, which Git ignores or lies outside the project. Nothing was sent. Add %s", script, strings.Join(imports, ", "), add(imports))
+			return fmt.Errorf("nothing sent. %s imports %s outside the Git snapshot. To send the imports, add %s", script, strings.Join(imports, ", "), add(imports))
 		}
 		if len(reads) > 0 {
-			reason := "because Git ignores them"
-			if n.trackedOnly {
-				reason = "because they are outside the Git snapshot"
-			}
-			n.notes = append(n.notes, fmt.Sprintf("%s mentions files that stay here %s. If it reads them, add %s", script, reason, add(reads)))
+			n.notes = append(n.notes, fmt.Sprintf("%s mentions files missing from the Git snapshot. If it reads them, add %s to send them", script, add(reads)))
 		}
 		if len(fixed) > 0 {
 			n.notes = append(n.notes, fmt.Sprintf("%s names %s, a path only this machine has. If it reads it, pass the path as an argument", script, strings.Join(fixed, ", ")))

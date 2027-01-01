@@ -35,10 +35,14 @@ func status(ctx context.Context, s stdio, args []string) error {
 	asJSON := f.Bool("json", false, "print the queue's status document")
 	history := f.Bool("history", false, "print full fleet status or one job's event ledger as JSON")
 	sections := f.String("sections", "", "select status sections as JSON (jobs, machines, health, alerts, work, idle, usage, storage, diagnostics)")
+	summary := f.Bool("summary", false, "print the usual human-readable status")
 	project := f.String("project", "", "print one short report of this project's retained jobs: counts, then what failed or stalled")
 	since := f.Duration("since", 0, "with --project, only jobs submitted within this long")
 	if err := parseMixed(f, args); err != nil {
 		return err
+	}
+	if *summary && (*asJSON || *history || *sections != "") {
+		return errors.New("--summary cannot be combined with --json, --history or --sections")
 	}
 	if f.NArg() > 0 && *sections != "" || f.NArg() > 1 && *history {
 		return errors.New("usage: myce status [JOB_ID...] [--json] | myce status JOB_ID --history | myce status --sections LIST")
@@ -568,7 +572,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			if f.NArg() > 1 {
 				prefix = id + "/"
 			}
-			n, err := fetchResultFiles(ctx, s.err, c, id, *outDir, prefix, 0, true)
+			n, err := fetchResultFiles(ctx, s.err, c, id, *outDir, prefix, 0, true, "")
 			if err != nil {
 				downloadErrors = append(downloadErrors, resultRecovery(id, err))
 			}
@@ -890,17 +894,21 @@ func result(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "result")
 	out := f.String("out", "", "directory for verified outputs")
 	attempt := f.Int("attempt", 0, "fetch the files a failed attempt kept")
+	project := projectCheckFlag(f)
 	if err := parseMixed(f, args); err != nil {
 		return err
 	}
 	if f.NArg() != 1 || *out == "" {
-		return errors.New("usage: myce result JOB_ID [--attempt N] --out DIR")
+		return errors.New("usage: myce result JOB_ID [--attempt N] [--project PROJECT] --out DIR")
+	}
+	if err := checkProjectFlag(f, *project); err != nil {
+		return err
 	}
 	c, err := a.client()
 	if err != nil {
 		return err
 	}
-	_, err = fetchResult(ctx, s.err, c, f.Arg(0), *out, *attempt, false)
+	_, err = fetchResultFiles(ctx, s.err, c, f.Arg(0), *out, "", *attempt, false, *project)
 	return err
 }
 
@@ -939,10 +947,10 @@ func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFil
 // KEY/NAME), or a failed attempt's kept files, verifying each file's size
 // and SHA-256 before it appears in out.
 func fetchResult(ctx context.Context, notices io.Writer, c *client.Client, id, out string, attempt int, allowEmpty bool) (int, error) {
-	return fetchResultFiles(ctx, notices, c, id, out, "", attempt, allowEmpty)
+	return fetchResultFiles(ctx, notices, c, id, out, "", attempt, allowEmpty, "")
 }
 
-func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, id, out, prefix string, attempt int, allowEmpty bool) (int, error) {
+func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, id, out, prefix string, attempt int, allowEmpty bool, project string) (int, error) {
 	failed := func(code string, err error) error {
 		var api *contract.APIError
 		if errors.As(err, &api) {
@@ -953,6 +961,9 @@ func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, 
 	j, err := c.Job(ctx, id, "")
 	if err != nil {
 		return 0, failed("", err)
+	}
+	if err := checkJobProject(j, project); err != nil {
+		return 0, err
 	}
 	if j.FilesExpired {
 		return 0, failed(contract.CodeResultExpired, errors.New("retained result files expired"))
@@ -1078,11 +1089,20 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "logs")
 	followFlag := f.Bool("follow", false, "follow until the job ends")
 	after := f.Int64("after", 0, "resume after this sequence number")
-	if err := positionals(f, args, 1, "usage: myce logs JOB_ID [--follow] [--after SEQ]"); err != nil {
+	tail := f.Int("tail", 0, "show the last N lines before following")
+	project := projectCheckFlag(f)
+	if err := positionals(f, args, 1, "usage: myce logs JOB_ID [--follow] [--after SEQ | --tail N] [--project PROJECT]"); err != nil {
 		return err
 	}
 	if *after < 0 {
 		return errors.New("logs --after must be nonnegative")
+	}
+	tailSet := isSet(f, "tail")
+	if *tail < 0 || tailSet && isSet(f, "after") {
+		return errors.New("logs --tail requires a nonnegative line count and cannot be combined with --after")
+	}
+	if err := checkProjectFlag(f, *project); err != nil {
+		return err
 	}
 	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
@@ -1091,6 +1111,9 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	}
 	j, err := c.Job(ctx, f.Arg(0), "")
 	if err != nil {
+		return err
+	}
+	if err := checkJobProject(j, *project); err != nil {
 		return err
 	}
 	showKept := func(job contract.Job) {
@@ -1110,6 +1133,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	cursor := *after
+	output := s.out
 	// The job's text comes out as it was printed. A chunk can end anywhere in
 	// a line, so only a change of attempt puts a line of ours between two.
 	shown, midLine := -1, false
@@ -1133,10 +1157,24 @@ func logs(ctx context.Context, s stdio, args []string) error {
 			text = label + text
 		}
 		shown, midLine = l.Attempt, !strings.HasSuffix(text, "\n")
-		_, err := fmt.Fprint(s.out, text)
+		_, err := fmt.Fprint(output, text)
 		return err
 	}
-	err = drainLogs(ctx, c, j.ID, &cursor, print)
+	if tailSet {
+		err := readLogTail(s.out, *tail, func(w io.Writer) error {
+			output = w
+			return drainLogs(ctx, c, j.ID, &cursor, print)
+		})
+		if err != nil {
+			return err
+		}
+		output = s.out
+		if *tail == 0 {
+			midLine = false
+		}
+	} else {
+		err = drainLogs(ctx, c, j.ID, &cursor, print)
+	}
 	if err == nil && *after == 0 {
 		err = retries.show(ctx, s.err, retryAttempt(j.Attempt, j.State))
 	}
@@ -1284,7 +1322,11 @@ func priority(ctx context.Context, s stdio, args []string) error {
 
 func resume(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "resume")
-	if err := positionals(f, args, 1, "usage: myce resume JOB_ID"); err != nil {
+	project := projectCheckFlag(f)
+	if err := positionals(f, args, 1, "usage: myce resume JOB_ID [--project PROJECT]"); err != nil {
+		return err
+	}
+	if err := checkProjectFlag(f, *project); err != nil {
 		return err
 	}
 	c, err := a.client()
@@ -1295,11 +1337,32 @@ func resume(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkJobProject(j, *project); err != nil {
+		return err
+	}
 	var raw []byte
 	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/resume"), contract.ResumeJobRequest{IfRevision: j.PauseRevision}, &raw); err != nil {
 		return err
 	}
 	return printRaw(s.out, raw)
+}
+
+func projectCheckFlag(f *flag.FlagSet) *string {
+	return f.String("project", "", "check that the job belongs to this project")
+}
+
+func checkProjectFlag(f *flag.FlagSet, project string) error {
+	if isSet(f, "project") && project == "" {
+		return errors.New("--project requires the owning project name")
+	}
+	return nil
+}
+
+func checkJobProject(j contract.Job, project string) error {
+	if project != "" && project != j.Spec.Project {
+		return fmt.Errorf("job %s belongs to project %q. Check the job ID and --project", j.ID, j.Spec.Project)
+	}
+	return nil
 }
 
 func cancel(ctx context.Context, s stdio, args []string) error {
@@ -1623,6 +1686,9 @@ func notify(ctx context.Context, s stdio, args []string) error {
 
 func file(ctx context.Context, s stdio, args []string) error {
 	const usage = "usage: myce file put [--project NAME --wheel] FILE | get --size-bytes N SHA256 DEST | holdings"
+	if showSubcommandHelp(s, args, usage) {
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New(usage)
 	}

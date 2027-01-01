@@ -381,6 +381,26 @@ func TestTrackedOnlyImportAdviceFromSubfolder(t *testing.T) {
 	}
 }
 
+func TestSubfolderInputMissingFromSnapshot(t *testing.T) {
+	root, _ := checkout(t, map[string]string{".gitignore": "data.txt\n", "sub/report.sh": "cat \"$1\"\n"})
+	writeFiles(t, root, map[string]string{"sub/data.txt": "local data\n"})
+	t.Chdir(filepath.Join(root, "sub"))
+	cmd := PortableOptions{Command: []string{"sh", "report.sh", "data.txt"}, Lock: "none", Resolve: true}
+	_, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err == nil || !strings.Contains(err.Error(), `"data.txt" is missing from the Git snapshot`) ||
+		!strings.Contains(err.Error(), `--input "data.txt"`) {
+		t.Fatalf("expected advice for an input missing from the snapshot, got %v", err)
+	}
+	cmd.Files = []string{"data.txt"}
+	sub, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Spec.Files["sub/data.txt"].SizeBytes == 0 {
+		t.Fatal("explicit input was not sent")
+	}
+}
+
 func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "scripts", "one-off")
@@ -851,7 +871,7 @@ func TestNameFiles(t *testing.T) {
 		command    []string
 		want       string
 	}{
-		{command: []string{"python", "local-only/broken.py"}, want: "Add --input local-only/helper.py"},
+		{command: []string{"python", "local-only/broken.py"}, want: "outside the Git snapshot. To send the imports, add --input local-only/helper.py"},
 		{command: []string{"python", other + "/set"}, want: "add --input " + other + "/set"},
 		{command: []string{"cat", ".env.local"}, want: "looks like a credential"},
 		{bare: []string{".env.local"}, command: []string{"true"}, want: "looks like a credential"},
@@ -860,7 +880,7 @@ func TestNameFiles(t *testing.T) {
 		{command: []string{"cat", other + "/home/prod.env"}, want: "--input prod.env="},
 		{command: []string{"cat", other + "/home/openai_api_key.txt"}, want: "credentials stay"},
 		{command: []string{"cat", other + "/home/id_rsa_work"}, want: "credentials stay"},
-		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
+		{production: true, command: []string{"python", "local-only/try.py"}, want: `"local-only/try.py" is missing from the Git snapshot`},
 		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},
 	} {
 		if _, _, err := name(tc.production, tc.inputs, tc.bare, tc.command...); err == nil || !strings.Contains(err.Error(), tc.want) {
