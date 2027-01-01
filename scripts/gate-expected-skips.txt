@@ -2,6 +2,7 @@
 any TestOperations a GPU and a Python with PyTorch
 any TestRemoveTreeMountAfterInspection an opt-in isolated mount namespace or disposable disk image
 any TestRemoveTreeMountBoundary an opt-in isolated mount namespace or disposable disk image
+any TestLandReturnedCaseAliases a disk that takes two names for one file
 darwin TestCandidate a release binary and a spare Mac
 darwin TestInstallWithoutLinuxUserManager systemd
 darwin TestRunningInstallGainsTheRestartRule systemd

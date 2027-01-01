@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -49,8 +50,10 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 	}
 	defer os.RemoveAll(tmp)
 	archives := map[string]string{}
+	recovery := map[string]string{}
 	for _, r := range jobs {
 		ref, ok := r.job.OutputRefs[author.WrittenFiles]
+		command := "myce result " + r.job.ID
 		if !ok {
 			last := 0
 			for attempt := range r.job.KeptFiles {
@@ -59,7 +62,9 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 			if ref, ok = r.job.KeptFiles[last][author.WrittenFiles]; !ok {
 				continue
 			}
+			command += fmt.Sprintf(" --attempt %d", last)
 		}
+		recovery[r.key] = command + " --out DIR"
 		file := filepath.Join(tmp, fmt.Sprintf("%d.tar", len(archives)))
 		if err := c.Get(ctx, ref, file); err != nil {
 			return "", err
@@ -69,14 +74,24 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 	if len(archives) == 0 {
 		return "", nil
 	}
+	collision := func(key string, err error) error {
+		return fmt.Errorf("%w. Use %s on a filesystem that distinguishes both names", err, recovery[key])
+	}
 	var l author.Landed
 	if out == "" {
 		if l, err = author.Land(ctx, id, archives, again); err != nil {
+			var clash *author.ReturnedArchiveCollision
+			if errors.As(err, &clash) {
+				err = collision(clash.Piece, err)
+			}
 			return "", err
 		}
 	} else {
 		for key, file := range archives {
 			names, left, err := author.Unpack(file, filepath.Join(out, key))
+			if errors.Is(err, author.ErrReturnedPathCollision) {
+				return "", collision(key, err)
+			}
 			if err != nil {
 				return "", err
 			}

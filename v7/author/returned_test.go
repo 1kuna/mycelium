@@ -24,15 +24,19 @@ func TestUnpackManyHardLinks(t *testing.T) {
 			t.Fatalf("unpacked %d files, want %d: %v", len(names), links+1, err)
 		}
 		for _, name := range names {
-			if data, err := os.ReadFile(filepath.Join(out, name)); err != nil || string(data) != "result" {
+			dest := filepath.Join(out, name)
+			if data, err := os.ReadFile(dest); err != nil || string(data) != "result" {
 				t.Fatalf("%s: %q, %v", name, data, err)
+			}
+			if info, err := os.Stat(dest); err != nil || info.Mode()&0111 == 0 {
+				t.Fatalf("%s lost executable mode: %v", name, err)
 			}
 		}
 		return
 	}
 	var data bytes.Buffer
 	tw := tar.NewWriter(&data)
-	if err := tw.WriteHeader(&tar.Header{Name: "output", Mode: 0644, Size: 6}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: "output", Mode: 0755, Size: 6}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tw.Write([]byte("result")); err != nil {
@@ -55,6 +59,121 @@ func TestUnpackManyHardLinks(t *testing.T) {
 	cmd.Env = append(os.Environ(), child+"="+archive)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestLandReturnedCaseAliases(t *testing.T) {
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "CaseProbe"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "caseprobe")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("requires a case-insensitive filesystem")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := checkout(t, map[string]string{".gitignore": ".mycelium/\n"})
+	ctx := t.Context()
+	_, sent, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	receipts := filepath.Join(".mycelium", "receipts", "fixture")
+	if err := os.MkdirAll(receipts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(receipts, "receipt.json"), receipt{JobID: "fixture", Source: sent}); err != nil {
+		t.Fatal(err)
+	}
+	command := []string{"sh", "-c", "mkdir build; printf result > build/report.txt"}
+	argv := returnFiles(command, []string{"BUILD"}, nil, []string{"BUILD/"})
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = work
+	if log, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("worker failed: %v: %s", err, log)
+	}
+	archive := filepath.Join(work, WrittenFiles)
+	got, err := Land(ctx, "fixture", map[string]string{"": archive}, true)
+	if err != nil || !slices.Equal(got.Files, []string{"BUILD/report.txt"}) {
+		t.Fatalf("landed %+v: %v", got, err)
+	}
+	if b, err := os.ReadFile("build/report.txt"); err != nil || string(b) != "result" {
+		t.Fatalf("landed content %q: %v", b, err)
+	}
+}
+
+func TestUnpackDistinctResultsWithCaseVariants(t *testing.T) {
+	var data bytes.Buffer
+	tw := tar.NewWriter(&data)
+	for _, name := range []string{"Out.txt", "out.txt", "other.txt"} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(name))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), WrittenFiles)
+	if err := os.WriteFile(archive, data.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	names, _, err := Unpack(archive, out)
+	switch {
+	case err == nil:
+		if !slices.Equal(names, []string{"Out.txt", "out.txt", "other.txt"}) {
+			t.Fatalf("unpacked %v", names)
+		}
+	case !errors.Is(err, ErrReturnedPathCollision):
+		t.Fatal(err)
+	default:
+		if !slices.Equal(names, []string{"Out.txt"}) || !strings.Contains(err.Error(), `"Out.txt" and "out.txt"`) {
+			t.Fatalf("unpacked %v: %v", names, err)
+		}
+	}
+	entries, readErr := os.ReadDir(out)
+	if readErr != nil || len(entries) != len(names) {
+		t.Fatalf("expected only published files in the output folder, got %v: %v", entries, readErr)
+	}
+	for _, name := range names {
+		contents, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil || string(contents) != name {
+			t.Fatalf("%s: %q, %v", name, contents, err)
+		}
+	}
+}
+
+func TestUnpackReplacesUnreadableDestination(t *testing.T) {
+	var data bytes.Buffer
+	tw := tar.NewWriter(&data)
+	if err := tw.WriteHeader(&tar.Header{Name: "report", Mode: 0600, Size: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), WrittenFiles)
+	if err := os.WriteFile(archive, data.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	dest := filepath.Join(out, "report")
+	if err := os.WriteFile(dest, []byte("old"), 0); err != nil {
+		t.Fatal(err)
+	}
+	names, _, err := Unpack(archive, out)
+	if err != nil || !slices.Equal(names, []string{"report"}) {
+		t.Fatalf("unpacked %v: %v", names, err)
+	}
+	if body, err := os.ReadFile(dest); err != nil || string(body) != "new" {
+		t.Fatalf("report = %q: %v", body, err)
 	}
 }
 

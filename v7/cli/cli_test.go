@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"mycelium/v7/author"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
@@ -70,6 +71,86 @@ func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	}
 	if info, err := os.Stat(dir); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Fatalf("result directory is not private: %v (%v)", info, err)
+	}
+}
+
+func TestResultFetchesDistinctOutputNames(t *testing.T) {
+	var data bytes.Buffer
+	archive := tar.NewWriter(&data)
+	names := []string{"Out.txt", "out.txt", "other.txt"}
+	for _, name := range names {
+		if err := archive.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(name))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(archive, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, failed := range []bool{false, true} {
+		test := "successful_job"
+		if failed {
+			test = "failed_job"
+		}
+		t.Run(test, func(t *testing.T) {
+			f, url := newFake(t)
+			j := contract.Job{ID: jobID}
+			if failed {
+				j.State, j.Attempt = contract.StateFailed, 2
+				j.KeptFiles = map[int]contract.FileManifest{
+					2: {author.WrittenFiles: f.put(data.String())},
+				}
+			} else {
+				succeed(f, map[string]string{author.WrittenFiles: data.String()})(&j)
+			}
+			f.add(j)
+			dir := t.TempDir()
+			probe := filepath.Join(dir, "CaseProbe")
+			if err := os.WriteFile(probe, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, probeErr := os.Stat(filepath.Join(dir, "caseprobe"))
+			if err := os.Remove(probe); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"result", j.ID, "--out", dir}
+			relative := ""
+			if failed {
+				args = append(args, "--attempt", "2")
+				relative = "kept"
+			}
+			_, diagnostic, code := runCLI(t, url, "", args...)
+			wantNames := names
+			switch {
+			case probeErr == nil:
+				if code == 0 || !strings.Contains(diagnostic, "name one file on this filesystem") {
+					t.Fatalf("result exit %d: %s", code, diagnostic)
+				}
+				wantNames = names[:1]
+				c, err := client.New(client.Config{Queue: url, Token: token})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = bringBack(t.Context(), c, j.ID, []ran{{job: j}}, t.TempDir(), true)
+				command := "myce result " + j.ID
+				if failed {
+					command += " --attempt 2"
+				}
+				if !errors.Is(err, author.ErrReturnedPathCollision) || !strings.Contains(err.Error(), command+" --out DIR") {
+					t.Fatalf("recovery command: %v", err)
+				}
+			case !errors.Is(probeErr, os.ErrNotExist) || code != 0:
+				t.Fatalf("filesystem probe: %v; result exit %d: %s", probeErr, code, diagnostic)
+			}
+			for _, name := range wantNames {
+				value, err := os.ReadFile(filepath.Join(dir, relative, name))
+				if err != nil || string(value) != name {
+					t.Fatalf("%s: %q, %v", name, value, err)
+				}
+			}
+		})
 	}
 }
 
