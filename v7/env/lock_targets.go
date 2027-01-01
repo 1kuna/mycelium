@@ -30,7 +30,10 @@ func FrozenLockTargets(s contract.Spec) []contract.ExecutionTarget {
 	case slices.Contains(files, "uv.lock"):
 		return uvLockTargets(e.Files["uv.lock"])
 	case e.Backend == "pixi":
-		return pixiManifestTargets(e.Files["pixi.toml"])
+		coverage := PixiManifestCoverage(e.Files["pixi.toml"])
+		if coverage.Complete {
+			return coverage.Targets
+		}
 	}
 	return nil
 }
@@ -57,31 +60,38 @@ func previewVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant
 	return variants, err
 }
 
+// PixiPlatformCoverage describes the native targets recognized in a manifest.
+type PixiPlatformCoverage struct {
+	Targets  []contract.ExecutionTarget
+	Named    bool
+	Complete bool // every listed platform was recognized
+}
+
+// PixiManifestCoverage reads a workspace's platform coverage from its manifest.
 // A Pixi lock may omit platforms with no dependencies. Read the workspace's
 // explicit platform list, including the native platform of a named entry.
-func pixiManifestTargets(data []byte) []contract.ExecutionTarget {
+func PixiManifestCoverage(data []byte) PixiPlatformCoverage {
 	type workspace struct{ Platforms []any }
 	var manifest struct{ Workspace, Project *workspace }
 	if toml.Unmarshal(data, &manifest) != nil || (manifest.Workspace == nil) == (manifest.Project == nil) {
-		return nil
+		return PixiPlatformCoverage{}
 	}
 	w := manifest.Workspace
 	if w == nil {
 		w = manifest.Project
 	}
-	var targets []contract.ExecutionTarget
+	coverage := PixiPlatformCoverage{Complete: true}
 	for _, entry := range w.Platforms {
 		name, _ := entry.(string)
 		if named, ok := entry.(map[string]any); ok {
+			coverage.Named = true
 			name, _ = named["platform"].(string)
 		}
 		t, ok := pixiNodeTargets[name]
-		if !ok {
-			return nil
-		}
-		if !slices.Contains(targets, t) {
-			targets = append(targets, t)
+		coverage.Complete = coverage.Complete && ok
+		if ok && !slices.Contains(coverage.Targets, t) {
+			coverage.Targets = append(coverage.Targets, t)
 		}
 	}
-	return targets
+	return coverage
 }

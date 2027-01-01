@@ -319,8 +319,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
+	// Plain production has no extension parity gate. Keep the explicit OS
+	// requirement for named manifests that did not previously supply targets.
+	if production && cmd.OS == "" && suite.namedPlatforms {
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: "+productionTargets)
+	}
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
+	if cmd.OS == "" && len(suite.targets) != 0 {
+		e.RequirementReasons = map[string]string{"target": "Mycelium inferred these targets from the Pixi tool environment"}
 	}
 	if err := e.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())

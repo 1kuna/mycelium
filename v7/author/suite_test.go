@@ -710,6 +710,59 @@ func TestSuiteTools(t *testing.T) {
 	}
 }
 
+func TestPortableNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64', macos = '13.3'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
+	if !slices.Equal(sub.Spec.Targets, want) || !strings.Contains(sub.Spec.RequirementReasons["target"], "Mycelium inferred") {
+		t.Fatalf("targets: %+v, reasons: %v", sub.Spec.Targets, sub.Spec.RequirementReasons)
+	}
+	opts.OS = "linux"
+	sub, _, err = Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil || !slices.Equal(sub.Spec.Targets, want[:1]) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("legacy OS selection: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+}
+
+func TestPlainProductionNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	class := "production"
+	overrides := contract.Overrides{Class: &class}
+	if _, _, err := Portable(t.Context(), opts, overrides); err == nil || !strings.Contains(err.Error(), productionTargets) {
+		t.Fatalf("expected plain production without explicit targets to be refused, got %v", err)
+	}
+	opts.OS = "linux"
+	sub, _, err := Portable(t.Context(), opts, overrides)
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("plain production targets: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+
+	root, _ = checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', 'win-64', 'linux-ppc64le']\n",
+		"pixi.lock": "version: 7\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts.OS = ""
+	sub, _, err = Portable(t.Context(), opts, overrides)
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) {
+		t.Fatalf("plain production with string platforms: %+v, error: %v", sub.Spec.Targets, err)
+	}
+}
+
 // A settings file stops a job only when it holds a secret. The tests' secrets
 // are made up.
 func TestSecretSetting(t *testing.T) {
