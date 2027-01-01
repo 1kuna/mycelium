@@ -32,7 +32,8 @@ minutes of steady check-ins you get one back message. Machines lost together
 share a message. Queue downtime does not count. For longer planned restarts
 and upgrades use `myce host off HOST --reason maintenance` beforehand and
 `myce host on HOST` afterwards. Replace `HOST` with the machine’s `id` under
-`hyphas` in `myce status --json`. Active host holds also suppress alerts.
+`hyphas` in `myce status --json`. An active host hold
+suppresses alerts unless `--only` still lets some work run there.
 
 ## Receiver contract
 

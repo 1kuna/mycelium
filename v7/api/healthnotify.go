@@ -145,7 +145,9 @@ func (s *notices) observe(v contract.View, steady map[string]time.Time) {
 	seen := map[string]bool{}
 	for _, m := range v.Machines {
 		current[m.ID] = m
-		if m.Off == "" && len(m.Holds) == 0 && (!m.LastSeen.IsZero() || s.Seen[m.ID]) {
+		// A hold that still lets some work run is no planned downtime.
+		held := slices.ContainsFunc(m.Holds, func(h contract.HostHold) bool { return len(h.Only) == 0 })
+		if m.Off == "" && !held && (!m.LastSeen.IsZero() || s.Seen[m.ID]) {
 			seen[m.ID] = true
 		}
 	}

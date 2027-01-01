@@ -68,7 +68,7 @@ func TestMachineAlertWindows(t *testing.T) {
 		{ID: "second", LastSeen: t0.Add(4 * time.Second), Silent: true},
 		{ID: "new", Silent: true},
 		{ID: "off", LastSeen: t0, Silent: true, Off: "maintenance"},
-		{ID: "held", LastSeen: t0, Silent: true, Holds: contract.HostHolds{{Reason: "update"}}},
+		{ID: "held", LastSeen: t0, Silent: true, Holds: contract.HostHolds{{Reason: "trial", Only: []string{"*/test"}}, {Reason: "update"}}},
 	}}
 	check := func(at time.Duration, want int) {
 		t.Helper()
@@ -104,6 +104,16 @@ func TestMachineAlertWindows(t *testing.T) {
 	check(12*time.Minute, 1)
 	if n := s.Pending[0]; n.Kind != "back" || n.OutageID != down.OutageID || n.DeliveryID == down.DeliveryID {
 		t.Fatal(n)
+	}
+}
+
+func TestMachineAlertDuringPartialHold(t *testing.T) {
+	var s notices
+	s.observe(contract.View{At: t0.Add(6 * time.Minute), OpenedAt: t0.Add(-time.Hour), Machines: []contract.MachineView{
+		{ID: "partial", LastSeen: t0, Silent: true, Holds: contract.HostHolds{{Reason: "trial", Only: []string{"*/test"}, BlockProduction: true}}},
+	}}, map[string]time.Time{})
+	if len(s.Pending) != 1 || s.Pending[0].Kind != "down" {
+		t.Fatalf("a machine that still takes some work went down unreported: %+v", s.Pending)
 	}
 }
 
