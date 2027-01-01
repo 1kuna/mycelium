@@ -591,7 +591,8 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	// Without protected work, unused grants only govern admission.
 	// Beside protected work, leave room for every job to grow into its grant.
 	ram := s.Pools[i]
-	headroom := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
+	physical := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
+	headroom := physical
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
 	var held, reckoned uint64
 	for _, p := range w.preparations {
@@ -612,9 +613,11 @@ func (w *worker) checkPreparations(s contract.Sample) {
 			headroom = min(headroom, room.RAM(&mv, now))
 		}
 	}
-	// A build alone can use RAM all the way to the reserve. With other
-	// work present, start giving it back before an impending shortage.
-	soon := !s.MemoryStale && headroom > 0 && (running > 1 || hasJobs) && float64(headroom) <= w.ramFalls*yieldTime.Seconds()
+	// Forecast how much to free among several builds. For a lone build
+	// beside running jobs, forecast only from the physical reading.
+	fall := w.ramFalls * yieldTime.Seconds()
+	soon := !s.MemoryStale && headroom > 0 &&
+		(running > 1 && float64(headroom) <= fall || hasJobs && float64(physical) <= fall)
 	if headroom > 0 && !soon {
 		w.ramYield = time.Time{}
 		return
