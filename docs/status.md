@@ -138,6 +138,13 @@ percent. `stall` means a running job has shown no sign of work for far longer
 than finished runs of the same project and name took. The job keeps running.
 Before the command starts, `reason` says what it is setting up and for how long.
 
+Write progress by atomically replacing the file named by `MYCE_PROGRESS_FILE`.
+For example:
+
+```json
+{"stage_index": 1, "stage_count": 2, "completed": 10, "total": 100, "unit": "records"}
+```
+
 ### Stalled or slow
 
 Check `myce logs JOB_ID` and the CPU, disk and progress fields. The stall

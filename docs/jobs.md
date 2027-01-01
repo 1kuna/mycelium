@@ -7,6 +7,16 @@ Python imports can go along. With no local files, the command runs in an empty d
 For reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
+An ordinary checkout run can include files the command names even when Git
+ignores them. Named files outside the checkout are staged in the project root
+and their arguments are rewritten. To send a file a script opens indirectly,
+use `--input PATH` or `--input DEST=PATH`. See [tracked-only rules](adapter.md#send-only-tracked-files)
+for stricter snapshots. Production entries need committed source.
+
+The original Git history and refs stay on the caller. If test selection
+compares with a ref such as `origin/main`, select the tests in the checkout
+and send the resulting test command.
+
 ## One-line commands
 
 ```sh
@@ -18,6 +28,9 @@ myce run -- python try.py --seed {} --out out/{}.json ::: 1 2 3
 
 The last line runs the command once per value. Local files the command names
 are sent with it, and the files it writes come back.
+Without `{}`, each value goes at the end of the command. A quoted value can
+stand for several arguments when it replaces a standalone `{}` and does
+not name a local file. Trials share an upload and can run independently.
 
 Inside a checkout, `--portable=false` runs a quick check in an empty directory,
 as in the first line. Without it the command sends the whole project first.
@@ -354,6 +367,20 @@ interruption and 5 for a hold you need to fix or when only
 [stalled jobs](status.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
+
+Use `--summary` for totals across jobs. Use `--out DIR` to fetch verified
+outputs from successful jobs in the batch. One job writes into `DIR`; a batch
+uses `DIR/JOB_ID/`, with another level for piece keys on a fan-out.
+Use a [completion receiver](adapter.md#completion-notification) when a
+separate orchestrator needs one wake per finished parent.
+
+A command ended by a signal has no command exit code. The reason names its
+signal. Private or production failures report the cause and any exit code
+without a log excerpt. Use `myce logs JOB_ID` if logs were retained.
+Running attempts retain up to 256 MiB of recent output, with notices for
+truncated output or capture gaps. Retrieve published failure files with
+[`myce result JOB_ID --attempt N --out DIR`](files.md#keep-files-from-a-failed-attempt).
+After fixing a command failure, use a fresh key to run it again.
 
 ## Containers
 

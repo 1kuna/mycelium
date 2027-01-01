@@ -64,6 +64,20 @@ Without an environment, the command uses the worker's installed tools; list
 them in `needs.tools`. Mycelium supplies
 `uv`, `uvx`, `node`, `npm` and `npx` when an entry names them.
 
+### Tools for a command
+
+For a plain command, Mycelium can infer tools from the command and shell scripts
+it sees. If it misses a tool called indirectly, add it explicitly:
+
+```sh
+myce run --needs '{tools: [rg, zstd]}' -- ./scripts/package.sh
+```
+
+Put all the requirements in one `--needs`; a later one replaces an earlier one.
+Use `--lock none` to require tools installed on the worker. Preview with
+`myce run --resolve` and the same options and arguments. For a saved entry,
+declare the tools under `needs.tools`.
+
 ### Use a Pixi lock in a subdirectory
 
 Create `.mycelium/` in the project root and generate `env/pixi.lock` beside

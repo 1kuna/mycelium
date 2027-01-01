@@ -120,7 +120,7 @@ advanced:
 Each path is one regular file in the work folder. Missing files are optional.
 If a declared path cannot be read, reaches a symlink or folder, or cannot
 be uploaded, the failure names that path and explains why. Fetch published
-reports with `myce result JOB_ID --attempt N --out DIR`. The job stays failed
+reports under `DIR/kept/` with `myce result JOB_ID --attempt N --out DIR`. The job stays failed
 with its original exit code. `format` is optional and recorded with the file.
 
 ### Moving extensions and stages off NAS paths
