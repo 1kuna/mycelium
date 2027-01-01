@@ -176,6 +176,33 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 	})
 }
 
+func TestStaleEnvironmentRechecksBorrowerBeforeReplacing(t *testing.T) {
+	ctx := t.Context()
+	cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+	recipe := contract.EnvironmentRecipe{Key: "shared"}
+	dir := cache.envDir(recipe.Key)
+	mustWrite(t, filepath.Join(dir, markerFile), []byte(`{"key":"shared","backend":"pixi"}`), 0600)
+	file := filepath.Join(dir, "old-tool")
+	mustWrite(t, file, []byte("old"), 0600)
+	defer cache.lockKey(recipe.Key)()
+	cache.hold(recipe.Key)
+	defer cache.Release(recipe.Key)
+	if err := cache.waitToReplace(ctx, recipe.Key); err != nil {
+		t.Fatal(err)
+	}
+	if !cache.Hold(recipe.Key) {
+		t.Fatal("late renewal could not acquire the published environment")
+	}
+	defer cache.Release(recipe.Key)
+	_, err := cache.build(ctx, recipe, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1}, io.Discard, nil)
+	if err == nil || !strings.Contains(err.Error(), "is in use") {
+		t.Fatalf("build must yield to the late renewal: %v", err)
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "old" {
+		t.Fatalf("late renewal lost its published file: %q, %v", b, err)
+	}
+}
+
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")

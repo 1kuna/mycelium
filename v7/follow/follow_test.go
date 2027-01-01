@@ -26,6 +26,7 @@ import (
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	cachefiles "mycelium/v7/files"
 )
 
 func write(t *testing.T, p, s string) {
@@ -61,7 +62,7 @@ func serveFor(ctx context.Context, l Lend, loanDuration time.Duration) *Donor {
 		}
 		return nil
 	}
-	go func() { _ = serveWithLoanDuration(ctx, l, loanDuration) }()
+	startLending(ctx, l, loanDuration)
 	b := <-told
 	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
 	return Open(b)
@@ -464,7 +465,20 @@ func TestARestartedDonorKeepsItsLoans(t *testing.T) {
 		t.Fatalf("%v, %v, %d uses", err, l.Ents, envs.uses())
 	}
 	giveBack(d.of(nil), loans)
+	envs.mu.Lock()
 	envs.gone = true
+	envs.mu.Unlock()
+	lostLoan := make(chan error, 1)
+	go d.keep(t.Context(), func(err error) { lostLoan <- err })
+	select {
+	case err := <-lostLoan:
+		var known *contract.CauseError
+		if !errors.As(err, &known) || known.Cause.Code != "donor_lost" {
+			t.Fatalf("failed renewal should end the running borrower: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("running borrower did not learn that its loan was gone")
+	}
 	s := newShelf(t.Context(), d, Plan{Cache: t.TempDir()})
 	var lost error
 	s.lost = func(err error) { lost = err }
@@ -474,6 +488,147 @@ func TestARestartedDonorKeepsItsLoans(t *testing.T) {
 	}
 	if err := fetch(t.Context(), d, Plan{Kind: "k", Roots: []string{root}, Dir: t.TempDir(), Cache: t.TempDir(), Known: t.TempDir() + "/known"}); err == nil {
 		t.Error("an environment that is gone was brought")
+	}
+}
+
+// The borrower stays alive while the donor restarts and cannot discover its
+// new route until the donor's report reaches the queue.
+func TestLiveBorrowerRenewsAfterSlowDonorStartup(t *testing.T) {
+	const lifetime = time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, state := filepath.Join(root, "environments"), filepath.Join(root, "donor")
+	recipe := func(name string) contract.EnvironmentRecipe {
+		return contract.EnvironmentRecipe{Binary: name, Files: map[string][]byte{"extension/" + name: []byte(name)}}
+	}
+	prepare := func(d *Donor, name string) prepared {
+		t.Helper()
+		var p prepared
+		err := d.call(ctx, routePrepare, prepareAsk{Recipe: recipe(name)}, &p)
+		if err != nil || p.Err != "" || p.Loan == "" {
+			t.Fatalf("prepare %s: %v, %q", name, err, p.Err)
+		}
+		return p
+	}
+	open := []string{tree}
+	before := env.New(tree, nil, nil).(*env.Cache)
+	oldCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	oldBody := make(chan contract.Body, 1)
+	old := startLending(oldCtx, Lend{State: state, Open: open, Envs: before,
+		Report: func(_ context.Context, b contract.Body) error {
+			select {
+			case oldBody <- b:
+			default:
+			}
+			return nil
+		}}, unsaid)
+	donorAt := func(b contract.Body) *Donor {
+		b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
+		return Open(b)
+	}
+	var first *Donor
+	select {
+	case b := <-oldBody:
+		first = donorAt(b)
+	case err := <-old:
+		t.Fatalf("first donor failed: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	only, shared := prepare(first, "borrowed"), prepare(first, "shared")
+	loans := []Loan{{only.Loan, only.Key}, {shared.Loan, shared.Key}}
+	stop()
+	if err := <-old; err != nil {
+		t.Fatal(err)
+	}
+
+	sweep := cachefiles.NewSweeper(0)
+	after := env.New(tree, sweep, nil).(*env.Cache)
+	local, err := after.Prepare(ctx, contract.EnvRequest{Recipe: recipe("shared")})
+	if err != nil || local.Key != shared.Key {
+		t.Fatalf("prepare local reader: %q, %v", local.Key, err)
+	}
+	idle, err := after.Prepare(ctx, contract.EnvRequest{Recipe: recipe("idle")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after.Release(idle.HeldKeys...)
+
+	reporting, announced := make(chan struct{}), make(chan contract.Body, 1)
+	allowReport := make(chan struct{})
+	var once sync.Once
+	done := startLending(ctx, Lend{State: state, Open: open, Envs: after,
+		Report: func(ctx context.Context, b contract.Body) error {
+			once.Do(func() { close(reporting) })
+			select {
+			case <-allowReport:
+				select {
+				case announced <- b:
+				default:
+				}
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}, lifetime)
+	defer func() { cancel(); <-done }()
+	select {
+	case <-reporting:
+	case <-ctx.Done():
+		t.Fatal("server startup waited on its blocked announcement")
+	}
+	time.Sleep(2 * lifetime)
+	trim := func() {
+		t.Helper()
+		if err := sweep.Trim(ctx, tree, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(dir, name string) {
+		t.Helper()
+		if b, err := os.ReadFile(filepath.Join(dir, "bin", name)); err != nil || string(b) != name {
+			t.Fatalf("lost %s: %q, %v", name, b, err)
+		}
+	}
+	trim()
+	read(only.Dir, "borrowed")
+	close(allowReport)
+	borrower := donorAt(<-announced).of(loans)
+	if err := borrower.renew(ctx, loans); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		trim()
+		if _, err := os.Stat(idle.Dir); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("startup protection did not clear")
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	for _, p := range []prepared{only, shared} {
+		var listing body.Listing
+		if err := borrower.call(ctx, routeList, filepath.Join(p.Dir, "bin"), &listing); err != nil || len(listing.Ents) != 1 {
+			t.Fatalf("borrower cannot read renewed environment: %+v, %v", listing.Ents, err)
+		}
+	}
+	giveBack(borrower.of(nil), loans)
+	trim()
+	read(shared.Dir, "shared")
+	if _, err := os.Stat(only.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("returned environment was not reclaimable: %v", err)
+	}
+	after.Release(local.HeldKeys...)
+	trim()
+	if _, err := os.Stat(shared.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("environment survived its last reader: %v", err)
 	}
 }
 
