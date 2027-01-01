@@ -758,7 +758,9 @@ func unavailableJobTool(detail string) string {
 func resultRecovery(id string, err error) string {
 	next := "retry myce result " + id + " --out DIR"
 	var result *resultError
-	if errors.As(err, &result) && result.code == contract.CodeResultExpired {
+	if errors.Is(err, author.ErrReturnedPathCollision) {
+		next = "use myce result " + id + " --out DIR on a filesystem that distinguishes both names"
+	} else if errors.As(err, &result) && result.code == contract.CodeResultExpired {
 		next = "look for an earlier download or rerun the job with a new key"
 	}
 	return fmt.Sprintf("%s output retrieval: %s; next: %s", id, oneLine(err.Error()), next)
