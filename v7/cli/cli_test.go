@@ -3586,6 +3586,53 @@ func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	}
 }
 
+func TestPortableSourceEditKeepsAcknowledgedReceipt(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	original, err := os.ReadFile("job.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "--id-only", "--lock", "none", "--key", "fixed-source", "--", "cat", "job.yaml"}
+	first, diagnostic, code := runCLI(t, url, "", args...)
+	if code != 0 || strings.TrimSpace(first) != jobID {
+		t.Fatalf("original exit %d: %s %s", code, first, diagnostic)
+	}
+	path := onlyReceipt(t)
+	for _, commit := range []bool{false, true} {
+		accepted, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("job.yaml", []byte("changed source\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			commitProject(t, ".")
+		}
+		requests := len(f.requests)
+		out, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 65 || out != "" || !strings.Contains(diagnostic, "submission_key_conflict") ||
+			!strings.Contains(diagnostic, "myce wait "+jobID) || slices.Contains(f.requests[requests:], "POST /api/jobs") {
+			t.Errorf("source changed (committed=%t): exit %d, %s %s, %d new requests", commit, code, out, diagnostic, len(f.requests)-requests)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, accepted) {
+			t.Errorf("source changed (committed=%t): acknowledged receipt was replaced (%v)", commit, err)
+		}
+		if commit {
+			if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
+				t.Fatalf("restore original commit: %v %s", err, out)
+			}
+		} else if err := os.WriteFile("job.yaml", original, 0644); err != nil {
+			t.Fatal(err)
+		}
+		out, diagnostic, code = runCLI(t, url, "", args...)
+		if code != 0 || out != first || len(f.jobs) != 1 {
+			t.Fatalf("original source restored: exit %d, %s %s, jobs %d", code, out, diagnostic, len(f.jobs))
+		}
+	}
+}
+
 func TestEntryRunInterruptedUploadRetainsSource(t *testing.T) {
 	f, url := newFake(t)
 	t.Chdir(project(t))
@@ -4567,52 +4614,5 @@ func TestProjectRetryMovesLocalPaths(t *testing.T) {
 	}
 	if line := retry("--", "./make"); !strings.Contains(line, "-- "+root+"/make") {
 		t.Error(line)
-	}
-}
-
-func TestPortableSourceEditKeepsAcknowledgedReceipt(t *testing.T) {
-	t.Chdir(project(t))
-	f, url := newFake(t)
-	original, err := os.ReadFile("job.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := []string{"run", "--id-only", "--lock", "none", "--key", "fixed-source", "--", "cat", "job.yaml"}
-	first, diagnostic, code := runCLI(t, url, "", args...)
-	if code != 0 || strings.TrimSpace(first) != jobID {
-		t.Fatalf("original exit %d: %s %s", code, first, diagnostic)
-	}
-	path := onlyReceipt(t)
-	for _, commit := range []bool{false, true} {
-		accepted, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile("job.yaml", []byte("changed source\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if commit {
-			commitProject(t, ".")
-		}
-		requests := len(f.requests)
-		out, diagnostic, code := runCLI(t, url, "", args...)
-		if code != 65 || out != "" || !strings.Contains(diagnostic, "submission_key_conflict") ||
-			!strings.Contains(diagnostic, "myce wait "+jobID) || slices.Contains(f.requests[requests:], "POST /api/jobs") {
-			t.Errorf("source changed (committed=%t): exit %d, %s %s, %d new requests", commit, code, out, diagnostic, len(f.requests)-requests)
-		}
-		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, accepted) {
-			t.Errorf("source changed (committed=%t): acknowledged receipt was replaced (%v)", commit, err)
-		}
-		if commit {
-			if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
-				t.Fatalf("restore original commit: %v %s", err, out)
-			}
-		} else if err := os.WriteFile("job.yaml", original, 0644); err != nil {
-			t.Fatal(err)
-		}
-		out, diagnostic, code = runCLI(t, url, "", args...)
-		if code != 0 || out != first || len(f.jobs) != 1 {
-			t.Fatalf("original source restored: exit %d, %s %s, jobs %d", code, out, diagnostic, len(f.jobs))
-		}
 	}
 }
