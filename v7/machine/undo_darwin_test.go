@@ -252,7 +252,7 @@ func TestDiscardLegacySoundBackupWithoutARecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := discardSoundBackup(path, &out); err != nil {
+	if err := missingUndoRecord(func() (string, error) { return "", nil }, path, &out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
@@ -260,5 +260,21 @@ func TestDiscardLegacySoundBackupWithoutARecord(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "removed its backup") {
 		t.Fatalf("missing notice: %q", out.String())
+	}
+}
+
+func TestUndoWithoutRecordRefusesAutomaticLogin(t *testing.T) {
+	backup := filepath.Join(t.TempDir(), "sound.json")
+	if err := os.WriteFile(backup, []byte("legacy backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := missingUndoRecord(func() (string, error) { return "test-account", nil }, backup, io.Discard)
+	for _, want := range []string{"no dedication record", "automatic login is still on", "turn off automatic login", "restore the dedication record from backup"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("undo error %v is missing %q", err, want)
+		}
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatalf("undo changed the backup: %v", err)
 	}
 }

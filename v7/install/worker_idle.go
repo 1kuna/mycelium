@@ -70,7 +70,7 @@ func (s Setup) checkInstallIdle(ctx context.Context, foreground bool) error {
 	} else if err != nil {
 		return err
 	}
-	return installProbe.executableIdle(ctx, s.Layout, "exe")
+	return installProbe.executableIdle(ctx, s.Layout, "exe", strconv.Itoa(os.Getuid()))
 }
 
 var installProbe = workerProbe{
@@ -142,7 +142,7 @@ func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string)
 			return err
 		}
 	}
-	return p.executableIdle(ctx, l, "exe")
+	return p.executableIdle(ctx, l, "exe", strconv.Itoa(os.Getuid()))
 }
 
 // probeJobsIdle leaves out the holder, which outlives every job.
@@ -183,7 +183,11 @@ func probeCgroupIdle(path string) error {
 }
 
 func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
-	out, err := p.output(ctx, "/bin/launchctl", "list")
+	return p.macJobsIdle(ctx, l, strconv.Itoa(os.Getuid()), "list")
+}
+
+func (p workerProbe) macJobsIdle(ctx context.Context, l Layout, uid string, launchArgs ...string) error {
+	out, err := p.output(ctx, "/bin/launchctl", launchArgs...)
 	if err != nil {
 		return err
 	}
@@ -194,15 +198,15 @@ func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
 			return errWorkerBusy
 		}
 	}
-	return p.macProcessesIdle(ctx, l)
+	return p.macProcessesIdle(ctx, l, uid)
 }
 
 func (s Setup) checkMacWorkerProcessesIdle(ctx context.Context) error {
-	return installProbe.macProcessesIdle(ctx, s.Layout)
+	return installProbe.macProcessesIdle(ctx, s.Layout, strconv.Itoa(os.Getuid()))
 }
 
-func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout) error {
-	if err := p.executableIdle(ctx, l, "comm"); err != nil {
+func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout, uid string) error {
+	if err := p.executableIdle(ctx, l, "comm", uid); err != nil {
 		return err
 	}
 	// A supervisor that already exited can still have live descendants.
@@ -216,8 +220,8 @@ func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout) error {
 
 // The installed executable is also every other role on the machine and its
 // CLI. Only a worker or an attempt's supervisor makes the worker busy.
-func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string) error {
-	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,"+column+"=")
+func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid string) error {
+	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", uid, "-o", "pid=,"+column+"=")
 	if err != nil {
 		return err
 	}
@@ -255,8 +259,12 @@ func (l Layout) requireMacWorkerOwner(uid, euid int) error {
 // A retry may find the service already unloaded. Check the same explicit
 // target bootout uses, then verify its GUI domain is accessible.
 func (l Layout) macServiceUnloaded(ctx context.Context) (unloaded, noSession bool) {
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_, err := installProbe.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium."+l.Role)
+	return installProbe.macServiceUnloaded(ctx, l.Role, strconv.Itoa(os.Getuid()))
+}
+
+func (p workerProbe) macServiceUnloaded(ctx context.Context, role, uid string) (unloaded, noSession bool) {
+	domain := "gui/" + uid
+	_, err := p.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium."+role)
 	const (
 		domainNotFound  = 112
 		serviceNotFound = 113
@@ -265,7 +273,7 @@ func (l Layout) macServiceUnloaded(ctx context.Context) (unloaded, noSession boo
 	if !errors.As(err, &serviceExit) {
 		return false, false
 	}
-	_, err = installProbe.output(ctx, "/bin/launchctl", "print", domain)
+	_, err = p.output(ctx, "/bin/launchctl", "print", domain)
 	var domainExit interface{ ExitCode() int }
 	return serviceExit.ExitCode() == serviceNotFound && err == nil,
 		(serviceExit.ExitCode() == domainNotFound || serviceExit.ExitCode() == serviceNotFound) &&

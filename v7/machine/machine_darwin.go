@@ -121,7 +121,7 @@ func ReadStatus() (Status, error) {
 }
 
 // Run handles the hidden privileged commands.
-func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error {
+func Run(args []string, stdin io.Reader, stdout io.Writer, version string, checkStopped func(context.Context, string) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	if len(args) != 1 {
@@ -144,7 +144,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	lock, err := lockDedication(ctx, lockPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && args[0] == "release" {
-			return errors.New("this Mac has no dedication record")
+			return missingUndoRecord(func() (string, error) { return readPreference(ctx, loginWindow, "autoLoginUser") }, soundPath, stdout)
 		}
 		return err
 	}
@@ -162,7 +162,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	if err != nil {
 		if args[0] == "release" {
 			if errors.Is(err, os.ErrNotExist) {
-				return discardSoundBackup(soundPath, stdout)
+				return missingUndoRecord(func() (string, error) { return readPreference(ctx, loginWindow, "autoLoginUser") }, soundPath, stdout)
 			}
 			return undoRecordError(err)
 		}
@@ -206,6 +206,12 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 		return m.restart(ctx)
 	case "release":
 		if err := CheckWorkerBuild(m.Binary, false); err != nil {
+			return err
+		}
+		if otherWork(ctx) {
+			return errors.New("wait until the GitHub Actions job finishes before ending dedication")
+		}
+		if err := checkStopped(ctx, m.User); err != nil {
 			return err
 		}
 		return m.release(ctx, stdout)

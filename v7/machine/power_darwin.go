@@ -19,16 +19,6 @@ func (s powerSetting) applyTo(ctx context.Context, source string) error {
 	return err
 }
 
-func powerValues(custom string) map[string]string {
-	values := map[string]string{}
-	for _, line := range strings.Split(custom, "\n") {
-		if f := strings.Fields(line); len(f) == 2 {
-			values[f[0]] = f[1]
-		}
-	}
-	return values
-}
-
 func startupTarget(capabilities string) string {
 	if slices.Contains(strings.Fields(capabilities), startOnConnect) {
 		return startOnConnect
@@ -54,6 +44,10 @@ func readPower(ctx context.Context) (map[string]map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parsePower(out)
+}
+
+func parsePower(out string) (map[string]map[string]string, error) {
 	profiles := map[string]map[string]string{}
 	var profile string
 	for _, line := range strings.Split(out, "\n") {

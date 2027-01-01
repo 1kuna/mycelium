@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"mycelium/v7/localfs"
 )
@@ -252,27 +251,15 @@ func undoRecordError(err error) error {
 	return fmt.Errorf("cannot read the dedication record: %w; keep this Mac off for jobs, turn off automatic login and require a password in System Settings, then restore the dedication record from backup and retry undo", err)
 }
 
-func (m *mac) requireDrained(ctx context.Context) error {
-	if otherWork(ctx) {
-		return errors.New("wait until the GitHub Actions job finishes before ending dedication")
-	}
-	if m.Host == "" {
-		if err := m.readInstalledHost(); errors.Is(err, os.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	st, err := m.lending(ctx, "status")
+func missingUndoRecord(readLogin func() (string, error), backup string, out io.Writer) error {
+	user, err := readLogin()
 	if err != nil {
-		return err
+		return undoRecordError(fmt.Errorf("no dedication record and could not check automatic login: %w", err))
 	}
-	if st.Off == "" || !st.Quiescent {
-		return errors.New("turn this Mac off and wait for its jobs: myce host off --wait --reason \"Ending dedication\" " + m.Host)
+	if user != "" {
+		return undoRecordError(errors.New("no dedication record and automatic login is still on"))
 	}
-	return nil
+	return discardSoundBackup(backup, out)
 }
 
 func removeIfPresent(path string) error {
@@ -283,9 +270,6 @@ func removeIfPresent(path string) error {
 }
 
 func (m *mac) release(ctx context.Context, stdout io.Writer) error {
-	if err := m.requireDrained(ctx); err != nil {
-		return err
-	}
 	if err := stopHelper(ctx); err != nil {
 		return err
 	}
@@ -408,7 +392,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 	fmt.Fprintln(stdout, "Mac dedication ended. Remote Login and Screen Sharing stay on.")
 	if m.Host != "" {
-		fmt.Fprintln(stdout, "To take work again, run: myce host on "+m.Host)
+		fmt.Fprintf(stdout, "To take work again, run as the worker account:\n  launchctl bootstrap gui/$(id -u) \"$HOME/Library/LaunchAgents/local.mycelium.worker.plist\"\n  myce host on %s\n", m.Host)
 	}
 	return nil
 }

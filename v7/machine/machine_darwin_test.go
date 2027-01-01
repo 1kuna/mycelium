@@ -119,7 +119,11 @@ func TestPowerChanges(t *testing.T) {
 		{"repair only drift", both, "AC Power:\n womp 0\n sleep 10\n displaysleep 0\n autorestartatconnect 1\n", []powerSetting{{"sleep", "0"}, {"womp", "1"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := powerChanges(tt.capabilities, powerValues(tt.custom)); !slices.Equal(got, tt.want) {
+			profiles, err := parsePower(tt.custom)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := powerChanges(tt.capabilities, profiles["-c"]); !slices.Equal(got, tt.want) {
 				t.Errorf("changes = %v, want %v", got, tt.want)
 			}
 		})

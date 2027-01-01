@@ -1,18 +1,22 @@
 #!/bin/bash
 # Run from the signed-in admin account on a disposable, already joined Mac.
 # Use a signed build of this branch, an isolated queue and the locked job pool.
-# Start with FileVault off. Keep the Mac held until you inspect the results.
+# Start with FileVault off and leave the worker stopped until you inspect the results.
 set -euo pipefail
-[[ $(uname -s) == Darwin && $# == 1 ]] || {
-  printf '%s\n' 'Usage on macOS: bash scripts/check-mac-dedication.sh WORKER_ID' >&2
+[[ $(uname -s) == Darwin && $# == 0 ]] || {
+  printf '%s\n' 'Usage on macOS: bash scripts/check-mac-dedication.sh' >&2
   exit 2
 }
 umask 077
-report=$(mktemp -d "${TMPDIR:-/tmp}/myce-dedication.XXXXXX")
 support='/Library/Application Support/Mycelium'
 worker="$HOME/.local/share/mycelium/worker/myce"
 [[ -x "$worker" ]] || { printf '%s\n' 'Install and join the disposable worker first.' >&2; exit 2; }
-printf 'Private snapshots will be saved in %s\n' "$report"
+printf '%s\n' 'Remote Login, Screen Sharing, and Xcode license acceptance can remain changed after undo.'
+worker_id=$(/usr/bin/plutil -extract host raw -o - "${worker%/*}/config.json")
+if ! "$worker" host status "$worker_id" --wait --timeout 1s >/dev/null || /usr/bin/pgrep -x Runner.Worker >/dev/null; then
+  printf '%s\n' 'Wait for the Mac to report that its jobs have finished, then try again.' >&2
+  exit 2
+fi
 sudo -v
 if sudo test -e "$support/dedicated.json"; then
   printf '%s\n' 'Use a Mac with no dedication or pending undo.' >&2
@@ -23,10 +27,16 @@ if [[ $(sudo /usr/bin/fdesetup isactive) != false ]]; then
   exit 2
 fi
 
+report=$(mktemp -d "${TMPDIR:-/tmp}/myce-dedication.XXXXXX")
+printf 'Private snapshots will be saved in %s\n' "$report"
+worker_service="gui/$(id -u)/local.mycelium.worker"
+helper_service=system/local.mycelium.machine
+
 recover() {
   local status=$?
   if (( status != 0 )); then
-    printf '\nStopped. Leave the worker held. From the matching worker build, run myce dedicate --undo if setup started.\n' >&2
+    printf '\nIf setup started, wait for jobs to finish, then stop the helper and the worker before retrying undo.\n' >&2
+    printf '  sudo launchctl bootout %s\n  launchctl bootout %s\n  myce dedicate --undo\n' "$helper_service" "$worker_service" >&2
     printf 'If undo reports a saved login password, turn off automatic login and require a password after the screen locks, then retry undo before restarting.\n' >&2
     printf 'Use the private before snapshot to restore any remaining settings in System Settings: %s/before\n' "$report" >&2
   fi
@@ -65,22 +75,18 @@ snapshot() {
   } > "$file"
 }
 
-# Set a hold, then let dedication change login, screen lock, power, idle,
-# sharing, Wi-Fi, updates, Spotlight, sound and the managed helper. It
-# may accept the installed Xcode license and refresh the worker cache.
-"$worker" host off --wait --reason 'Testing dedication undo' "$1"
 snapshot "$report/before"
-printf '%s\n' 'If setup reboots the Mac, sign back in, keep it held, and use myce dedicate --undo to recover.'
+printf 'If setup reboots, sign back in and wait for jobs to finish, then run:\n'
+printf '  sudo launchctl bootout %s\n  launchctl bootout %s\n  myce dedicate --undo\n' "$helper_service" "$worker_service"
 "$worker" dedicate
+sudo "$support/job-helper" __machine reconcile
 snapshot "$report/dedicated"
-printf '%s\n' 'In System Settings > Lock Screen, change the display-off delay to a different value from the starting value.'
-read -r -p 'Press Return as soon as you make that change. ' _
-snapshot "$report/owner"
+"$worker" host status "$worker_id" --wait --timeout 1s >/dev/null
+sudo launchctl bootout "$helper_service"
+launchctl bootout "$worker_service"
 "$worker" dedicate --undo
 snapshot "$report/after"
 
-printf '\nSettings changed by the owner after dedication\n'
-diff -u "$report/dedicated" "$report/owner" || [[ $? == 1 ]]
 printf '\nSettings still different from the original snapshot\n'
 diff -u "$report/before" "$report/after" || [[ $? == 1 ]]
-printf '\nVerify the display-off delay matches the owner snapshot. Remote Login and Screen Sharing can remain enabled. The worker is still held.\n'
+printf '\nThe worker is stopped. Inspect the snapshots before starting it again.\n'

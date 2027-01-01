@@ -56,13 +56,23 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	prev, err := readPrevious(l.Config())
-	if err != nil {
-		return err
+	var prev previous
+	if !undo {
+		prev, err = readPrevious(l.Config())
+		if err != nil {
+			return err
+		}
 	}
 	fresh := !undo && prev.Host == ""
 	if err := machine.CheckWorkerBuild(l.Binary(), fresh); err != nil {
 		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if undo {
+		return elevate(ctx, stdout, stderr, self, "release")
 	}
 	if prev.Host != "" {
 		l.explainLocalNetwork(stderr)
@@ -73,18 +83,11 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			}
 		}
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return errors.New("myce dedicate needs a person at a terminal")
 	}
 	defer tty.Close()
-	if undo {
-		return elevate(ctx, stdout, stderr, self, "release")
-	}
 	in := bufio.NewReader(tty)
 	if reason := notDedicated(prev.NodeConfig, laptop()); reason != "" {
 		return errors.New(reason)
@@ -225,6 +228,27 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 		return err
 	}
 	return finish(ctx, tty, n, stdout, stderr)
+}
+
+// CheckDedicatedWorkerStopped checks local launchd and job custody while undo
+// holds the dedication lock, so the helper cannot restart the worker.
+func CheckDedicatedWorkerStopped(ctx context.Context, account string) error {
+	u, err := user.Lookup(account)
+	if err != nil {
+		return err
+	}
+	return installProbe.dedicatedWorkerStopped(ctx, Layout{Home: u.HomeDir, Role: "worker"}, u.Uid)
+}
+
+func (p workerProbe) dedicatedWorkerStopped(ctx context.Context, l Layout, uid string) error {
+	unloaded, noSession := p.macServiceUnloaded(ctx, l.Role, uid)
+	if noSession {
+		return p.macProcessesIdle(ctx, l, uid)
+	}
+	if !unloaded {
+		return fmt.Errorf("stop the Mac worker before ending dedication: launchctl bootout gui/%s/local.mycelium.worker", uid)
+	}
+	return p.macJobsIdle(ctx, l, uid, "asuser", uid, "/bin/launchctl", "list")
 }
 
 func finishLocalSetup(ctx context.Context, apply, check, join func(context.Context) error) error {
