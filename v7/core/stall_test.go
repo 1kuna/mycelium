@@ -2,11 +2,13 @@ package core
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/pour"
+	"mycelium/v7/store"
 )
 
 // A stall is silence well past any finished run of the same work. It is
@@ -250,5 +252,36 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	quiet(time.Hour, others...)
 	if got := stalls(hung.ID)[0]; got == nil || got.Runs != 4 {
 		t.Fatalf("finished pieces are history too: %+v", got)
+	}
+}
+
+func TestSilentQualificationOffersPause(t *testing.T) {
+	t.Parallel()
+	ref := contract.AttemptRef{Job: "fixture-job", Attempt: 1}
+	now := t0.Add(2 * time.Hour)
+	attempt := &store.Attempt{Ref: ref, Machine: "worker", Session: "session", Prepare: true, GrantedAt: t0}
+	job := &store.Job{ID: ref.Job, State: contract.StateRunning, Spec: contract.Spec{Project: "owner's project"}}
+	worker := &machine{rec: store.Machine{Session: attempt.Session}, lastSeen: now,
+		sample: contract.Sample{Attempts: []contract.AttemptReading{{Ref: ref, SetupQuiet: 2 * time.Hour}}}}
+	q := &Queue{clock: contract.NewFakeClock(now), jobs: map[string]*store.Job{job.ID: job},
+		machines: map[string]*machine{attempt.Machine: worker}}
+
+	const want = `myce pause fixture-job --project 'owner'\''s project' --yield --confirm-restart --reason 'extension check is silent'`
+	if got := q.setupStatus(job, attempt); !strings.Contains(got, want) {
+		t.Fatalf("silent check has no pause command: %q", got)
+	}
+	job.Spec.Logs = "none"
+	if got := q.setupStatus(job, attempt); strings.Contains(got, "myce pause") {
+		t.Fatalf("private check advertised silence: %q", got)
+	}
+	job.Spec.Logs = ""
+	worker.sample.Attempts[0].SetupQuiet = 0
+	if got := q.setupStatus(job, attempt); strings.Contains(got, "myce pause") {
+		t.Fatalf("check making progress advertised silence: %q", got)
+	}
+	worker.sample.Attempts[0].SetupQuiet = 2 * time.Hour
+	attempt.StartedAt = &now
+	if got := q.setupStatus(job, attempt); got != "" {
+		t.Fatalf("started command advertised setup: %q", got)
 	}
 }
