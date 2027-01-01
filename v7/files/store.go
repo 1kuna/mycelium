@@ -272,7 +272,7 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return false, ErrIntegrity
 	}
 	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
-	doubtful := f != nil && !s.canReuse(ref.SHA256)
+	doubtful := !s.canReuse(ref.SHA256)
 	if f != nil {
 		closeErr := f.Close()
 		if !doubtful || closeErr != nil {
@@ -285,9 +285,9 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 		present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes)
 		if present {
 			return true, nil
-		} else if s.bad(ref.SHA256) {
+		} else if doubtful {
 			return false, damagedFile()
-		} else if !doubtful && known && err == nil {
+		} else if known && err == nil {
 			return false, unavailable()
 		}
 	}

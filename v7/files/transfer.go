@@ -284,9 +284,7 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		}
 		return nil, nil, err
 	}
-	if decision {
-		p.decisionAbandoned = 0
-	} else if body == nil {
+	if !decision && body == nil {
 		p.service = max(p.service, time.Since(started))
 	}
 	if method == http.MethodGet {
@@ -482,6 +480,7 @@ func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef,
 		}
 		if offset > accepted {
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
+			p.decisionAbandoned = 0
 			continue
 		}
 		if p.failures == 1 && t.say != nil {
