@@ -1,0 +1,216 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/author"
+	"mycelium/v7/contract"
+)
+
+// GitHub reporting stays on the submitting computer.
+type githubReport struct {
+	out                      io.Writer
+	explicit, modified       bool
+	name                     string
+	redact                   func(string) string
+	gh, repo, commit, recipe string
+}
+
+var githubOrigin = regexp.MustCompile(`^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-zA-Z0-9-]+/[a-zA-Z0-9_][a-zA-Z0-9._-]*)/?$`)
+var githubName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+
+func (g *githubReport) skip(reason string) {
+	if g.explicit {
+		fmt.Fprintln(g.out, "GitHub status skipped: "+reason+".")
+		g.explicit = false
+	}
+}
+
+func (g *githubReport) prepare(ctx context.Context, declared, adapter string, data []byte) {
+	name := declared
+	if g.explicit {
+		name = g.name
+	} else if name == "" {
+		return
+	}
+	if !githubName.MatchString(name) || author.CheckCredentialArgs([]string{name}) != nil ||
+		g.redact != nil && g.redact(name) != name {
+		g.skip("use a short, public suite name")
+		return
+	}
+	if name == declared && g.modified {
+		g.skip("a declared suite name is reserved for the saved entry without overrides")
+		return
+	}
+	gh, err := exec.LookPath("gh")
+	if err != nil {
+		g.skip("install the GitHub CLI (gh)")
+		return
+	}
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	skip := func(reason string) {
+		if probe.Err() == context.DeadlineExceeded {
+			reason = "checking the Git checkout timed out"
+		}
+		g.skip(reason)
+	}
+	git := func(args ...string) ([]byte, error) {
+		return statusGit(probe, args...).Output()
+	}
+	origin, err := git("remote", "get-url", "origin")
+	match := githubOrigin.FindStringSubmatch(strings.TrimSpace(string(origin)))
+	if err != nil || match == nil {
+		skip("origin must point to github.com")
+		return
+	}
+	head, err := git("rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		skip("commit the checkout first")
+		return
+	}
+	commit := strings.TrimSpace(string(head))
+	status, err := git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil || len(status) != 0 {
+		skip("the checkout must be clean")
+		return
+	}
+	top, err := git("rev-parse", "--show-toplevel")
+	if err != nil {
+		skip("could not find the checkout root")
+		return
+	}
+	root, err := filepath.EvalSymlinks(strings.TrimRight(string(top), "\r\n"))
+	if err != nil {
+		skip("could not find the checkout root")
+		return
+	}
+	var recipe string
+	if adapter != "" {
+		abs, err := filepath.Abs(adapter)
+		if err != nil {
+			skip("could not locate the adapter")
+			return
+		}
+		path, err := filepath.EvalSymlinks(abs)
+		rel, relErr := filepath.Rel(root, path)
+		if err != nil || relErr != nil || !filepath.IsLocal(rel) {
+			skip("the adapter must be inside the checkout")
+			return
+		}
+		recipe = filepath.ToSlash(rel)
+		blob, err := git("cat-file", "blob", commit+":"+recipe)
+		if err != nil || !bytes.Equal(blob, data) {
+			skip("the adapter must match the committed file")
+			return
+		}
+	}
+	if reservedGitHubName(probe, name, declared, root, recipe, data, commit) {
+		skip("a declared suite name is reserved for its saved entry")
+		return
+	}
+	g.gh, g.repo, g.name = gh, strings.TrimSuffix(match[1], ".git"), name
+	g.commit, g.recipe = commit, recipe
+}
+
+func reservedGitHubName(ctx context.Context, name, declared, root, adapter string, data []byte, commit string) bool {
+	const defaultAdapter = ".mycelium/adapter.yaml"
+	if adapter == defaultAdapter {
+		if name == declared {
+			return false
+		}
+		reserved, err := author.GitHubStatusReserved(data, name)
+		return reserved || err != nil
+	}
+	// The checkout's default adapter also reserves its names for inline
+	// commands and for runs using another adapter file.
+	if name == declared {
+		return true
+	}
+	git := func(args ...string) ([]byte, error) {
+		return statusGit(ctx, append([]string{"-C", root}, args...)...).Output()
+	}
+	list, err := git("ls-tree", "--name-only", commit, "--", defaultAdapter)
+	if err != nil || len(list) == 0 {
+		return err != nil
+	}
+	blob, err := git("cat-file", "blob", commit+":"+defaultAdapter)
+	if err != nil {
+		return true
+	}
+	reserved, err := author.GitHubStatusReserved(blob, name)
+	return reserved || err != nil
+}
+
+func statusGit(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects"}, args...)...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=")
+	return cmd
+}
+
+func (g *githubReport) verify(ctx context.Context, sub contract.Submission) *githubReport {
+	if g == nil || g.commit == "" {
+		return nil
+	}
+	for name := range sub.Spec.Files {
+		if strings.HasPrefix(name, contract.PiecePrefix) {
+			g.skip("per-piece inputs can replace checkout files")
+			return nil
+		}
+	}
+	check, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if g.matchesSnapshot(check, sub, g.recipe) {
+		return g
+	}
+	if check.Err() == context.DeadlineExceeded {
+		g.skip("verifying the frozen source timed out")
+	} else {
+		g.skip("the frozen files do not match the commit")
+	}
+	return nil
+}
+
+func (g *githubReport) finish(ctx context.Context, state contract.JobState) {
+	if !state.Terminal() {
+		g.skip("no completed result was received")
+		return
+	}
+	status := "error"
+	switch state {
+	case contract.StateSucceeded:
+		status = "success"
+	case contract.StateFailed:
+		status = "failure"
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	api := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, g.gh, append([]string{"api", "--hostname", "github.com"}, args...)...)
+	}
+	// Match only open, same-repository PRs whose head is exactly the tested SHA.
+	heads, err := api("repos/"+g.repo+"/commits/"+g.commit+"/pulls", "--paginate", "--jq",
+		`.[] | select(.state == "open" and .head.repo.full_name == .base.repo.full_name) | .head.sha`).Output()
+	if err != nil {
+		g.skip("could not check the pushed commit with gh")
+		return
+	}
+	if !slices.Contains(strings.Fields(string(heads)), g.commit) {
+		g.skip("the commit must be the head of an open PR from this repository")
+		return
+	}
+	if err := api("--method", "POST", "--silent", "repos/"+g.repo+"/statuses/"+g.commit,
+		"-f", "state="+status, "-f", "context=mycelium/"+g.name).Run(); err != nil {
+		g.skip("gh could not write the commit status")
+	}
+}
