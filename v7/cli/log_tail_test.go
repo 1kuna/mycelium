@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -29,6 +31,11 @@ func TestReadLogTail(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			err := readLogTail(&out, tc.lines, func(w io.Writer) error {
+				if f, ok := w.(*os.File); ok && runtime.GOOS != "windows" {
+					if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
+						t.Fatalf("scratch file still has a name while collecting logs: %v", err)
+					}
+				}
 				for _, chunk := range tc.chunks {
 					if _, err := fmt.Fprint(w, chunk); err != nil {
 						return err

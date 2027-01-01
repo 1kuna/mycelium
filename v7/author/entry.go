@@ -421,7 +421,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		out, err := git(ctx, root, append([]string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"}, files...)...).Output()
 		if err != nil || strings.Count(string(out), "\x00") != len(files) {
-			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
+			return contract.Submission{}, nil, refusal(64, "portable command: the Git snapshot must include "+strings.Join(files, " and ")+". Track any missing files"+without)
 		}
 	}
 	if e.Environment.Backend == "npm" && suite.generated != nil {

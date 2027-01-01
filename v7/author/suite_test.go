@@ -381,6 +381,29 @@ func TestTrackedOnlyImportAdviceFromSubfolder(t *testing.T) {
 	}
 }
 
+func TestProductionInputMissingFromSnapshot(t *testing.T) {
+	root, _ := checkout(t, map[string]string{"report.sh": "cat \"$1\"\n"})
+	writeFiles(t, root, map[string]string{"data.txt": "local data\n"})
+	t.Chdir(root)
+	cmd := PortableOptions{Command: []string{"sh", "report.sh", "data.txt"}, Lock: "none", Resolve: true}
+	production := "production"
+	overrides := contract.Overrides{Class: &production}
+	_, _, err := Portable(t.Context(), cmd, overrides)
+	if err == nil || !strings.Contains(err.Error(), `"data.txt" is missing from the Git snapshot`) ||
+		!strings.Contains(err.Error(), `--input "data.txt"`) {
+		t.Fatalf("expected advice for an input missing from the snapshot, got %v", err)
+	}
+	cmd.Files = []string{"data.txt"}
+	sub, release, err := Portable(t.Context(), cmd, overrides)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if sub.Spec.Files["data.txt"].SizeBytes == 0 {
+		t.Fatal("explicit input was not sent")
+	}
+}
+
 func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "scripts", "one-off")

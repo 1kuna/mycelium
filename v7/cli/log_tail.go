@@ -17,7 +17,11 @@ func readLogTail(out io.Writer, lines int, read func(io.Writer) error) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	// Unlink before writing logs so an abrupt exit leaves no copy.
+	// Windows may require closing the file before removing its name.
+	if err := os.Remove(f.Name()); err != nil {
+		defer os.Remove(f.Name())
+	}
 	defer f.Close()
 	if err := read(f); err != nil {
 		return err
