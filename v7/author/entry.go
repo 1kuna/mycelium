@@ -105,22 +105,16 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	return LockEntryObserved(ctx, adapterPath, entry, o, nil)
 }
 
-// LockEntryObserved lets the attached client inspect the selected recipe
-// and newly frozen submission without adding reporting data to the job.
-func LockEntryObserved(ctx context.Context, adapterPath, entry string, o contract.Overrides, observe func(string, string, []byte) func(contract.Submission) error) (contract.Submission, func(), error) {
-	var beforePublish func(contract.Submission) error
-	var read func(string, string, []byte)
-	if observe != nil {
-		read = func(name, path string, data []byte) { beforePublish = observe(name, path, data) }
-	}
-	p, root, err := readObservedEntry(ctx, adapterPath, entry, o.Platform, read)
+// LockEntryObserved lets the client inspect the selected adapter bytes.
+func LockEntryObserved(ctx context.Context, adapterPath, entry string, o contract.Overrides, observe func(string, string, []byte)) (contract.Submission, func(), error) {
+	p, root, err := readObservedEntry(ctx, adapterPath, entry, o.Platform, observe)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
 	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	return lockSelected(ctx, root, p, o, beforePublish)
+	return lockSelected(ctx, root, p, o, nil)
 }
 
 // PreviewEntry applies the same per-run arguments and inputs without
@@ -722,7 +716,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	defer os.RemoveAll(stage)
 	defer guard.Close()
-	r, err = pl.prepare(ctx, stage, key)
+	r, err = pl.prepare(ctx, stage, key, beforePublish == nil)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -910,8 +904,8 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 	return "", nil, err
 }
 
-func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
-	pl.cacheSource = true
+func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
+	pl.cacheSource = cache
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err

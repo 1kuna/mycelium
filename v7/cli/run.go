@@ -354,7 +354,7 @@ Options:`)
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
 		if opts.github != nil {
-			cmd.BeforePublish = opts.github.prepare(ctx, "", "", nil)
+			opts.github.prepare(ctx, "", "", nil)
 		}
 		cmd.ReportNamed = func(total string, names []string) {
 			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
@@ -493,12 +493,12 @@ type entryOptions struct {
 }
 
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
-	var observe func(string, string, []byte) func(contract.Submission) error
+	var observe func(string, string, []byte)
 	if opts.github != nil {
 		opts.github.modified = len(o.Args)+len(o.Inputs)+len(o.Outputs) > 0 || o.OS != "" ||
 			o.Platform != nil || o.Project != nil || o.Name != nil || o.Class != nil
-		observe = func(name, path string, data []byte) func(contract.Submission) error {
-			return opts.github.prepare(ctx, name, path, data)
+		observe = func(name, path string, data []byte) {
+			opts.github.prepare(ctx, name, path, data)
 		}
 	}
 	sub, unlock, err := author.LockEntryObserved(ctx, adapter, entry, o, observe)
@@ -521,6 +521,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
+	opts.github = opts.github.verify(ctx, sub)
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {
 			fmt.Fprintln(s.err, "Sending "+note)
@@ -620,6 +621,10 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 	if note := sourceNote(author.ReceiptSource(sub.Receipt)); note != "" {
 		fmt.Fprintln(s.err, job.ID+" source: "+note)
 	}
+	if opts.github != nil {
+		opts.github.skip("the frozen files are unavailable")
+		opts.github = nil
+	}
 	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
 }
 
@@ -667,7 +672,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github.verify(sub.Spec))
+	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github)
 }
 
 // A submission acknowledgement can describe a job that already ended.

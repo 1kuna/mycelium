@@ -228,6 +228,11 @@ func (p *parts) finish(tw *tar.Writer) (contract.FileRef, error) {
 	return ref, errors.Join(err, cerr)
 }
 
+// FrozenSource opens the exact staged tar, including all its parts.
+func FrozenSource(sub contract.Submission) (io.Reader, func(), error) {
+	return openSource(filepath.Dir(sub.Source), sub.Spec.Files)
+}
+
 // openSource reads the staged source as the one tar its parts make up. files
 // names every part, so a missing one is an error and never goes unread.
 func openSource(stage string, files contract.FileManifest) (*io.SectionReader, func(), error) {

@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"archive/tar"
+	"bytes"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,11 +31,16 @@ func TestGitHubStatus(t *testing.T) {
 		{"non-github", "", "origin must point"},
 		{"reused", "success", ""},
 		{"dirty", "", "must be clean"},
-		{"archive", "", "fresh snapshot"},
+		{"archive", "", "frozen files do not match"},
 		{"ignored-adapter", "", "adapter must match"},
-		{"replacement", "", "local Git replacements"},
-		{"local-attributes", "success", ""},
-		{"ignored-lock", "", "fresh snapshot"},
+		{"replacement", "", "frozen files do not match"},
+		{"local-attributes", "", "frozen files do not match"},
+		{"global-smudge", "", "frozen files do not match"},
+		{"lfs-filter", "", "frozen files do not match"},
+		{"umask-group", "success", ""},
+		{"umask-execute", "", "frozen files do not match"},
+		{"partial-clone", "success", ""},
+		{"ignored-lock", "", "frozen files do not match"},
 		{"detached", "", "attached checkout"},
 		{"no-opt-in", "", ""},
 		{"automatic", "success", ""},
@@ -87,6 +96,7 @@ fi
 				t.Fatal(err)
 			}
 			args := []string{"run", "--github-status", "unit"}
+			checkArchive, scriptPrefix := false, ""
 			switch tc.name {
 			case "non-github":
 				git("remote", "set-url", "origin", "https://example.invalid/demo.git")
@@ -96,6 +106,65 @@ fi
 				commitProject(t, ".")
 			case "local-attributes":
 				write(".git/info/attributes", "job.yaml export-ignore\n")
+			case "global-smudge", "lfs-filter", "umask-group", "umask-execute":
+				checkArchive = true
+				if err := os.Mkdir("tests", 0755); err != nil {
+					t.Fatal(err)
+				}
+				write("tests/check.sh", "echo canonical\n")
+				if err := os.Chmod("tests/check.sh", 0755); err != nil {
+					t.Fatal(err)
+				}
+				switch tc.name {
+				case "global-smudge", "lfs-filter":
+					filter := "check"
+					config := filepath.Join(dir, "gitconfig")
+					t.Setenv("GIT_CONFIG_GLOBAL", config)
+					scriptPrefix = "expanded\n"
+					if tc.name == "lfs-filter" {
+						filter = "lfs"
+						if _, err := exec.LookPath("git-lfs"); err == nil {
+							git("lfs", "install", "--skip-repo")
+							scriptPrefix = "echo canonical\n"
+							t.Log("using Git LFS installed in the test's global Git config")
+						} else {
+							write("tests/check.sh", "version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 10\n")
+							if err := os.Chmod("tests/check.sh", 0755); err != nil {
+								t.Fatal(err)
+							}
+							t.Log("using an LFS pointer with a fixture filter")
+						}
+					}
+					if scriptPrefix == "expanded\n" {
+						write(config, "[filter \""+filter+"\"]\n    smudge = sed s/^.*$/expanded/\n")
+					}
+					write(".gitattributes", "tests/check.sh filter="+filter+"\n")
+				case "umask-group":
+					git("config", "tar.umask", "0077")
+				case "umask-execute":
+					git("config", "tar.umask", "0100")
+				}
+				commitProject(t, ".")
+			case "partial-clone":
+				checkArchive = true
+				blob := git("rev-parse", "HEAD:job.yaml")
+				git("config", "uploadpack.allowFilter", "true")
+				source, err := os.Getwd()
+				if err != nil {
+					t.Fatal(err)
+				}
+				clone := filepath.Join(dir, "partial")
+				git("clone", "-q", "--no-checkout", "--filter=blob:none", (&url.URL{Scheme: "file", Path: source}).String(), clone)
+				t.Chdir(clone)
+				git("remote", "rename", "origin", "promisor")
+				git("remote", "add", "origin", "git@github.com:example/demo.git")
+				git("sparse-checkout", "set", "--no-cone", "/.mycelium/adapter.yaml", "/.gitignore")
+				git("checkout", "-q")
+				check := exec.Command("git", "cat-file", "-e", blob)
+				check.Env = append(check.Environ(), "GIT_ALLOW_PROTOCOL=")
+				if err := check.Run(); err == nil {
+					t.Fatal("partial clone already has the test blob")
+				}
 			case "replacement":
 				old := git("rev-parse", "HEAD")
 				write("job.yaml", "replacement")
@@ -195,6 +264,33 @@ fi
 				tc.skip != "" && (strings.Count(diag, "GitHub status skipped:") != 1 || !strings.Contains(diag, tc.skip)) {
 				t.Fatalf("diagnostic: %s", diag)
 			}
+			if checkArchive {
+				got := firstUploadedSource(t, f)
+				plain, plainURL := newFake(t)
+				plain.finish = f.finish
+				if _, diag, code := runCLI(t, plainURL, "", "run", "--summary", "--entry", "report", "--key", "ordinary"); code != 0 {
+					t.Fatalf("ordinary run exited %d: %s", code, diag)
+				}
+				if want := firstUploadedSource(t, plain); !bytes.Equal(got, want) {
+					t.Fatal("enabling reporting changed the frozen archive")
+				}
+				if scriptPrefix != "" {
+					tr := tar.NewReader(bytes.NewReader(got))
+					for {
+						h, err := tr.Next()
+						if err != nil {
+							t.Fatalf("missing smudged script: %v", err)
+						}
+						if h.Name == "tests/check.sh" {
+							data, err := io.ReadAll(tr)
+							if err != nil || !strings.HasPrefix(string(data), scriptPrefix) {
+								t.Fatalf("archive did not apply the global smudge filter: %q, %v", data, err)
+							}
+							break
+						}
+					}
+				}
+			}
 			got, _ := os.ReadFile(log)
 			want := ""
 			if tc.status != "" {
@@ -205,4 +301,17 @@ fi
 			}
 		})
 	}
+}
+
+func firstUploadedSource(t *testing.T, f *fakeAPI) []byte {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, job := range f.jobs {
+		if data := f.blobs[job.Spec.Files[contract.SourceBundle].SHA256]; len(data) > 0 {
+			return data
+		}
+	}
+	t.Fatal("no source bundle reached the queue")
+	return nil
 }
