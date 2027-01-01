@@ -24,7 +24,7 @@ func parseOptions(f *flag.FlagSet, args []string) error {
 }
 
 func optionHint(f *flag.FlagSet, name string) string {
-	options := strings.Fields("-" + name)
+	options := strings.Fields("--" + name)
 	if len(options) > 1 {
 		for _, option := range options {
 			key, ok := strings.CutPrefix(option, "--")
