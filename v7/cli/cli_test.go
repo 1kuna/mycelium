@@ -88,33 +88,50 @@ func TestWaitFetchesDistinctOutputNames(t *testing.T) {
 	if err := archive.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f, url := newFake(t)
-	j := contract.Job{ID: jobID}
-	succeed(f, map[string]string{author.WrittenFiles: data.String()})(&j)
-	f.add(j)
-	dir := t.TempDir()
-	probe := filepath.Join(dir, "CaseProbe")
-	if err := os.WriteFile(probe, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	_, probeErr := os.Stat(filepath.Join(dir, "caseprobe"))
-	if err := os.Remove(probe); err != nil {
-		t.Fatal(err)
-	}
-	_, diagnostic, code := runCLI(t, url, "", "wait", j.ID, "--out", dir)
-	if probeErr == nil {
-		if code == 0 || !strings.Contains(diagnostic, "filesystem that distinguishes both names") {
-			t.Fatalf("wait exit %d: %s", code, diagnostic)
+	for _, failed := range []bool{false, true} {
+		test := "successful_job"
+		if failed {
+			test = "failed_job"
 		}
-		names = names[:1]
-	} else if !errors.Is(probeErr, os.ErrNotExist) || code != 0 {
-		t.Fatalf("filesystem probe: %v; wait exit %d: %s", probeErr, code, diagnostic)
-	}
-	for _, name := range names {
-		value, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil || string(value) != name {
-			t.Fatalf("%s: %q, %v", name, value, err)
-		}
+		t.Run(test, func(t *testing.T) {
+			f, url := newFake(t)
+			j := contract.Job{ID: jobID}
+			if failed {
+				j.State, j.Attempt = contract.StateFailed, 2
+				j.KeptFiles = map[int]contract.FileManifest{
+					2: {author.WrittenFiles: f.put(data.String())},
+				}
+			} else {
+				succeed(f, map[string]string{author.WrittenFiles: data.String()})(&j)
+			}
+			f.add(j)
+			dir := t.TempDir()
+			probe := filepath.Join(dir, "CaseProbe")
+			if err := os.WriteFile(probe, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, probeErr := os.Stat(filepath.Join(dir, "caseprobe"))
+			if err := os.Remove(probe); err != nil {
+				t.Fatal(err)
+			}
+			_, diagnostic, code := runCLI(t, url, "", "wait", j.ID, "--out", dir)
+			wantNames := names
+			switch {
+			case probeErr == nil:
+				if code == 0 || !strings.Contains(diagnostic, "name one file on this filesystem") {
+					t.Fatalf("wait exit %d: %s", code, diagnostic)
+				}
+				wantNames = names[:1]
+			case !errors.Is(probeErr, os.ErrNotExist) || failed != (code != 0):
+				t.Fatalf("filesystem probe: %v; wait exit %d: %s", probeErr, code, diagnostic)
+			}
+			for _, name := range wantNames {
+				value, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil || string(value) != name {
+					t.Fatalf("%s: %q, %v", name, value, err)
+				}
+			}
+		})
 	}
 }
 

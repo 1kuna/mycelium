@@ -24,15 +24,19 @@ func TestUnpackManyHardLinks(t *testing.T) {
 			t.Fatalf("unpacked %d files, want %d: %v", len(names), links+1, err)
 		}
 		for _, name := range names {
-			if data, err := os.ReadFile(filepath.Join(out, name)); err != nil || string(data) != "result" {
+			dest := filepath.Join(out, name)
+			if data, err := os.ReadFile(dest); err != nil || string(data) != "result" {
 				t.Fatalf("%s: %q, %v", name, data, err)
+			}
+			if info, err := os.Stat(dest); err != nil || info.Mode()&0111 == 0 {
+				t.Fatalf("%s lost executable mode: %v", name, err)
 			}
 		}
 		return
 	}
 	var data bytes.Buffer
 	tw := tar.NewWriter(&data)
-	if err := tw.WriteHeader(&tar.Header{Name: "output", Mode: 0644, Size: 6}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: "output", Mode: 0755, Size: 6}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tw.Write([]byte("result")); err != nil {

@@ -166,7 +166,7 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 	}
 	defer root.Close()
 	tr := tar.NewReader(f)
-	written := map[string][]string{}
+	written := map[[2]uint64]string{}
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -188,76 +188,88 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		key := localfs.ReservationPathKey(dir, name)
-		prior := unpackedName(root, name, written[key])
-		if err := unpackFile(root, name, prior, h, tr); err != nil {
+		key, err := returnedIdentity(root, name)
+		if err != nil {
+			return names, left, err
+		}
+		prior := written[key]
+		next, err := unpackFile(root, name, prior, h, tr)
+		if err != nil {
 			return names, left, err
 		}
 		if prior == "" {
-			written[key] = append(written[key], name)
 			names = append(names, name)
 		}
-	}
-}
-
-// The path key narrows the lookup. The receiving filesystem decides whether
-// two spellings really address the same file.
-func unpackedName(root *os.Root, name string, candidates []string) string {
-	if slices.Contains(candidates, name) {
-		return name
-	}
-	if len(candidates) == 0 {
-		return ""
-	}
-	current, err := root.Lstat(name)
-	if err != nil {
-		return ""
-	}
-	for _, candidate := range candidates {
-		if prior, err := root.Lstat(candidate); err == nil && os.SameFile(current, prior) {
-			return candidate
+		if prior == "" || prior == name {
+			delete(written, key)
+			written[next] = name
 		}
 	}
-	return ""
 }
 
-func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader) (err error) {
+func returnedIdentity(root *os.Root, name string) ([2]uint64, error) {
+	info, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+		return [2]uint64{}, nil
+	}
+	if err != nil {
+		return [2]uint64{}, err
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return [2]uint64{}, err
+	}
+	defer file.Close()
+	return localfs.FileIdentity(file)
+}
+
+func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader) (identity [2]uint64, err error) {
+	mode := fs.FileMode(h.Mode)&0777 | 0400
 	if h.Typeflag == tar.TypeLink { // a second name for a file above
 		first, openErr := root.Open(path.Clean(h.Linkname))
 		if openErr != nil {
-			return openErr
+			return identity, openErr
 		}
 		defer func() { err = errors.Join(err, first.Close()) }()
-		data = first
+		info, statErr := first.Stat()
+		if statErr != nil {
+			return identity, statErr
+		}
+		mode, data = info.Mode().Perm(), first
 	}
 	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-		return err
+		return identity, err
 	}
-	// A valid archive digest does not prove that the tar member is complete.
-	// Publish only after copying it, preserving an earlier result on error.
+	// Publish only after reading the full member, preserving earlier results.
 	tmp := path.Join(path.Dir(name), ".myce-unpack-"+rand.Text())
-	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode)&0777|0400)
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
-		return err
+		return identity, err
 	}
 	defer root.Remove(tmp)
-	_, err = io.Copy(out, data)
-	if err := errors.Join(err, out.Close()); err != nil {
-		return err
+	_, copyErr := io.Copy(out, data)
+	if h.Typeflag == tar.TypeLink && copyErr == nil {
+		copyErr = out.Chmod(mode)
+	}
+	identity, idErr := localfs.FileIdentity(out)
+	if err := errors.Join(copyErr, idErr, out.Close()); err != nil {
+		return identity, err
 	}
 	if prior != "" && prior != name {
-		if equal, err := sameReturnedFile(root, name, tmp, h.Typeflag == tar.TypeLink); err != nil {
-			return err
-		} else if !equal {
-			return fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results: %w", prior, name, ErrReturnedPathCollision)
+		equal, err := sameReturnedFile(root, name, tmp)
+		if err != nil {
+			return identity, err
 		}
-		return nil
+		if !equal {
+			return identity, fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results: %w", prior, name, ErrReturnedPathCollision)
+		}
+		return identity, nil
 	}
-	return root.Rename(tmp, name)
+	return identity, root.Rename(tmp, name)
 }
 
 // Compare only on a collision, after the tar member has been read in full.
-func sameReturnedFile(root *os.Root, a, b string, link bool) (bool, error) {
+func sameReturnedFile(root *os.Root, a, b string) (bool, error) {
 	read := func(name string) (contract.FileRef, error) {
 		f, err := root.Open(name)
 		if err != nil {
@@ -265,7 +277,7 @@ func sameReturnedFile(root *os.Root, a, b string, link bool) (bool, error) {
 		}
 		defer f.Close()
 		ref, err := hashReader(context.Background(), f)
-		if err != nil || link {
+		if err != nil {
 			return ref, err
 		}
 		st, err := f.Stat()

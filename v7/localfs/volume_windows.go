@@ -115,6 +115,16 @@ func FileDevice(file *os.File) (uint64, error) {
 	return uint64(info.VolumeSerialNumber), nil
 }
 
+// FileIdentity identifies an open file within its filesystem.
+func FileIdentity(file *os.File) ([2]uint64, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
+		return [2]uint64{}, err
+	}
+	index := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	return [2]uint64{uint64(info.VolumeSerialNumber), index}, nil
+}
+
 // VolumeUsage measures the local volume by the GUID of the held handle.
 func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
 	const volumeNameGUID = 1

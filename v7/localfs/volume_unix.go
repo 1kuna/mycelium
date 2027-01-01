@@ -61,6 +61,16 @@ func device(info os.FileInfo) uint64 {
 	return uint64(info.Sys().(*syscall.Stat_t).Dev)
 }
 
+// FileIdentity identifies an open file within its filesystem.
+func FileIdentity(file *os.File) ([2]uint64, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return [2]uint64{}, err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	return [2]uint64{uint64(st.Dev), st.Ino}, nil
+}
+
 // hasAllocatedBlocks verifies physical blocks instead of the logical length.
 func hasAllocatedBlocks(file *os.File, size int64) (bool, error) {
 	info, err := file.Stat()
