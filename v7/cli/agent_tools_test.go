@@ -149,8 +149,11 @@ func TestRunHelpShowsAttachedCommandsFirst(t *testing.T) {
 	if !strings.Contains(full, "return a JSON receipt by default") || !strings.Contains(full, "--portable=false") {
 		t.Errorf("full help omits explicit portable behavior: %s", full)
 	}
+	if !strings.Contains(help, "--gpu [cuda|xpu|metal]") || !strings.Contains(full, "-gpu [BACKEND]") {
+		t.Errorf("help must show the backend as optional: %s\n%s", help, full)
+	}
 	for _, page := range []string{help, full} {
-		if !strings.Contains(page, "gpu [cuda|xpu|metal]") || !strings.Contains(page, "Name the backend if the setup doesn't show it.") {
+		if !strings.Contains(page, "Name the backend if the setup doesn't show it.") {
 			t.Errorf("help omits the optional GPU backend: %s", page)
 		}
 	}

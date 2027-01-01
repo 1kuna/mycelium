@@ -81,7 +81,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	})
 	platform := f.String("platform", "", "require one supported entry platform for this run")
 	const gpuHelp = "Request a GPU. Name the backend if the setup doesn't show it."
-	gpu := f.String("gpu", "", "`[cuda|xpu|metal]` "+gpuHelp)
+	gpu := f.String("gpu", "", gpuHelp+" The optional `[BACKEND]` is cuda, xpu or metal.")
 	cpu := f.Int("cpu", 0, "runtime thread hint")
 	project := f.String("project", "default", "job project (saved entries use their declared project)")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
