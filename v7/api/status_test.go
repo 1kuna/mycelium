@@ -202,7 +202,7 @@ func TestStatusDocument(t *testing.T) {
 	n := s.Numbers
 	// cuda:1 on m1: idle since wait-room began waiting, 3 h ago. m2's cpu slot
 	// is legitimate; m2's last job ended before wait-nas began waiting 1 h ago.
-	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.IdleWhileWaitingOpportunitySlotHours != 3 || n.UnreasonedPins != 1 {
+	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.IdleWhileWaitingOpportunitySlotHours != 3 {
 		t.Errorf("numbers = %+v", n)
 	}
 	if i := slices.IndexFunc(s.Jobs, func(j contract.CompactJob) bool { return j.ID == "wait-room" }); i < 0 || len(s.Jobs[i].VariantAdvice) != 1 {

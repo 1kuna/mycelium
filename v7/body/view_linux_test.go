@@ -199,8 +199,11 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 			}
 			time.AfterFunc(time.Second, func() { _, _ = os.RemoveAll(at), os.MkdirAll(own, 0o700) })
 		}
+		started := func(func(syscall.Signal)) {}
 		if reaches == home+"/later" { // only here: it must not be there before this one looks
-			time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+			started = func(func(syscall.Signal)) {
+				time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+			}
 		}
 		room := t.TempDir()
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
@@ -212,7 +215,7 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		}
 		began := time.Now()
 		e := v.Run(room, Child{Path: "bash", Argv: []string{"bash", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: own, Own: []string{own}, Umask: 0o022, Host: "there",
-			Emit: func(o Out) { t.Logf("%s: %s", script, o.Data) }, Started: func(func(syscall.Signal)) {}})
+			Emit: func(o Out) { t.Logf("%s: %s", script, o.Data) }, Started: started})
 		if e.Closed != (reaches != "") || !strings.Contains(e.Why, reaches) || reaches == "" && (e.Why != "" || e.Code != 0) {
 			t.Errorf("%s: %+v", script, e)
 		}

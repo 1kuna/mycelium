@@ -910,10 +910,11 @@ esac
 
 func isolatedWheelCache(t *testing.T, sweep contract.Sweeper) *Cache {
 	t.Helper()
-	state := t.TempDir()
+	state := isolatedBuildTestDir(t)
 	root := filepath.Join(state, "cache", "environments")
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	c := NewWithProjectWheels(root, sweep, run, nil, nil).(*Cache)
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	c.public.fixedStaging, c.project.fixedStaging = 96<<20, 96<<20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
@@ -971,6 +972,7 @@ func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("interrupted install: %v", err)
 			}
+			waitForTestBuildCleanup(t, c)
 			if len(builds("*")) != 0 {
 				t.Fatal("interrupted build left its folder")
 			}
@@ -1096,6 +1098,7 @@ func TestIsolatedInstallReservesBeforeUnpacking(t *testing.T) {
 		t.Fatalf("the next build reserves only %d bytes", next)
 	}
 	registry.take()
+	waitForTestBuildCleanup(t, c)
 	c.project.sweep, c.public.sweep = files.NewSweeper(4<<30), files.NewSweeper(4<<30)
 	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
 	if err != nil {

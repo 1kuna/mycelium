@@ -301,6 +301,8 @@ type machine struct {
 	written map[contract.AttemptRef]written
 	held    map[contract.AttemptRef]string // see contract.AttemptReport
 
+	diskCleanup []contract.DiskCleanupHold
+
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 	inFlight          bool // the last round planned from carried evidence while its own was in flight
 

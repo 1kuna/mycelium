@@ -23,6 +23,23 @@ import (
 	"mycelium/v7/runtime"
 )
 
+// StartupResourceWarning describes limits visible when the worker starts.
+func (*local) StartupResourceWarning(inv contract.Inventory) string {
+	cores := float64(inv.LogicalCPUs)
+	ramLimit, cpuLimit := runtime.WorkerResourceLimits(inv.RAMBytes, cores)
+	var limits []string
+	if ramLimit < inv.RAMBytes {
+		limits = append(limits, fmt.Sprintf("%g GiB RAM", float64(ramLimit)/(1<<30)))
+	}
+	if cpuLimit < cores {
+		limits = append(limits, fmt.Sprintf("%g CPU cores", cpuLimit))
+	}
+	if len(limits) == 0 {
+		return ""
+	}
+	return "Worker process's visible cgroup limits at startup: " + strings.Join(limits, ", ") + ". Regular workers still offer host capacity."
+}
+
 var procMeminfo = "/proc/meminfo"
 
 func meminfo() (map[string]uint64, error) {
@@ -227,26 +244,7 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		}
 	}
 	if len(nvidia) > 0 {
-		info, err := nvidiaQuery(ctx, "pci.bus_id,uuid,name,memory.total,driver_version")
-		ram, _ := totalRAM()
-		for i, g := range nvidia {
-			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(i), Identity: g.addr}
-			row, ok := info[g.addr]
-			switch {
-			case err != nil:
-				d.Fault = "driver_unavailable"
-			case !ok:
-				d.Fault = "not_seen_by_driver"
-			default:
-				d.Fingerprint = row[2] + " " + row[1] + " driver " + row[4]
-				if mib, err := strconv.ParseUint(row[3], 10, 64); err == nil {
-					d.MemoryBytes = mib << 20
-				} else {
-					d.MemoryBytes, d.Unified = ram, true // no card memory of its own
-				}
-			}
-			out = append(out, d)
-		}
+		out = append(out, nvidiaDevices(ctx, nvidia, privateDeviceDirectory(), "/proc/driver/nvidia/gpus")...)
 	}
 	for i, g := range intel {
 		if g.driver != "xe" {
@@ -264,6 +262,87 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+func nvidiaDevices(ctx context.Context, nvidia []pciGPU, privateDevDir, driverGPUs string) []contract.Device {
+	var out []contract.Device
+	info, err := nvidiaQuery(ctx, "pci.bus_id,uuid,name,memory.total,driver_version")
+	nodes := nvidiaNodes(privateDevDir)
+	ram, _ := totalRAM()
+	for i, g := range nvidia {
+		row, ok := info[g.addr]
+		if !ok && nvidiaWithheld(nodes, driverGPUs, g.addr) {
+			continue
+		}
+		d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(i), Identity: g.addr}
+		switch {
+		case err != nil:
+			d.Fault = "driver_unavailable"
+		case !ok:
+			d.Fault = "not_seen_by_driver"
+		default:
+			if privateDevDir != "" && strings.HasPrefix(row[1], "GPU-") {
+				d.Selector = row[1] // PCI ordinal on the host can differ from the worker's ordinal
+			}
+			d.Fingerprint = row[2] + " " + row[1] + " driver " + row[4]
+			if mib, err := strconv.ParseUint(row[3], 10, 64); err == nil {
+				d.MemoryBytes = mib << 20
+			} else {
+				d.MemoryBytes, d.Unified = ram, true // no card memory of its own
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// Containers and systemd PrivateDevices commonly mount a tmpfs over /dev.
+// On a regular devtmpfs, a missing node can indicate a driver fault.
+func privateDeviceDirectory() string {
+	data, _ := os.ReadFile("/proc/self/mountinfo")
+	for line := range strings.Lines(string(data)) {
+		mount, kind, _ := strings.Cut(line, " - ")
+		fields := strings.Fields(mount)
+		if len(fields) > 4 && fields[4] == "/dev" && strings.HasPrefix(kind, "tmpfs ") {
+			return "/dev"
+		}
+	}
+	return ""
+}
+
+// A nil map means there is no reliable private view. An empty map means
+// that view exposes no numbered GPU nodes.
+func nvidiaNodes(dir string) map[uint64]bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	nodes := make(map[uint64]bool)
+	for _, entry := range entries {
+		if suffix, ok := strings.CutPrefix(entry.Name(), "nvidia"); ok {
+			if minor, err := strconv.ParseUint(suffix, 10, 32); err == nil {
+				nodes[minor] = true
+			}
+		}
+	}
+	return nodes
+}
+
+func nvidiaWithheld(nodes map[uint64]bool, driverGPUs, pci string) bool {
+	if nodes == nil {
+		return false
+	}
+	if len(nodes) == 0 {
+		return true
+	}
+	data := readTrim(filepath.Join(driverGPUs, pci, "information"))
+	for line := range strings.Lines(data) {
+		if value, ok := strings.CutPrefix(line, "Device Minor:"); ok {
+			minor, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
+			return err == nil && !nodes[minor]
+		}
+	}
+	return false // a partial device view with no PCI-to-minor mapping is ambiguous
 }
 
 // nvidiaQuery returns nvidia-smi --query-gpu rows keyed by sysfs PCI address.

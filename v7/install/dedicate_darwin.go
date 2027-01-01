@@ -292,6 +292,12 @@ func (p workerProbe) undoDedicatedWorker(ctx context.Context, l Layout, u *user.
 	if err := p.macProcessesIdle(ctx, l, u.Uid, true); err != nil {
 		return undoJobError(err)
 	}
+	// Undo removes the helper that can delete files left by job accounts.
+	if remain, err := worker.AttemptsRemain(l.State()); err != nil {
+		return err
+	} else if remain {
+		return errors.New("finished jobs still have files to clean up here. Let the worker finish, or check myce host status, then retry undo")
+	}
 	return undo()
 }
 

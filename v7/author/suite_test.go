@@ -329,6 +329,41 @@ func TestTrackedOnlyWorktreeInheritance(t *testing.T) {
 	})
 }
 
+func TestTrackedOnlyCredentialOmission(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		".mycelium/adapter.yaml": "project: fixture\ntracked_only: true\n",
+		"data/tracked.txt":       "tracked",
+	})
+	t.Chdir(root)
+	writeFiles(t, root, map[string]string{
+		"data/new.txt":   "unstaged",
+		"data/notes.dat": "-----BEGIN PRIVATE KEY-----\nsynthetic fixture\n-----END PRIVATE KEY-----\n",
+	})
+	d := &Discovery{}
+	opts := PortableOptions{Command: []string{"ls", "data"}, Resolve: true, Discovery: d}
+	if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err != nil {
+		t.Fatal(err)
+	}
+	var warned, advised bool
+	for _, note := range d.Notes {
+		if strings.Contains(note, "git add") {
+			advised = strings.Contains(note, "data/new.txt")
+			if strings.Contains(note, "data/notes.dat") {
+				t.Errorf("credential included in staging advice: %s", note)
+			}
+		}
+		warned = warned || strings.Contains(note, "data/notes.dat") && strings.Contains(note, "look like credentials")
+	}
+	if !warned || !advised {
+		t.Fatalf("missing omission guidance: %v", d.Notes)
+	}
+	opts.Command = []string{"cat", "data/notes.dat"}
+	if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil ||
+		!strings.Contains(err.Error(), "looks like a credential") || strings.Contains(err.Error(), "git add") {
+		t.Fatalf("explicit credential: %v", err)
+	}
+}
+
 func TestPortableTrackedOnlyAdapterSettings(t *testing.T) {
 	const adapter = ".mycelium/adapter.yaml"
 	root, _ := checkout(t, map[string]string{"probe.sh": "echo ok\n"})
@@ -378,6 +413,26 @@ func TestTrackedOnlyImportAdviceFromSubfolder(t *testing.T) {
 	cmd.Files = []string{"helper.py"}
 	if sub, _, err := Portable(t.Context(), cmd, contract.Overrides{}); err != nil || sub.Spec.Files["sub/helper.py"].SizeBytes == 0 {
 		t.Fatalf("retry didn't freeze helper.py: %v", err)
+	}
+}
+
+func TestSubfolderInputMissingFromSnapshot(t *testing.T) {
+	root, _ := checkout(t, map[string]string{".gitignore": "data.txt\n", "sub/report.sh": "cat \"$1\"\n"})
+	writeFiles(t, root, map[string]string{"sub/data.txt": "local data\n"})
+	t.Chdir(filepath.Join(root, "sub"))
+	cmd := PortableOptions{Command: []string{"sh", "report.sh", "data.txt"}, Lock: "none", Resolve: true}
+	_, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err == nil || !strings.Contains(err.Error(), `"data.txt" is missing from the Git snapshot`) ||
+		!strings.Contains(err.Error(), `--input "data.txt"`) {
+		t.Fatalf("expected advice for an input missing from the snapshot, got %v", err)
+	}
+	cmd.Files = []string{"data.txt"}
+	sub, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Spec.Files["sub/data.txt"].SizeBytes == 0 {
+		t.Fatal("explicit input was not sent")
 	}
 }
 
@@ -690,6 +745,82 @@ func TestSuiteTools(t *testing.T) {
 	}
 }
 
+func TestPortableNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64', macos = '13.3'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\n",
+	})
+	t.Chdir(root)
+	d := &Discovery{}
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true, Discovery: d}
+	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
+	if !slices.Equal(sub.Spec.Targets, want) || sub.Spec.HasPlacementReason("targets") ||
+		!strings.Contains(strings.Join(d.Notes, "\n"), "Mycelium inferred these targets") {
+		t.Fatalf("targets: %+v, reasons: %v, notes: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, d.Notes)
+	}
+	opts.OS = "linux"
+	sub, _, err = Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil || !slices.Equal(sub.Spec.Targets, want[:1]) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("legacy OS selection: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+}
+
+func TestPortableInferredPixiTargetKey(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64']\n",
+		"pixi.lock": "version: 7\nplatforms: [linux-64]\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	inferred, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.OS = "linux"
+	explicit, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(inferred.Spec.Targets, explicit.Spec.Targets) || inferred.Spec.SubmissionKey != explicit.Spec.SubmissionKey {
+		t.Fatalf("inferred %v (%s), explicit %v (%s)", inferred.Spec.Targets, inferred.Spec.SubmissionKey, explicit.Spec.Targets, explicit.Spec.SubmissionKey)
+	}
+}
+
+func TestPlainProductionNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	class := "production"
+	overrides := contract.Overrides{Class: &class}
+	if _, _, err := Portable(t.Context(), opts, overrides); err == nil || !strings.Contains(err.Error(), productionTargets) {
+		t.Fatalf("expected plain production without explicit targets to be refused, got %v", err)
+	}
+	opts.OS = "linux"
+	sub, _, err := Portable(t.Context(), opts, overrides)
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("plain production targets: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+
+	root, _ = checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', 'win-64', 'linux-ppc64le']\n",
+		"pixi.lock": "version: 7\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts.OS = ""
+	sub, _, err = Portable(t.Context(), opts, overrides)
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) {
+		t.Fatalf("plain production with string platforms: %+v, error: %v", sub.Spec.Targets, err)
+	}
+}
+
 // A settings file stops a job only when it holds a secret. The tests' secrets
 // are made up.
 func TestSecretSetting(t *testing.T) {
@@ -829,7 +960,8 @@ func TestNameFiles(t *testing.T) {
 	if got := n.places([]string{"report/"}); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "data/c.npz", "local-only", "out", "scene.json", "set", "report"}) {
 		t.Fatalf("places %q", got)
 	}
-	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/c.npz") {
+	if len(n.notes) != 2 || !slices.Contains(n.notes, fmt.Sprintf("Path in command text changes from %q to %q on the worker.", other+"/scene.json", "scene.json")) ||
+		!slices.ContainsFunc(n.notes, func(note string) bool { return strings.Contains(note, "add --input data/c.npz") }) {
 		t.Fatalf("notes %q", n.notes)
 	}
 	writeFiles(t, dir, map[string]string{"local-only/w.sh": "echo hi > out/log\n"})
@@ -851,7 +983,7 @@ func TestNameFiles(t *testing.T) {
 		command    []string
 		want       string
 	}{
-		{command: []string{"python", "local-only/broken.py"}, want: "Add --input local-only/helper.py"},
+		{command: []string{"python", "local-only/broken.py"}, want: "outside the Git snapshot. To send the imports, add --input local-only/helper.py"},
 		{command: []string{"python", other + "/set"}, want: "add --input " + other + "/set"},
 		{command: []string{"cat", ".env.local"}, want: "looks like a credential"},
 		{bare: []string{".env.local"}, command: []string{"true"}, want: "looks like a credential"},
@@ -860,7 +992,7 @@ func TestNameFiles(t *testing.T) {
 		{command: []string{"cat", other + "/home/prod.env"}, want: "--input prod.env="},
 		{command: []string{"cat", other + "/home/openai_api_key.txt"}, want: "credentials stay"},
 		{command: []string{"cat", other + "/home/id_rsa_work"}, want: "credentials stay"},
-		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
+		{production: true, command: []string{"python", "local-only/try.py"}, want: `"local-only/try.py" is missing from the Git snapshot`},
 		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},
 	} {
 		if _, _, err := name(tc.production, tc.inputs, tc.bare, tc.command...); err == nil || !strings.Contains(err.Error(), tc.want) {

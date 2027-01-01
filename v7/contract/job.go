@@ -146,6 +146,7 @@ type Job struct {
 	// other attempt shared them while it held them (contract.SharesDevice);
 	// false when it could share them. Absent when no attempt record is known.
 	DeviceExclusive *bool      `json:"device_exclusive,omitempty"`
+	LastWaitReason  string     `json:"last_wait_reason,omitempty"` // placement reason before the current command start
 	AssignedAt      *time.Time `json:"assigned_at,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	WorkerStartedAt *time.Time `json:"worker_started_at,omitempty"`
@@ -734,7 +735,6 @@ type FleetNumbers struct {
 	IdleWhileWaitingDefectSlotHours      float64 `json:"idle_while_waiting_defect_slot_hours"`
 	IdleWhileWaitingLegitimateSlotHours  float64 `json:"idle_while_waiting_legitimate_slot_hours"`
 	IdleWhileWaitingOpportunitySlotHours float64 `json:"idle_while_waiting_opportunity_slot_hours"`
-	UnreasonedPins                       int     `json:"unreasoned_pins"`
 	GPUBusyShare                         float64 `json:"gpu_busy_share"`
 }
 
@@ -774,6 +774,7 @@ type CompactMachine struct {
 	WheelImageViewFailure string `json:"wheel_image_view_failure,omitempty"`
 	IsolatedPythonBuilds  string `json:"isolated_python_builds,omitempty"`
 	NPMCacheProtection    string `json:"npm_cache_protection,omitempty"`
+	CgroupWarning         string `json:"cgroup_warning,omitempty"`
 }
 
 type CompactLocal struct {

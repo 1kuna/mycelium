@@ -505,6 +505,6 @@ func (f *fakeQueue) CapacityHistory(_, _ time.Time) ([]contract.CapacityMiss, er
 	return f.view.CapacityHistory, f.errs["CapacityHistory"]
 }
 
-func (f *fakeQueue) Reliability(_, _ time.Time) (contract.Reliability, error) {
-	return contract.Reliability{}, f.errs["Reliability"]
+func (f *fakeQueue) ReadHealthHistory(_ context.Context, _, _, _ time.Time) (contract.Reliability, contract.HealthHistory, error) {
+	return contract.Reliability{}, contract.HealthHistory{}, f.errs["Reliability"]
 }

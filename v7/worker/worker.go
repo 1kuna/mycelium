@@ -79,6 +79,8 @@ type Config struct {
 
 	BinarySHA256  string
 	WorkerService string
+	// StartupResourceWarning runs once after the first hardware reading.
+	StartupResourceWarning func(contract.Inventory) string
 
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
@@ -789,6 +791,12 @@ func (w *worker) start(ctx context.Context) error {
 		return err
 	}
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
+	if warning := w.cfg.StartupResourceWarning; warning != nil {
+		inv.CgroupWarning = warning(inv)
+		if inv.CgroupWarning != "" {
+			log.Printf("worker: %s", inv.CgroupWarning)
+		}
+	}
 	w.ramProbeInventory(&inv)
 	inv.WheelImages, inv.SourceParts = false, true
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
@@ -2538,6 +2546,7 @@ func (w *worker) refreshInventory(ctx context.Context) bool {
 	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
+	inv.CgroupWarning = w.inventory.CgroupWarning
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.TargetedIsolatedStaging, inv.UnhashedImages = w.inventory.TargetedIsolatedStaging, w.inventory.UnhashedImages
 	for i := range inv.Lanes {

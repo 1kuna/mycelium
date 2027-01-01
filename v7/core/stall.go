@@ -163,7 +163,8 @@ func (q *Queue) setupOf(a *store.Attempt) string {
 	return what
 }
 
-// setupStatus reports preparation time and how long its check has been quiet.
+// setupStatus reports preparation time and gives the owner a way to release a
+// quiet check. The sample cannot tell a hung check from one waiting on I/O.
 func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	now := q.clock.Now()
 	if !q.settingUp(j, a, now) {
@@ -172,6 +173,12 @@ func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
 	if silent := q.reading(a).SetupQuiet; j.Spec.Logs != "none" && silent >= time.Minute {
 		s += ", its check silent for " + silent.Round(time.Second).String()
+		// A healthy check can wait minutes on a download, so suggest this late.
+		if silent >= 10*time.Minute {
+			project := "'" + strings.ReplaceAll(j.Spec.Project, "'", `'\''`) + "'"
+			s += ". If it is stuck, free the machine and keep the job: myce pause " + j.ID + " --project " + project +
+				" --yield --confirm-restart --reason 'extension check is silent'"
+		}
 	}
 	return s
 }

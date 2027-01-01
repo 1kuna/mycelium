@@ -26,7 +26,8 @@ type Sent struct {
 	Deleted []string          `json:"deleted,omitempty"`
 	Left    []string          `json:"left_out,omitempty"`
 
-	leftUntracked bool
+	unstaged       []string
+	credentialNote string
 }
 
 // Uncommitted reports that the job's files aren't those of the base commit.
@@ -133,12 +134,17 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 			untracked += ignored
 		}
 	}
-	var add, credentials []string
+	var add, credentials, localCredentials []string
 	for _, name := range strings.Split(untracked, "\x00") {
 		switch {
 		case name == "":
 		case s.trackedOnly && !slices.Contains(s.Paths, name):
-			sent.leftUntracked = true
+			local := filepath.Join(root, name)
+			if holdsCredential(name, local) || privateKey(local) {
+				localCredentials = append(localCredentials, name)
+			} else {
+				sent.unstaged = append(sent.unstaged, name)
+			}
 		case strings.HasSuffix(name, "/"):
 			sent.Left = append(sent.Left, name+" (a separate Git repository)")
 		case holdsCredential(name, filepath.Join(root, name)) || privateKey(filepath.Join(root, name)):
@@ -149,6 +155,9 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	}
 	if len(credentials) > 0 {
 		return "", nil, refusal(64, "nothing was sent: "+strings.Join(credentials, ", ")+" is new and looks like a credential. Add it to .gitignore, and it stays on this machine")
+	}
+	if len(localCredentials) > 0 {
+		sent.credentialNote = fmt.Sprintf("Unstaged files %q stay here because they look like credentials.", localCredentials)
 	}
 	if len(add) > 0 {
 		args := []string{"--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"}

@@ -27,9 +27,14 @@ func TestDarwinUtilitySupervisor(t *testing.T) {
 				test -z "${XPC_SERVICE_NAME:-}" || exit 1
 				trap 'exit 23' TERM
 				printf '%s\n' "$$"
+				# Darwin's Bash can leave a TERM trap pending if the signal
+				# arrives as read starts. Keep the signal case out of read.
+				if [ "$1" = true ]; then
+					while :; do /bin/sleep 0.01; done
+				fi
 				read -r code
 				exit "$code"
-			`)
+			`, "utility-supervisor", strconv.FormatBool(test.signal))
 			cmd.Env = []string{}
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 			clampJobSupervisor(cmd, test.tool)

@@ -31,13 +31,15 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	var webhooks *contract.WebhookFailures
 	var reliability *contract.Reliability
+	var history *contract.HealthHistory
 	if err == nil && project == "" {
 		webhooks, err = webhookFailures(r.Context(), s.q, v)
 	}
 	if err == nil && project == "" {
 		var counts contract.Reliability
-		counts, err = s.q.Reliability(from, through)
-		reliability = &counts
+		var days contract.HealthHistory
+		counts, days, err = s.q.ReadHealthHistory(r.Context(), from, through, v.At)
+		reliability, history = &counts, &days
 	}
 	if err != nil {
 		fail(w, err)
@@ -45,7 +47,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	report := healthOf(v, project, from, through)
-	report.Reliability = reliability
+	report.Reliability, report.LastTwoDays = reliability, history
 	report.Webhooks = webhooks
 	if project == "" {
 		var state struct{ Failure *contract.AlertFailure }
@@ -185,6 +187,11 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 		for _, m := range v.Machines {
 			row := &machine(m.ID).row
 			row.MachineCare = m.Inventory.MachineCare
+			for _, hold := range v.DiskCleanup[m.ID] {
+				if v.At.Sub(hold.Since) >= time.Hour {
+					row.DiskCleanup = append(row.DiskCleanup, hold)
+				}
+			}
 			row.Down, row.LastSeen, row.Leftover, row.OOMD = m.Silent && m.Off == "", m.LastSeen, m.BuildCleanup, m.Inventory.OOMD
 			for _, a := range m.Running {
 				if a.UnconfirmedCustody && len(a.Devices) > 0 && !a.CustodyInactiveAt.IsZero() &&

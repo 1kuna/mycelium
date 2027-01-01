@@ -109,6 +109,13 @@ func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetrie
 
 func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
+	if summary && report.LastTwoDays != nil {
+		h := report.LastTwoDays
+		fmt.Fprintf(&text, "24 hours ending %s | previous 24 hours\n", report.Through.Local().Format("Jan 2, 3:04 PM MST"))
+		fmt.Fprintf(&text, "Worked first try — %s | %s\n", firstTryText(h.Latest), firstTryText(h.Previous))
+		fmt.Fprintf(&text, "Metered CPU time tied to one OS or computer — %s | %s\n", cpuPlacementText(h.Latest), cpuPlacementText(h.Previous))
+		fmt.Fprintf(&text, "Wait for jobs running up to %d seconds — %s | %s\n\n", contract.ShortJobSeconds, shortWaitText(h.Latest), shortWaitText(h.Previous))
+	}
 	window := report.Through.Sub(report.From)
 	length := window.String()
 	if window%time.Hour == 0 {
@@ -130,7 +137,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		fmt.Fprintf(&text, "Capacity evidence for %s. Eligible jobs are counted individually and may share the same capacity.\n", period)
 		fmt.Fprintln(&text, "Idle hours count a CPU pool with a free core, or an unused device, while ready work waited. Each hour has one reason: the one nearest to being solved.")
 	}
-	printReliability(&text, report.Reliability)
+	if !summary || report.LastTwoDays == nil {
+		printReliability(&text, report.Reliability)
+	}
 	_ = printPipelines(&text, report.Pipelines)
 	if failure := report.AlertFailure; failure != nil {
 		action := "Retrying automatically."
@@ -220,6 +229,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 				fmt.Fprintf(&text, "  Release unconfirmed for attempt %s/%d on %s after %s. Check this worker's log for custody or check-in errors.\n",
 					hold.Ref.Job, hold.Ref.Attempt, strings.Join(hold.Devices, ", "), report.Now.Sub(hold.Since).Round(time.Second))
 			}
+			for _, hold := range m.DiskCleanup {
+				fmt.Fprintf(&text, "  Disk cleanup pending for attempt %s/%d. %s %s\n", hold.Ref.Job, hold.Ref.Attempt, hold.Reason, hold.Next)
+			}
 			if l := m.Leftover; l != nil {
 				fmt.Fprintf(&text, "  Clearing a stopped environment setup: %s.", l.Cause.Reason)
 				if l.Next != "" {
@@ -285,6 +297,33 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+func firstTryText(d *contract.HealthDay) string {
+	if d == nil || d.Finished == 0 {
+		return "no finished-job data"
+	}
+	return fmt.Sprintf("%.1f%% (%d/%d), %d interrupted or delayed by Mycelium, %d command failures, %d unknown",
+		100*float64(d.FirstTry)/float64(d.Finished), d.FirstTry, d.Finished, d.Interrupted, d.CommandFailed, d.Unknown)
+}
+
+func cpuPlacementText(d *contract.HealthDay) string {
+	if d == nil || d.CPUHours <= 0 {
+		return "no metered CPU time"
+	}
+	return fmt.Sprintf("%.1f%% (%.1f h one OS, %.1f h one computer, %.1f h total)",
+		100*(d.OneOSHours+d.OneHostHours)/d.CPUHours, d.OneOSHours, d.OneHostHours, d.CPUHours)
+}
+
+func shortWaitText(d *contract.HealthDay) string {
+	if d == nil {
+		return "no retained timing data"
+	}
+	if d.ShortJobs == 0 {
+		return fmt.Sprintf("no short jobs measured, %d missing timing", d.MissingTiming)
+	}
+	return fmt.Sprintf("%.2f s median, %.2f s 90th percentile (%d measured, %d missing timing)",
+		*d.MedianSeconds, *d.P90Seconds, d.ShortJobs, d.MissingTiming)
 }
 
 func printReliability(out io.Writer, r *contract.Reliability) {

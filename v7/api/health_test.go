@@ -151,6 +151,25 @@ func TestHealthOpeningProgress(t *testing.T) {
 	}
 }
 
+func TestHealthShowsOverdueDiskCleanup(t *testing.T) {
+	aged := contract.DiskCleanupHold{
+		Ref: contract.AttemptRef{Job: "fixture", Attempt: 1}, Since: t0.Add(-time.Hour),
+		Reason: "Owner UID 0. Permission denied.", Next: "Fix permissions on the worker.",
+	}
+	recent := aged
+	recent.Ref.Attempt++
+	recent.Since = recent.Since.Add(time.Second)
+	v := contract.View{At: t0, Machines: []contract.MachineView{{ID: "m1"}},
+		DiskCleanup: map[string][]contract.DiskCleanupHold{"m1": {aged, recent}}}
+	got := healthOf(v, "", t0.Add(-contract.HealthWindow), t0)
+	if len(got.Machines) != 1 || !slices.Equal(got.Machines[0].DiskCleanup, []contract.DiskCleanupHold{aged}) {
+		t.Fatalf("wrong overdue cleanup: %+v", got.Machines)
+	}
+	if scoped := healthOf(v, "fixture", t0.Add(-contract.HealthWindow), t0); len(scoped.Machines) != 0 {
+		t.Fatalf("project health exposed fleet cleanup: %+v", scoped.Machines)
+	}
+}
+
 func TestHealthReportsUnconfirmedCardReleaseWithoutWaitingJobs(t *testing.T) {
 	aged := contract.RunningAttempt{
 		Ref: contract.AttemptRef{Job: "original", Attempt: 2}, Devices: []string{"xpu:0"},

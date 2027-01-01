@@ -165,6 +165,7 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 		name                                                 string
 		loaded, noSession, detached, newJob, loginDuringUndo bool
 		restoreFails, startFails, interruptDuringStop        bool
+		filesRemain                                          bool
 		wantError                                            string
 		wantEvents                                           []string
 	}{
@@ -177,6 +178,7 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 		{name: "cancelled during stop", loaded: true, interruptDuringStop: true, wantError: "context canceled", wantEvents: []string{"bootout", "bootstrap"}},
 		{name: "worker starts after failed undo and again after retry", loaded: true, restoreFails: true, wantError: "could not restore test setting", wantEvents: []string{"bootout", "undo", "bootstrap"}},
 		{name: "restart fails", loaded: true, startFails: true, wantError: "launchctl bootstrap " + domain, wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "finished job still has files", loaded: true, filesRemain: true, wantError: "files to clean up", wantEvents: []string{"bootout", "bootstrap"}},
 		{name: "detached supervisor without GUI", detached: true, noSession: true, wantError: "jobs finish"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -191,6 +193,16 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 			}
 			if err := writeFile(l.Unit(), nil, 0o600); err != nil {
 				t.Fatal(err)
+			}
+			if tc.filesRemain {
+				root := filepath.Join(l.State(), "attempts", "job-1")
+				if err := writeJSON(filepath.Join(l.State(), "custody", "job-1.json"), map[string]any{
+					"ref": contract.AttemptRef{Job: "job", Attempt: 1},
+					"dirs": contract.AttemptDirs{Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"),
+						Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch")},
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

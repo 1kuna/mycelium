@@ -1411,14 +1411,45 @@ func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 		t.Fatalf("the machines run %v, want one and two", on)
 	}
 
-	// Only the guest can run this target. A donor would keep the recipe.
+	// Only the guest can run this target. It depends on a donor and has a
+	// separate scratch disk, so it cannot promise private attempt custody.
 	private := work("private", time.Hour, 2, 1, "linux").v
 	private.Ephemeral = true
-	private.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "locked", LockFile: "uv.lock"}
-	s := w.snapshot()
-	s.Machines, s.Jobs = s.Machines[1:], []contract.JobView{private}
-	if p := New().Plan(s); len(p.Starts) != 0 || !strings.Contains(p.Reasons[private.ID].Detail, "private environment") {
-		t.Fatalf("private job got starts %+v, reason %+v", p.Starts, p.Reasons[private.ID])
+	for _, recipe := range []*contract.EnvironmentRecipe{nil, {Key: "locked", LockFile: "uv.lock"}} {
+		private.Variants[0].Environment = recipe
+		s := w.snapshot()
+		s.Machines, s.Jobs = s.Machines[1:], []contract.JobView{private}
+		if p := New().Plan(s); len(p.Starts) != 0 || !strings.Contains(p.Reasons[private.ID].Detail, "private work") {
+			t.Fatalf("private job got starts %+v, reason %+v", p.Starts, p.Reasons[private.ID])
+		}
+	}
+}
+
+func TestGuestRAMCountsAgainstHost(t *testing.T) {
+	for _, hostGB := range []uint64{8, 16} {
+		t.Run(fmt.Sprint(hostGB), func(t *testing.T) {
+			const overhead = gb / 2
+			mac := box("mac", 8, hostGB, "darwin")
+			donor := box("donor", 8, 32, "linux")
+			mac.Inventory.Lanes = []contract.ExecutionLane{
+				{Kind: mac.Inventory.Kind},
+				{Kind: donor.Inventory.Kind, From: donor.ID, GuestRAM: overhead},
+			}
+			w := newWorld(mac)
+			j := work("linux-command", time.Minute, 2, 2, "linux")
+			j.v.Variants[0].FirstRunHost = 2 * gb
+			w.submit(j)
+			p := New().Plan(w.snapshot())
+			if len(p.Starts) != 1 || p.Starts[0].Expected["ram"] != 2*gb+overhead {
+				t.Fatalf("want a grant charging payload and guest RAM, got %+v", p.Starts)
+			}
+
+			j.v.Variants[0].MinHostBytes = hostGB * gb
+			p = New().Plan(w.snapshot())
+			if len(p.Starts) != 0 {
+				t.Fatalf("job requiring all host RAM must leave room for the guest: %+v", p.Starts)
+			}
+		})
 	}
 }
 

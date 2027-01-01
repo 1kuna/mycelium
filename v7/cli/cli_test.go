@@ -1512,7 +1512,7 @@ func TestSubmissionNoticePrintsConfirmedMissingTools(t *testing.T) {
 		text := out.String()
 		want := "This job is waiting. No computer that could run it has: " + strings.Join(tc.tools, ", ") + ". It will start when one does.\n"
 		if !strings.HasPrefix(text, want) ||
-			strings.Contains(text, "submit.md#tools") != tc.wantLink {
+			strings.Contains(text, "environments.md#tools-for-a-command") != tc.wantLink {
 			t.Fatalf("submission notice for %v: %q", tc.tools, text)
 		}
 	}
@@ -1540,6 +1540,18 @@ func TestStatusPrintsWheelImageWithdrawal(t *testing.T) {
 	defer srv.Close()
 	out, stderr, code := runCLI(t, srv.URL, "", "status")
 	if code != 0 || !strings.Contains(out, "worker-a") || !strings.Contains(out, reason) {
+		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
+func TestStatusPrintsStartupResourceWarning(t *testing.T) {
+	const warning = "Worker process's visible cgroup limits at startup: 8 GiB RAM, 2 CPU cores."
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"hyphas":[{"id":"worker-a","cgroup_warning":%q}]}`, warning)
+	}))
+	defer srv.Close()
+	out, stderr, code := runCLI(t, srv.URL, "", "status")
+	if code != 0 || !strings.Contains(out, "worker-a "+warning) {
 		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
 	}
 }
@@ -2735,6 +2747,10 @@ func TestPortableNativeVariants(t *testing.T) {
 		return *request.Spec
 	}
 	base := resolve()
+	gpu := resolve("--gpu", "--lock", "none")
+	if want := []string{"cuda", "metal", "xpu"}; !slices.Equal(gpu.Needs.Platform.Required, want) {
+		t.Fatalf("GPU platforms = %v, want %v", gpu.Needs.Platform.Required, want)
+	}
 	t.Run("native builds honor the requested system", func(t *testing.T) {
 		spec := resolve("--os", "linux/amd64")
 		variants, err := env.Variants(spec, nil)
@@ -3018,6 +3034,47 @@ await import('https://example.org/private')`,
 	}
 }
 
+func TestPortableReportsMappedCommandPaths(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.resolveEligible = true
+	external := filepath.Join(t.TempDir(), "external")
+	if err := os.Mkdir(external, 0755); err != nil {
+		t.Fatal(err)
+	}
+	input, output := filepath.Join(external, "fixture.txt"), filepath.Join(external, "run.log")
+	if err := os.WriteFile(input, []byte("fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("cat %s %s > %s", shellWord(input), shellWord(input), shellWord(output))
+	for _, flag := range []string{"--resolve", "--id-only"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--lock", "none", flag, "--", "sh", "-c", script)
+		if code != 0 {
+			t.Fatalf("%s exited %d: %s", flag, code, diagnostic)
+		}
+		for from, to := range map[string]string{input: "fixture.txt", output: "outside-external/run.log"} {
+			note := fmt.Sprintf("Path in command text changes from %q to %q", from, to)
+			if strings.Count(diagnostic, note) != 1 {
+				t.Errorf("%s should print %q once: %s", flag, note, diagnostic)
+			}
+		}
+		var spec contract.Spec
+		if flag == "--resolve" {
+			var request adviceRequest
+			if json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &request) != nil || request.Spec == nil {
+				t.Fatal("missing resolve spec")
+			}
+			spec = *request.Spec
+		} else if err := json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"sh", "-c", "cat fixture.txt fixture.txt > outside-external/run.log"}
+		if !slices.Equal(spec.Run.Command, want) {
+			t.Errorf("%s command = %q, want %q", flag, spec.Run.Command, want)
+		}
+	}
+}
+
 func TestPortableLockSelection(t *testing.T) {
 	standInPixi(t)
 	files := map[string]string{
@@ -3262,6 +3319,12 @@ func TestPortableLockSelection(t *testing.T) {
 		first, code := run(reqs, "retry")
 		if code != 0 || len(f.jobs) != 1 || f.jobs[f.keys["retry"]].Spec.Environment.LockFile != reqs {
 			t.Fatalf("retry: %d %s", code, first)
+		}
+		if out, code := run(reqs, "retry"); code != 65 || !strings.Contains(out, "submission_key_conflict") || !strings.Contains(out, "myce wait "+f.keys["retry"]) {
+			t.Fatalf("retry of acknowledged key with changed checkout: %d %s", code, out)
+		}
+		if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
+			t.Fatalf("restore original checkout: %v %s", err, out)
 		}
 		if again, code := run(reqs, "retry"); code != 0 || again != first || len(f.jobs) != 1 {
 			t.Fatalf("repeated retry: %d %s", code, again)
@@ -3577,6 +3640,53 @@ func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil || got.JobID != jobID || got.Status != contract.StateQueued ||
 		f.jobs[jobID].Spec.JobPriority != "urgent" || len(got.Spec.Files[SourceBundle].SHA256) != 64 {
 		t.Fatalf("receipt %s: %v", data, err)
+	}
+}
+
+func TestPortableSourceEditKeepsAcknowledgedReceipt(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	original, err := os.ReadFile("job.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "--id-only", "--lock", "none", "--key", "fixed-source", "--", "cat", "job.yaml"}
+	first, diagnostic, code := runCLI(t, url, "", args...)
+	if code != 0 || strings.TrimSpace(first) != jobID {
+		t.Fatalf("original exit %d: %s %s", code, first, diagnostic)
+	}
+	path := onlyReceipt(t)
+	for _, commit := range []bool{false, true} {
+		accepted, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("job.yaml", []byte("changed source\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			commitProject(t, ".")
+		}
+		requests := len(f.requests)
+		out, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 65 || out != "" || !strings.Contains(diagnostic, "submission_key_conflict") ||
+			!strings.Contains(diagnostic, "myce wait "+jobID) || slices.Contains(f.requests[requests:], "POST /api/jobs") {
+			t.Errorf("source changed (committed=%t): exit %d, %s %s, %d new requests", commit, code, out, diagnostic, len(f.requests)-requests)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, accepted) {
+			t.Errorf("source changed (committed=%t): acknowledged receipt was replaced (%v)", commit, err)
+		}
+		if commit {
+			if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
+				t.Fatalf("restore original commit: %v %s", err, out)
+			}
+		} else if err := os.WriteFile("job.yaml", original, 0644); err != nil {
+			t.Fatal(err)
+		}
+		out, diagnostic, code = runCLI(t, url, "", args...)
+		if code != 0 || out != first || len(f.jobs) != 1 {
+			t.Fatalf("original source restored: exit %d, %s %s, jobs %d", code, out, diagnostic, len(f.jobs))
+		}
 	}
 }
 
@@ -4561,5 +4671,57 @@ func TestProjectRetryMovesLocalPaths(t *testing.T) {
 	}
 	if line := retry("--", "./make"); !strings.Contains(line, "-- "+root+"/make") {
 		t.Error(line)
+	}
+}
+
+func TestRunNamesUnstagedChildrenOfTrackedOnlyFolders(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.MkdirAll("tests/unit", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		".mycelium/adapter.yaml": "project: example\ntracked_only: true\n",
+		"tests/.gitignore":       "ignored.py\n",
+		"tests/unit/staged.py":   "staged",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "add", "tests").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %s (%v)", out, err)
+	}
+	f, url := newFake(t)
+	submit := func() (contract.Spec, string) {
+		t.Helper()
+		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--lock", "none", "--input", "tests/unit/supplied.py", "--", "echo", "tests", "tests/unit", "tests")
+		var spec contract.Spec
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil {
+			t.Fatalf("submit exited %d: %s", code, diagnostic)
+		}
+		return spec, diagnostic
+	}
+	if err := os.WriteFile("tests/unit/supplied.py", []byte("explicit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := submit()
+	for _, name := range []string{"tests/unit/new_test.py", "tests/unit/ignored.py", "elsewhere.py"} {
+		if err := os.WriteFile(name, []byte("local"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, diagnostic := submit()
+	if strings.Count(diagnostic, "tests/unit/new_test.py") != 1 || !strings.Contains(diagnostic, "git add") {
+		t.Errorf("wanted one path-specific warning with git add advice, got %q", diagnostic)
+	}
+	_, warning, _ := strings.Cut(diagnostic, "note: tracked_only left out")
+	warning, _, _ = strings.Cut(warning, "\n")
+	for _, name := range []string{"tests/unit/staged.py", "tests/unit/supplied.py", "tests/unit/ignored.py", "elsewhere.py"} {
+		if strings.Contains(warning, name) {
+			t.Errorf("unexpected warning about %s: %q", name, diagnostic)
+		}
+	}
+	if before.SubmissionKey != after.SubmissionKey || contract.SubmissionFingerprint(before) != contract.SubmissionFingerprint(after) {
+		t.Fatal("omitted files changed the submission key or fingerprint")
 	}
 }

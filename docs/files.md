@@ -120,7 +120,7 @@ advanced:
 Each path is one regular file in the work folder. Missing files are optional.
 If a declared path cannot be read, reaches a symlink or folder, or cannot
 be uploaded, the failure names that path and explains why. Fetch published
-reports with `myce result JOB_ID --attempt N --out DIR`. The job stays failed
+reports under `DIR/kept/` with `myce result JOB_ID --attempt N --out DIR`. The job stays failed
 with its original exit code. `format` is optional and recorded with the file.
 
 ### Moving extensions and stages off NAS paths
@@ -436,13 +436,15 @@ newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).
 A later attempt gets its checkpoint from the queue, which reads whichever copy
 it has. If the queue's disk is lost, the hourly database backup and the NAS
 restore the job and its checkpoint. The backup can be up to an hour old, so
-the job may resume from an earlier save than its newest. `due()` uses the measured save time and the host's
-measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
-the interval. A save never waits for the previous one's upload. The worker
-publishes the newest save, and the folder keeps only the newest save, the
-newest accepted one and the one being uploaded, so a slow or unreachable
-queue doesn't fill the disk. A planned stop releases host capacity after the
-command exits and the queue confirms release. The attempt can still publish its
+the job may resume from an earlier save than its newest. `due()` uses the last
+save's local duration and file sizes, along with the host's measured
+interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`), to pick the interval.
+It prices size at a reference rate of 64 MiB/s. Save explicitly on a stop or at
+completion regardless of `due()`. A save never waits for the previous one's
+upload. The worker publishes the newest save, and the folder keeps only the
+newest save, the newest accepted one and the one being uploaded, so a slow or
+unreachable queue doesn't fill the disk. A planned stop releases host capacity
+after the command exits and the queue confirms release. The attempt can still publish its
 final save until a newer attempt takes over or the job ends. A sudden loss
 resumes from the newest accepted save. `save(value)` and
 `load()` handle JSON; `format="torch"` handles PyTorch state that resumes on

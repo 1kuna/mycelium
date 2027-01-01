@@ -6037,9 +6037,23 @@ func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
 	if got := e.job(child).WorkerDataPending; got[d.Ref.Attempt] != "m1" {
 		t.Fatalf("pending deletion not shown: %v", got)
 	}
+	// An older worker's exit report alone still leaves custody to settle.
+	if st, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil || st.Quiescent || len(st.WaitingFor) == 0 {
+		t.Fatalf("unsettled exit lost its waiting reason: %+v %v", st, err)
+	}
+	r.DiskCleanupSince, r.FilesStay, r.Held = e.clock.Now(), true, "permission denied"
+	if reply := e.checkin("m1", "s", r); len(reply.ReleaseAcks) != 0 || len(reply.DeletionAcks) != 0 {
+		t.Fatalf("disk cleanup acknowledged as deletion: %+v", reply)
+	}
+	if st, err := e.q.HostState(e.ctx, "m1"); err != nil || !st.Quiescent || len(st.DiskCleanup) != 1 {
+		t.Fatalf("abandoned attempt still holds the host: %+v %v", st, err)
+	}
+	if got := e.job(child); got.WorkerDataPending[d.Ref.Attempt] != "m1" || got.WorkerDataDeletions[d.Ref.Attempt].Verified {
+		t.Fatalf("abandoned attempt lost its deletion obligation: %v %v", got.WorkerDataPending, got.WorkerDataDeletions)
+	}
+	r.DiskCleanupSince, r.FilesStay, r.Held = time.Time{}, false, ""
 	r.Phase, r.Deletion = contract.PhaseReleased, &contract.DeletionReceipt{Machine: "m1", Verified: true, At: t0,
 		Removed: []string{"attempt_tree", "custody_payload"}}
-	e.checkin("m1", "s", r) // releases the ended attempt
 	if reply := e.checkin("m1", "s", r); !slices.Contains(reply.DeletionAcks, d.Ref) {
 		t.Fatalf("abandoned attempt's receipt not acknowledged: %+v", reply)
 	}

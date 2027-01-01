@@ -133,7 +133,11 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
-	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning), setupPhaseText(j.WorkerSetup))
+	lastWait := ""
+	if j.LastWaitReason != "" {
+		lastWait = "Last wait: " + strings.ReplaceAll(j.LastWaitReason, "_", " ")
+	}
+	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), lastWait, oneLine(j.CheckpointWarning), setupPhaseText(j.WorkerSetup))
 }
 
 func setupPhaseText(setup *contract.WorkerSetup) string {
@@ -398,6 +402,9 @@ func machineLines(machines []contract.CompactMachine) string {
 		}
 		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
 			fmt.Fprintf(&out, "%s wheel images unavailable: %s\n", m.ID, reason)
+		}
+		if warning := oneLine(m.CgroupWarning); warning != "" {
+			fmt.Fprintf(&out, "%s %s\n", m.ID, warning)
 		}
 	}
 	for _, text := range order {

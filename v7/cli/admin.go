@@ -26,12 +26,18 @@ import (
 const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST (--agents=true|false | --shared=true|false [flags])"
 
 // host turns a machine or one device off or on, or reads its state; --wait
-// reads until fresh reports show no known work or cleanup left.
+// reads until fresh reports show no known work or unresolved process custody.
 func host(ctx context.Context, s stdio, args []string) error {
+	if showSubcommandHelp(s, args, hostUsage) {
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New(hostUsage)
 	}
 	action := args[0]
+	if action == "list" {
+		return fail(2, "unknown command %q. Use myce status --sections machines to list machines", "host list")
+	}
 	if action != "off" && action != "on" && action != "status" && action != "profile" {
 		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
 	}
@@ -43,7 +49,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 	var h contract.HostHold
 	timeout := 30 * time.Second
 	if action == "off" || action == "status" {
-		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
+		f.BoolVar(&waitFlag, "wait", false, "wait for a fresh worker report with no work or unresolved process custody")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 	}
 	var shared, agents bool
@@ -219,8 +225,8 @@ func maintenanceArg(value string) string {
 
 var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody unchanged")
 
-// waitQuiescent re-reads the host until fresh reports show no known work or
-// cleanup. Waiting only observes: a timeout releases nothing.
+// waitQuiescent re-reads the host until fresh reports show no work or
+// unresolved process custody. Waiting only observes: a timeout releases nothing.
 func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte, request contract.HostOff) ([]byte, error) {
 	observedOff := false
 	var holdID string

@@ -248,7 +248,33 @@ type AttemptTally struct {
 	Hours    float64 `json:"hours"`
 }
 
+// HealthHistory compares consecutive 24-hour windows ending at HealthReport.Through.
+// A missing day is outside record retention.
+type HealthHistory struct {
+	Latest   *HealthDay `json:"latest"`
+	Previous *HealthDay `json:"previous"`
+}
+
+// ShortJobSeconds is the maximum total recorded command time for the wait sample.
+const ShortJobSeconds = 60
+
+type HealthDay struct {
+	Finished      int      `json:"finished"`
+	FirstTry      int      `json:"succeeded_first_try"`
+	Interrupted   int      `json:"interrupted_or_delayed_by_mycelium"`
+	CommandFailed int      `json:"command_failed"`
+	Unknown       int      `json:"unknown"`
+	CPUHours      float64  `json:"metered_cpu_hours"`
+	OneOSHours    float64  `json:"cpu_hours_one_os"`
+	OneHostHours  float64  `json:"cpu_hours_one_computer"`
+	ShortJobs     int      `json:"short_jobs"`
+	MissingTiming int      `json:"started_jobs_missing_timing"`
+	MedianSeconds *float64 `json:"median_wait_seconds"`
+	P90Seconds    *float64 `json:"p90_wait_seconds"`
+}
+
 type HealthReport struct {
+	LastTwoDays     *HealthHistory         `json:"last_two_days,omitempty"`
 	AlertFailure    *AlertFailure          `json:"machine_alert_failure,omitempty"`
 	HookRetrying    bool                   `json:"health_hook_retrying,omitempty"`
 	Pipelines       []PipelineStageStatus  `json:"pipelines,omitempty"`
@@ -410,6 +436,7 @@ type MachineHealth struct {
 	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
 	OOMD     string            `json:"oomd,omitempty"`     // see Inventory
 
+	DiskCleanup         []DiskCleanupHold    `json:"disk_cleanup,omitempty"`
 	UnconfirmedReleases []UnconfirmedRelease `json:"unconfirmed_releases,omitempty"`
 }
 

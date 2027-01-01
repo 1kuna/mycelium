@@ -319,6 +319,11 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
+	// Plain production has no extension parity gate. Keep the explicit OS
+	// requirement for named manifests that did not previously supply targets.
+	if production && cmd.OS == "" && suite.namedPlatforms {
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: "+productionTargets)
+	}
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
@@ -353,8 +358,14 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, contract.KeepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
-	if sent.leftUntracked {
-		cmd.Discovery.Notes = append(cmd.Discovery.Notes, UnstagedNote)
+	if cmd.OS == "" && len(suite.targets) != 0 {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Mycelium inferred these targets from the Pixi tool environment.")
+	}
+	if len(sent.unstaged) > 0 {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, names.unstagedNote(sent.unstaged))
+	}
+	if sent.credentialNote != "" {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, sent.credentialNote)
 	}
 	if e.pythonDefault {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
@@ -421,7 +432,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		out, err := git(ctx, root, append([]string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"}, files...)...).Output()
 		if err != nil || strings.Count(string(out), "\x00") != len(files) {
-			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
+			return contract.Submission{}, nil, refusal(64, "portable command: the Git snapshot must include "+strings.Join(files, " and ")+". Track any missing files"+without)
 		}
 	}
 	if e.Environment.Backend == "npm" && suite.generated != nil {
@@ -624,7 +635,10 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		}
 	}
 	sub, err := stagedSubmission(dir, r)
-	sub.LeftUntracked = pl.sent != nil && pl.sent.leftUntracked
+	if pl.sent != nil {
+		sub.LeftUntracked = len(pl.sent.unstaged) > 0
+		sub.CredentialNote = pl.sent.credentialNote
+	}
 	if err != nil {
 		release()
 		return contract.Submission{}, nil, err
@@ -751,7 +765,10 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if err := os.Remove(filepath.Join(stage, "prepare.lock")); err != nil {
 		return "", receipt{}, nil, err
 	}
-	if current.JobID != "" && cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) == r.Fingerprint {
+	if current.JobID != "" {
+		if cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) != r.Fingerprint {
+			return "", receipt{}, nil, &ReceiptKeyConflict{JobID: current.JobID}
+		}
 		// Rebuilding identical upload bytes does not make this a newer request.
 		info, err := os.Stat(filepath.Join(dir, "receipt.json"))
 		if err != nil {

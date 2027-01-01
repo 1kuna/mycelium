@@ -4,11 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"math/rand/v2"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +34,8 @@ type lossy struct {
 	files map[uint64]*unsynced
 	syncs int
 	full  atomic.Bool // no write that needs room succeeds
+	slow  string
+	rate  int64
 }
 
 type unsynced struct {
@@ -194,6 +199,19 @@ func (f *lossyFile) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	if os.Getenv("LAB_BREAK") == "disk" {
 		return 0 // a disk that lies
 	}
+	if strings.Contains(f.path, "/run-") || filepath.Base(f.path) == "competing-write" {
+		if _, err := os.Stat(disk.slow); err == nil {
+			info, err := os.Stat(f.fd())
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			if u := disk.files[info.Sys().(*syscall.Stat_t).Ino]; u != nil {
+				// Other syncs and writes wait behind this flush as they can on
+				// a busy disk. Each dirty block is flushed only once.
+				time.Sleep(time.Second * time.Duration(len(u.was)*block) / time.Duration(disk.rate))
+			}
+		}
+	}
 	disk.synced(f.fd()) // the directory behind is a disk we never cut
 	return 0
 }
@@ -201,6 +219,15 @@ func (f *lossyFile) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 func fuseMain(fl *flag.FlagSet, args []string) error {
 	behind, mount := fl.String("behind", "", ""), fl.String("mount", "", "")
 	fl.Parse(args)
+	disk.slow = filepath.Join(*behind, ".slow-sync")
+	disk.rate = 5 << 20
+	if speed := os.Getenv("LAB_SLOW_SYNC_MIB"); speed != "" {
+		mib, err := strconv.ParseInt(speed, 10, 16)
+		if err != nil || mib <= 0 {
+			return errors.New("LAB_SLOW_SYNC_MIB must be a positive speed in MiB/s")
+		}
+		disk.rate = mib << 20
+	}
 	must(os.MkdirAll(*behind, 0o700))
 	must(os.MkdirAll(*mount, 0o700))
 	root := &fs.LoopbackRoot{Path: *behind, NewNode: func(r *fs.LoopbackRoot, _ *fs.Inode, _ string, _ *syscall.Stat_t) fs.InodeEmbedder {

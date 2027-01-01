@@ -107,6 +107,8 @@ type attempt struct {
 	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
+
+	diskCleanupSince time.Time // see contract.AttemptReport
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
@@ -155,7 +157,8 @@ func (a *attempt) report() contract.AttemptReport {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData, r.FilesStay = a.rec.PrivateData, a.filesStay
-	if a.phase == contract.PhaseExited {
+	r.DiskCleanupSince = a.diskCleanupSince
+	if a.phase == contract.PhaseExited || !r.DiskCleanupSince.IsZero() {
 		r.Held = a.held[:min(len(a.held), 300)]
 	}
 	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
@@ -1076,6 +1079,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.EnvironmentHolds = localEnvironmentHolds(a.envKeys, act)
 		a.rec.SetupPhases = *phases
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache

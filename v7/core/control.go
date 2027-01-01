@@ -738,6 +738,9 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 		if st.Off == "" || !st.Quiescent {
 			return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
 		}
+		if len(st.DiskCleanup) > 0 {
+			return contract.HostState{}, apiErr(409, "host_not_drained", "clear pending disk cleanup before changing the host's retention profile")
+		}
 	}
 	if r.Action == "profile" {
 		if !m.supportsSharedHost {
@@ -762,7 +765,7 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 }
 
 // HostState reports maintenance and whether a fresh report shows the
-// machine holds no known work or cleanup.
+// machine holds no known work or unresolved process custody.
 func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -816,7 +819,26 @@ func (q *Queue) hostState(id string) contract.HostState {
 		}
 	}
 	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
-	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0 && !m.preparing && !m.custodyIncomplete && !m.inFlight
+	if !fresh {
+		s.WaitingFor = append(s.WaitingFor, "A fresh worker check-in")
+	}
+	if len(s.Running) > 0 {
+		s.WaitingFor = append(s.WaitingFor, "Running jobs or confirmation that their processes have exited")
+	}
+	if m.preparing {
+		s.WaitingFor = append(s.WaitingFor, "An environment build or its cleanup")
+	}
+	if m.custodyIncomplete {
+		s.WaitingFor = append(s.WaitingFor, "The worker to verify its local job records")
+	}
+	if m.inFlight {
+		s.WaitingFor = append(s.WaitingFor, "The worker to finish its check-in")
+	}
+	if m.reported > len(m.diskCleanup) {
+		s.WaitingFor = append(s.WaitingFor, "The worker to finish reporting or settling attempts")
+	}
+	s.Quiescent = len(s.WaitingFor) == 0
+	s.DiskCleanup = m.diskCleanup
 	return s
 }
 

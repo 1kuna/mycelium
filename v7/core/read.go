@@ -600,6 +600,7 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 		out.DeviceExclusive = &whole
 	}
 	if cur.StartedAt != nil {
+		out.LastWaitReason = cur.LastWaitReason
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
 	}
 	if cur.EndedAt == nil {
@@ -817,6 +818,12 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	v.Alerts = q.moveAlerts()
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+		if len(m.diskCleanup) > 0 {
+			if v.DiskCleanup == nil {
+				v.DiskCleanup = make(map[string][]contract.DiskCleanupHold)
+			}
+			v.DiskCleanup[m.rec.ID] = m.diskCleanup
+		}
 		if fault := m.rec.RAMFault; fault.Confirmed {
 			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.AlertMemoryUnreadable, Owner: contract.OwnerOperator,
 				Machine: m.rec.ID, Since: fault.Since,

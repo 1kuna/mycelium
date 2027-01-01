@@ -1010,7 +1010,7 @@ variants:
 		m.checkin()
 		f.tick()
 	}
-	if got := status(); !strings.HasSuffix(got, ", its check silent for 2h0m0s") {
+	if got := status(); !strings.Contains(got, ", its check silent for 2h0m0s") || !strings.Contains(got, "myce pause ") {
 		t.Fatalf("a silent check: %q", got)
 	}
 	if a.stop != nil {

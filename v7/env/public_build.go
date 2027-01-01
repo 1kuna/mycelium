@@ -693,6 +693,10 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 
 // All verified images become visible through the same protected rename.
 func (c *Cache) publishImageTree(ctx context.Context, image string, m marker, logs io.Writer) error {
+	return c.publishImageTreeWithRename(ctx, image, m, logs, os.Rename)
+}
+
+func (c *Cache) publishImageTreeWithRename(ctx context.Context, image string, m marker, logs io.Writer, rename func(string, string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -715,7 +719,7 @@ func (c *Cache) publishImageTree(ctx context.Context, image string, m marker, lo
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
-	return c.publishEnvironment(ctx, image, func() error { return os.Rename(image, dst) })
+	return c.publishEnvironment(ctx, image, func() error { return rename(image, dst) })
 }
 
 func publicStep(message string, err error, ctx context.Context) error {

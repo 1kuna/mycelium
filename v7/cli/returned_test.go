@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,38 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func TestRunOutCountsDistinctDestinationFiles(t *testing.T) {
+	t.Chdir(project(t))
+	var data bytes.Buffer
+	archive := tar.NewWriter(&data)
+	const proof = "proof.answer"
+	const other = "other/" + proof
+	for _, name := range []string{proof, other} {
+		if err := archive.WriteHeader(&tar.Header{Name: name, Size: int64(len(name)), Mode: 0600}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archive.Write([]byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	f.finish = succeed(f, map[string]string{author.WrittenFiles: data.String(), proof: "declared output"})
+	out := t.TempDir()
+	_, diagnostic, code := runCLI(t, url, "", "run", "--output", proof, "--out", out, "--", "true")
+	if code != 0 || !strings.Contains(diagnostic, "outputs verified: 2 file(s)") {
+		t.Fatalf("run exited %d with %q", code, diagnostic)
+	}
+	for name, want := range map[string]string{proof: "declared output", other: other} {
+		got, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(name)))
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+}
 
 func TestReturnedFilesExplainGitIgnoredOutputs(t *testing.T) {
 	var archive bytes.Buffer

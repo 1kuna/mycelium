@@ -58,7 +58,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 		}
 		n.CPUCores = cmd.CPU
 	}
-	if cmd.GPU != "" {
+	if cmd.GPU != "" && cmd.GPU != InferGPU {
 		if !zero(n.Platform) {
 			return errors.New("choose either --gpu or needs.platform")
 		}
@@ -67,7 +67,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 	if n.GPU != nil && len(n.GPU.Devices) != 0 {
 		return errors.New("declare supported platforms and memory, or use an adapter for a reasoned device pin")
 	}
-	*cmd.Discovery = Discovery{platformDeclared: !zero(n.Platform), preview: cmd.Resolve}
+	*cmd.Discovery = Discovery{platformDeclared: !zero(n.Platform), inferGPU: cmd.GPU == InferGPU, preview: cmd.Resolve}
 	cmd.Discovery.Observed.Tools = slices.Clone(n.Tools)
 	return nil
 }
@@ -78,6 +78,7 @@ type Discovery struct {
 	dir              string
 	loose            bool
 	platformDeclared bool
+	inferGPU         bool
 	preview          bool
 	localReferences  []string
 	tool             string
@@ -1072,6 +1073,16 @@ func (pl *plan) inspect(ctx context.Context, s *contract.Spec, stage string, sou
 	if len(d.Observed.Locks)+len(d.suite.generated) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
+	if d.inferGPU {
+		if !d.platformDeclared {
+			// Entry selection supplies the ordinary CPU default before discovery.
+			s.Needs.Platform = contract.Platform{}
+		}
+		if err := inferGPU(s, name, sources, direct && !found && d.tool == ""); err != nil {
+			return err
+		}
+		d.platformDeclared = true
+	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
 		if len(sources) == 0 || d.tool != "" {
 			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
@@ -1159,7 +1170,7 @@ func (d *Discovery) build(s *contract.Spec, name string, sources []string) error
 		units[c.platform] = unit{suffix, c.command, append(slices.Clone(c.command), "-o", "./"+name, "./"+source)}
 	}
 	backends := slices.Sorted(maps.Keys(units))
-	hardGPU := s.Needs.RequiresDevice(false)
+	hardGPU := d.inferGPU || s.Needs.RequiresDevice(false)
 	if !d.platformDeclared && !hardGPU {
 		s.Needs.Platform.Required = backends
 	}
