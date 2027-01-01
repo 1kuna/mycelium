@@ -114,7 +114,7 @@ func (p *pass) place(j *job) {
 				}
 			}
 		} else {
-			why.By = p.roomDeadline(c, false)
+			why.By = p.roomDeadline(c)
 		}
 		p.out.Reasons[v.ID] = why
 		if c.forecast {
@@ -1341,8 +1341,12 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	m := best.r.m
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
-		at := later(best.at, p.soon(m).Add(best.r.ready))
-		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
+		var by *time.Time
+		if !p.unknownBatchDeparture(best) {
+			at := later(best.at, p.soon(m).Add(best.r.ready))
+			by = &at
+		}
+		return p.reason(contract.ReasonPreparing, m.v.ID, by, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	why := p.waitsForRoom(best.r)
 	if len(m.claims) == 0 && !j.v.Spare { // an added engine takes what is left, and keeps none for later
