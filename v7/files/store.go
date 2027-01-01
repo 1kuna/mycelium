@@ -651,10 +651,8 @@ func (s *Store) admitLocked(size uint64, input bool) (string, uint64, error) {
 		floor = Floor(total)
 	}
 	line, label := floor, "the disk floor"
-	reduce := "Reduce the input or output size to fit above the file-store floor"
 	if input && s.result != nil && cleanLine(total) > floor {
 		line, label = cleanLine(total), "the disk cleanup target"
-		reduce = "Reduce the input size to fit above " + label
 	}
 	above := free - min(free, line)
 	if free >= line && above >= need {
@@ -667,8 +665,10 @@ func (s *Store) admitLocked(size uint64, input bool) (string, uint64, error) {
 	refusal := &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
 		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above " + label}
 	switch {
+	case size > total-min(floor, total):
+		return "Reduce the input or output size to fit above the file-store floor", 0, refusal
 	case size > ceiling:
-		return reduce, 0, refusal
+		return "Reduce the input size to fit above " + label, 0, refusal
 	case need > ceiling:
 		return "Wait for active uploads to release their reservations", 0, refusal
 	}
