@@ -8,12 +8,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
+	"mycelium/v7/worker"
 )
 
 func TestLockedAccountCheckUsesPayloadUID(t *testing.T) {
@@ -153,52 +156,56 @@ func TestDedicateUndoSkipsQueuePreflight(t *testing.T) {
 }
 
 func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := "gui/" + u.Uid
 	for _, tc := range []struct {
-		name                                      string
-		loaded, noSession, detached, newJob       bool
-		beforeUndoFails, restoreFails, startFails bool
-		interruptDuringStop                       bool
-		wantError                                 string
-		wantEvents                                []string
+		name                                                 string
+		loaded, noSession, detached, newJob, loginDuringUndo bool
+		restoreFails, startFails, interruptDuringStop        bool
+		wantError                                            string
+		wantEvents                                           []string
 	}{
-		{name: "unloaded", wantEvents: []string{"undo"}},
+		{name: "unloaded", wantEvents: []string{"undo", "bootstrap"}},
 		{name: "no GUI session", noSession: true, wantEvents: []string{"undo"}},
 		{name: "loaded and idle", loaded: true, wantEvents: []string{"bootout", "undo", "bootstrap"}},
-		{name: "job already running", loaded: true, detached: true, wantError: "jobs finish"},
+		{name: "job already running", loaded: true, detached: true, wantError: "jobs finish", wantEvents: []string{"bootout", "bootstrap"}},
 		{name: "job starts during stop", loaded: true, newJob: true, wantError: "jobs finish", wantEvents: []string{"bootout", "bootstrap"}},
-		{name: "undo refuses before changing settings", loaded: true, beforeUndoFails: true, wantError: "could not begin undo", wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "login during undo waits for custody", noSession: true, loginDuringUndo: true, wantEvents: []string{"undo"}},
 		{name: "cancelled during stop", loaded: true, interruptDuringStop: true, wantError: "context canceled", wantEvents: []string{"bootout", "bootstrap"}},
-		{name: "undo fails", loaded: true, restoreFails: true, wantError: "left stopped", wantEvents: []string{"bootout", "undo"}},
-		{name: "restart fails", loaded: true, startFails: true, wantError: "launchctl bootstrap gui/501", wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "worker starts after failed undo and again after retry", loaded: true, restoreFails: true, wantError: "could not restore test setting", wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "restart fails", loaded: true, startFails: true, wantError: "launchctl bootstrap " + domain, wantEvents: []string{"bootout", "undo", "bootstrap"}},
 		{name: "detached supervisor without GUI", detached: true, noSession: true, wantError: "jobs finish"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+			if err := os.MkdirAll(l.State(), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			if err := writeJSON(l.Config(), contract.NodeConfig{
 				Host: "test-worker", Queue: "http://127.0.0.1:1", StateRoot: l.State(),
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if tc.loaded && tc.detached {
-				root := filepath.Join(l.State(), "attempts", "job-1")
-				ref := contract.AttemptRef{Job: "job", Attempt: 1}
-				dirs := contract.AttemptDirs{
-					Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"),
-					Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch"),
-				}
-				// Without exit proof the real custody check refuses to stop.
-				if err := writeJSON(filepath.Join(l.State(), "custody", "job-1.json"), map[string]any{
-					"ref": ref, "dirs": dirs, "custody": contract.Custody{Ref: ref, Dirs: dirs},
-				}); err != nil {
-					t.Fatal(err)
-				}
+			if err := writeFile(l.Unit(), nil, 0o600); err != nil {
+				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var events []string
-			loaded, detached := tc.loaded, tc.detached
+			loaded, detached, noSession := tc.loaded, tc.detached, tc.noSession
 			service := Service
 			t.Cleanup(func() { Service = service })
+			canServe := func() {
+				t.Helper()
+				lock, err := worker.TakeCustody(l.State())
+				if err != nil {
+					t.Fatalf("worker could not take custody after undo: %v", err)
+				}
+				_ = lock.Close()
+			}
 			Service = func(ctx context.Context, name string, args ...string) error {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -207,17 +214,19 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 					t.Fatalf("unexpected service command: %s %v", name, args)
 				}
 				switch strings.Join(args, " ") {
-				case "bootout gui/501/local.mycelium.worker":
+				case "bootout " + domain + "/local.mycelium.worker":
 					events = append(events, "bootout")
-					loaded, detached = false, tc.newJob
+					loaded, detached = false, detached || tc.newJob
 					if tc.interruptDuringStop {
 						cancel()
 					}
-				case "bootstrap gui/501 " + l.Unit():
+				case "bootstrap " + domain + " " + l.Unit():
 					events = append(events, "bootstrap")
 					if tc.startFails {
 						return errors.New("could not load test agent")
 					}
+					canServe()
+					loaded = true
 				default:
 					t.Fatalf("unexpected launchctl operation: %v", args)
 				}
@@ -230,53 +239,97 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 				switch name {
 				case "/bin/launchctl":
 					switch strings.Join(args, " ") {
-					case "print gui/501/local.mycelium.worker":
+					case "print " + domain + "/local.mycelium.worker":
 						if loaded {
 							return nil, nil
 						}
 						return nil, launchctlServiceNotFound{}
-					case "print gui/501":
-						if tc.noSession {
+					case "print " + domain:
+						if noSession {
 							return nil, launchctlStatus(112)
 						}
 						return nil, nil
-					case "asuser 501 /bin/launchctl list":
-						if loaded {
-							return []byte("103 0 local.mycelium.worker\n"), nil
-						}
+					case "asuser " + u.Uid + " /bin/launchctl list":
 						return nil, nil
 					}
 				case "/bin/ps":
-					if args[0] == "-xww" {
-						if args[2] != "501" {
-							t.Fatalf("checked ps for UID %s, want the worker UID", args[2])
-						}
-					}
 					return sharedBinaryPS(l, detached, args), nil
 				}
 				t.Fatalf("unexpected probe %s %v", name, args)
 				return nil, nil
 			}}
 			var out bytes.Buffer
-			err := p.undoDedicatedWorker(ctx, l, "501", &out, func() (bool, error) {
-				events = append(events, "undo")
-				if tc.beforeUndoFails {
-					return false, errors.New("could not begin undo")
-				}
-				if tc.restoreFails {
-					return true, errors.New("could not restore test setting")
-				}
-				return true, nil
-			})
+			run := func(fail bool) error {
+				return p.undoDedicatedWorker(ctx, l, u, &out, func() error {
+					events = append(events, "undo")
+					if tc.loginDuringUndo {
+						noSession, loaded = false, true
+					}
+					if lock, err := worker.TakeCustody(l.State()); !localfs.LockBusy(err) {
+						if lock != nil {
+							_ = lock.Close()
+						}
+						t.Fatalf("worker entering during restoration got %v, want custody busy", err)
+					}
+					if fail {
+						return errors.New("could not restore test setting")
+					}
+					return nil
+				})
+			}
+			err := run(tc.restoreFails)
 			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
 				t.Fatalf("undo returned %v, want %q", err, tc.wantError)
 			}
 			if !slices.Equal(events, tc.wantEvents) {
 				t.Fatalf("undo ran %v, want %v", events, tc.wantEvents)
 			}
-			if want := slices.Contains(tc.wantEvents, "bootstrap") && !tc.startFails; strings.Contains(out.String(), "Restarted the Mac worker.") != want {
-				t.Fatalf("restart report %q, want success message %t", out.String(), want)
+			if tc.loginDuringUndo {
+				canServe()
+			}
+			if tc.restoreFails {
+				if err := run(false); err != nil || !loaded {
+					t.Fatalf("retry returned %v, worker loaded %t", err, loaded)
+				}
 			}
 		})
+	}
+}
+
+func TestUndoCustodyPreservesWorkerFileAndRefusesSymlink(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	path := filepath.Join(state, worker.CustodyLockName)
+	lock, err := lockUndoCustody(t.Context(), state, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := lock.Stat()
+	if err != nil || first.Mode().Perm() != 0o600 {
+		t.Fatalf("new custody lock: %v, %v", first, err)
+	}
+	_ = lock.Close()
+	lock, err = lockUndoCustody(t.Context(), state, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := lock.Stat()
+	_ = lock.Close()
+	if err != nil || !os.SameFile(first, second) {
+		t.Fatalf("undo replaced the custody inode: %v", err)
+	}
+	target := filepath.Join(state, "other")
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := lockUndoCustody(t.Context(), state, u); err == nil {
+		_ = lock.Close()
+		t.Fatal("undo followed a custody lock symlink")
 	}
 }

@@ -633,9 +633,10 @@ Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back,
-run `myce dedicate --undo` on the Mac. Undo refuses while jobs are running.
-If the worker is running, undo stops it, checks for jobs again, and starts
-it after restoring the settings. Undo compares the current value
+run `myce dedicate --undo` on the Mac. Undo pauses the worker while it checks
+for live jobs and restores settings, then lets the worker serve again. Undo
+checks for active GitHub Actions jobs once, so keep new Actions jobs off this
+Mac until it finishes. Undo compares the current value
 of each setting with the value Mycelium applied. It restores the saved
 original only when they match, and reports later changes it left in place.
 If the helper reapplies a setting during dedication, undo restores its pre-setup

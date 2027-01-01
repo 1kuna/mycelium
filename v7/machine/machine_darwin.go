@@ -122,7 +122,7 @@ func ReadStatus() (Status, error) {
 }
 
 // Run handles the hidden privileged commands.
-func Run(args []string, stdin io.Reader, stdout io.Writer, version string, undoWorker func(context.Context, string, io.Writer, func() (bool, error)) error) error {
+func Run(args []string, stdin io.Reader, stdout io.Writer, version string, undoWorker func(context.Context, string, io.Writer, func() error) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	if len(args) != 1 {
@@ -150,7 +150,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string, undoW
 	lock, err := lockDedication(ctx, lockPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && args[0] == "release" {
-			return missingUndoRecord(func() (string, error) { return readPreference(ctx, loginWindow, "autoLoginUser") }, soundPath, stdout)
+			return reportMissingUndoRecord(ctx, stdout)
 		}
 		return err
 	}
@@ -164,14 +164,29 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string, undoW
 		watchdog := time.AfterFunc(4*time.Minute+5*time.Second, func() { os.Exit(1) })
 		defer watchdog.Stop()
 	}
+	if args[0] == "release" {
+		return withHelperStopped(ctx, run, func() (bool, error) {
+			m, err := load(ctx)
+			if errors.Is(err, os.ErrNotExist) {
+				return false, reportMissingUndoRecord(ctx, stdout)
+			}
+			if err != nil {
+				return false, undoRecordError(err)
+			}
+			if err := CheckWorkerBuild(m.Binary, false); err != nil {
+				return m.Releasing, err
+			}
+			err = undoWorker(ctx, m.User, stdout, func() error {
+				if err := checkUndoOtherWork(ctx); err != nil {
+					return err
+				}
+				return m.release(ctx, stdout)
+			})
+			return m.Releasing, err
+		})
+	}
 	m, err := load(ctx)
 	if err != nil {
-		if args[0] == "release" {
-			if errors.Is(err, os.ErrNotExist) {
-				return missingUndoRecord(func() (string, error) { return readPreference(ctx, loginWindow, "autoLoginUser") }, soundPath, stdout)
-			}
-			return undoRecordError(err)
-		}
 		if args[0] == "mute" && errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -210,25 +225,6 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string, undoW
 		return err
 	case "restart":
 		return m.restart(ctx)
-	case "release":
-		if err := CheckWorkerBuild(m.Binary, false); err != nil {
-			return err
-		}
-		if err := checkUndoOtherWork(ctx); err != nil {
-			return err
-		}
-		return withHelperStopped(ctx, run, func() (bool, error) {
-			var started bool
-			err := undoWorker(ctx, m.User, stdout, func() (bool, error) {
-				if err := checkUndoOtherWork(ctx); err != nil {
-					return false, err
-				}
-				var err error
-				started, err = m.release(ctx, stdout)
-				return started, err
-			})
-			return started, err
-		})
 	}
 	return fmt.Errorf("unknown machine action %q", args[0])
 }

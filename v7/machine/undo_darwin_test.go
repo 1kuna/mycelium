@@ -252,7 +252,7 @@ func TestDiscardLegacySoundBackupWithoutARecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := missingUndoRecord(func() (string, error) { return "", nil }, path, &out); err != nil {
+	if err := missingUndoRecord(func() (string, error) { return "", nil }, path+".password", path, &out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
@@ -268,7 +268,7 @@ func TestUndoWithoutRecordRefusesAutomaticLogin(t *testing.T) {
 	if err := os.WriteFile(backup, []byte("legacy backup"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := missingUndoRecord(func() (string, error) { return "test-account", nil }, backup, io.Discard)
+	err := missingUndoRecord(func() (string, error) { return "test-account", nil }, backup+".password", backup, io.Discard)
 	for _, want := range []string{"no dedication record", "automatic login is still on", "turn off automatic login", "restore the dedication record from backup"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("undo error %v is missing %q", err, want)
@@ -325,5 +325,20 @@ func TestUndoRestoresPreviouslyLoadedHelperOnRefusal(t *testing.T) {
 				t.Fatalf("undo returned %v, helper loaded %t, want %t", err, loaded, tc.want)
 			}
 		})
+	}
+}
+
+func TestUndoWithoutRecordRefusesSavedPassword(t *testing.T) {
+	password := filepath.Join(t.TempDir(), "kcpassword")
+	if err := os.WriteFile(password, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := missingUndoRecord(func() (string, error) { return "", nil }, password, password+".backup", io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "no dedication record and the saved automatic login password file is still on disk") ||
+		!strings.Contains(err.Error(), "restore the dedication record from backup") {
+		t.Fatalf("undo returned %v", err)
+	}
+	if _, err := os.Stat(password); err != nil {
+		t.Fatalf("undo changed the password file: %v", err)
 	}
 }

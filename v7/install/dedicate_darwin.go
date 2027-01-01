@@ -15,6 +15,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/startup"
+	"mycelium/v7/localfs"
 	"mycelium/v7/machine"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -232,73 +235,126 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 }
 
 // UndoDedicatedWorker runs with the dedication lock held and the helper stopped.
-func UndoDedicatedWorker(ctx context.Context, account string, out io.Writer, undo func() (bool, error)) error {
+func UndoDedicatedWorker(ctx context.Context, account string, out io.Writer, undo func() error) error {
 	u, err := user.Lookup(account)
 	if err != nil {
 		return err
 	}
-	return installProbe.undoDedicatedWorker(ctx, Layout{Home: u.HomeDir, OS: "darwin", Role: "worker"}, u.Uid, out, undo)
+	return installProbe.undoDedicatedWorker(ctx, Layout{Home: u.HomeDir, OS: "darwin", Role: "worker"}, u, out, undo)
 }
 
-func (p workerProbe) undoDedicatedWorker(ctx context.Context, l Layout, uid string, out io.Writer, undo func() (bool, error)) error {
-	unloaded, noSession := p.macServiceUnloaded(ctx, l.Role, uid)
-	loaded := !unloaded && !noSession
-	domain := "gui/" + uid
-	if loaded {
-		if err := macAttemptTreesIdle(l); err != nil {
-			return undoJobError(err)
-		}
-		stopErr := l.stopMacAgent(ctx, domain)
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		unloaded, noSession = p.macServiceUnloaded(checkCtx, l.Role, uid)
-		cancel()
-		if !unloaded && !noSession {
-			return errors.Join(errors.New("could not confirm that the Mac worker stopped"), stopErr)
-		}
-	}
-
-	err := p.waitForDedicationWorkerExit(ctx, l, uid, loaded, noSession)
-	startedUndo := false
-	if err == nil {
-		startedUndo, err = undo()
-	}
-	if err != nil && startedUndo {
-		return fmt.Errorf("undo failed and the worker was left stopped: %w", err)
-	}
-	if !loaded {
+func (p workerProbe) undoDedicatedWorker(ctx context.Context, l Layout, u *user.User, out io.Writer, undo func() error) (err error) {
+	prev, err := readPrevious(l.Config())
+	if err != nil {
 		return err
 	}
-	restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if startErr := l.startMacAgent(restartCtx, domain); startErr != nil {
-		return errors.Join(err, fmt.Errorf("could not restart the worker: %w. To start it, run as the worker account: launchctl bootstrap %s \"$HOME/Library/LaunchAgents/local.mycelium.worker.plist\"", startErr, domain))
+	if prev.StateRoot != "" && prev.StateRoot != l.State() {
+		return errors.New("undo requires the Mac worker's standard state directory")
 	}
-	fmt.Fprintln(out, "Restarted the Mac worker.")
-	return err
-}
+	_, statErr := os.Lstat(l.Unit())
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	domain := "gui/" + u.Uid
+	if statErr == nil {
+		defer func() {
+			restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if unloaded, _ := p.macServiceUnloaded(restartCtx, l.Role, u.Uid); !unloaded {
+				return
+			}
+			if startErr := l.startMacAgent(restartCtx, domain); startErr != nil {
+				err = errors.Join(err, fmt.Errorf("could not restart the worker: %w. To start it, run as the worker account: launchctl bootstrap %s \"$HOME/Library/LaunchAgents/local.mycelium.worker.plist\"", startErr, domain))
+			} else {
+				fmt.Fprintln(out, "Started the Mac worker.")
+			}
+		}()
+	}
 
-func (p workerProbe) waitForDedicationWorkerExit(ctx context.Context, l Layout, uid string, stopped, noSession bool) error {
-	// bootout can return while the worker exits. Wait for that process
-	// only; a live job blocks undo immediately.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var err error
-		if noSession {
-			err = p.macProcessesIdle(ctx, l, uid)
-		} else {
-			err = p.macJobsIdle(ctx, l, uid, "asuser", uid, "/bin/launchctl", "list")
-		}
-		if !stopped || !errors.Is(err, errWorkerProcess) || time.Now().After(deadline) {
-			return undoJobError(err)
-		}
-		if err := pause(ctx); err != nil {
+	unloaded, noSession := p.macServiceUnloaded(ctx, l.Role, u.Uid)
+	if !unloaded && !noSession {
+		if err := l.stopMacAgent(ctx, domain); err != nil {
 			return err
 		}
 	}
+	lock, err := lockUndoCustody(ctx, l.State(), u)
+	if err != nil {
+		return fmt.Errorf("could not take worker custody for undo: %w", err)
+	}
+	defer lock.Close()
+
+	// A new worker may already be waiting for this lock after a login.
+	// Check job trees, including legacy agents, without counting that worker.
+	if _, noSession := p.macServiceUnloaded(ctx, l.Role, u.Uid); !noSession {
+		if err := p.macAgentsIdle(ctx, true, "asuser", u.Uid, "/bin/launchctl", "list"); err != nil {
+			return undoJobError(err)
+		}
+	}
+	if err := p.macProcessesIdle(ctx, l, u.Uid, true); err != nil {
+		return undoJobError(err)
+	}
+	return undo()
+}
+
+func lockUndoCustody(ctx context.Context, state string, u *user.User) (lock *localfs.HeldLock, err error) {
+	if _, err := os.Stat(state); errors.Is(err, os.ErrNotExist) {
+		// Setup can be interrupted before join makes this directory.
+		if err := Service(ctx, "/usr/bin/sudo", "-n", "-u", "#"+u.Uid, "/bin/mkdir", "-m", "700", "-p", state); err != nil {
+			return nil, err
+		}
+	}
+	path := filepath.Join(state, worker.CustodyLockName)
+	const flags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	fd, err := unix.Open(path, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
+	created := err == nil
+	if errors.Is(err, unix.EEXIST) {
+		fd, err = unix.Open(path, flags, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		if lock == nil {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("the worker custody lock is not a regular file")
+	}
+	if created {
+		uid, uidErr := strconv.Atoi(u.Uid)
+		gid, gidErr := strconv.Atoi(u.Gid)
+		if err := errors.Join(uidErr, gidErr); err != nil {
+			return nil, err
+		}
+		if err := errors.Join(f.Chmod(0o600), f.Chown(uid, gid)); err != nil {
+			// Only the file we created could now have incomplete permissions.
+			if current, statErr := os.Lstat(path); statErr == nil && os.SameFile(info, current) {
+				_ = os.Remove(path)
+			}
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := startup.Wait(ctx, "the Mac worker's custody lock", func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return localfs.TryLockCurrent(f)
+	}); err != nil {
+		return nil, err
+	}
+	return &localfs.HeldLock{File: f}, nil
 }
 
 func undoJobError(err error) error {
-	if errors.Is(err, errWorkerBusy) && !errors.Is(err, errWorkerProcess) {
+	if errors.Is(err, errWorkerBusy) {
 		return errors.New("wait until this Mac's Mycelium jobs finish, then retry undo")
 	}
 	return err

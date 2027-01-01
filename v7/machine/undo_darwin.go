@@ -251,13 +251,22 @@ func undoRecordError(err error) error {
 	return fmt.Errorf("cannot read the dedication record: %w; keep this Mac off for jobs, turn off automatic login and require a password in System Settings, then restore the dedication record from backup and retry undo", err)
 }
 
-func missingUndoRecord(readLogin func() (string, error), backup string, out io.Writer) error {
+func reportMissingUndoRecord(ctx context.Context, out io.Writer) error {
+	return missingUndoRecord(func() (string, error) { return readPreference(ctx, loginWindow, "autoLoginUser") }, loginSecret, soundPath, out)
+}
+
+func missingUndoRecord(readLogin func() (string, error), password, backup string, out io.Writer) error {
 	user, err := readLogin()
 	if err != nil {
 		return undoRecordError(fmt.Errorf("no dedication record and could not check automatic login: %w", err))
 	}
 	if user != "" {
 		return undoRecordError(errors.New("no dedication record and automatic login is still on"))
+	}
+	if _, err := os.Lstat(password); err == nil {
+		return undoRecordError(errors.New("no dedication record and the saved automatic login password file is still on disk"))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return undoRecordError(fmt.Errorf("no dedication record and could not check for the saved automatic login password: %w", err))
 	}
 	return discardSoundBackup(backup, out)
 }
@@ -276,14 +285,14 @@ func checkUndoOtherWork(ctx context.Context) error {
 	return nil
 }
 
-func (m *mac) release(ctx context.Context, stdout io.Writer) (bool, error) {
+func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return err
 	}
 	m.Releasing = true
 	startupErr := m.importStartup(ctx)
 	if err := m.Record.save(); err != nil {
-		return false, err
+		return err
 	}
 
 	if m.LegacyUndo {
@@ -388,19 +397,19 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) (bool, error) {
 		errs = append(errs, removeIfPresent(path))
 	}
 	if err := errors.Join(errs...); err != nil {
-		return true, err
+		return err
 	}
 	if len(m.Undo) != 0 {
-		return true, errors.New("the Mac still has settings to restore")
+		return errors.New("the Mac still has settings to restore")
 	}
 	if err := removeIfPresent(recordPath); err != nil {
-		return true, err
+		return err
 	}
 	fmt.Fprintln(stdout, "Mac dedication ended. Remote Login and Screen Sharing stay on.")
 	if m.Host != "" {
 		fmt.Fprintf(stdout, "If you put this Mac on hold, lift it with: myce host on %s\n", m.Host)
 	}
-	return true, nil
+	return nil
 }
 
 func (m *mac) undoPreferences(ctx context.Context, uidErr error) []undoSetting {

@@ -70,7 +70,7 @@ func (s Setup) checkInstallIdle(ctx context.Context, foreground bool) error {
 	} else if err != nil {
 		return err
 	}
-	return installProbe.executableIdle(ctx, s.Layout, "exe", strconv.Itoa(os.Getuid()))
+	return installProbe.executableIdle(ctx, s.Layout, "exe", strconv.Itoa(os.Getuid()), false)
 }
 
 var installProbe = workerProbe{
@@ -142,7 +142,7 @@ func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string)
 			return err
 		}
 	}
-	return p.executableIdle(ctx, l, "exe", strconv.Itoa(os.Getuid()))
+	return p.executableIdle(ctx, l, "exe", strconv.Itoa(os.Getuid()), false)
 }
 
 // probeJobsIdle leaves out the holder, which outlives every job.
@@ -183,10 +183,14 @@ func probeCgroupIdle(path string) error {
 }
 
 func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
-	return p.macJobsIdle(ctx, l, strconv.Itoa(os.Getuid()), "list")
+	uid := strconv.Itoa(os.Getuid())
+	if err := p.macAgentsIdle(ctx, false, "list"); err != nil {
+		return err
+	}
+	return p.macProcessesIdle(ctx, l, uid, false)
 }
 
-func (p workerProbe) macJobsIdle(ctx context.Context, l Layout, uid string, launchArgs ...string) error {
+func (p workerProbe) macAgentsIdle(ctx context.Context, jobsOnly bool, launchArgs ...string) error {
 	out, err := p.output(ctx, "/bin/launchctl", launchArgs...)
 	if err != nil {
 		return err
@@ -194,26 +198,22 @@ func (p workerProbe) macJobsIdle(ctx context.Context, l Layout, uid string, laun
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 3 && fields[0] != "-" &&
-			(fields[2] == "local.mycelium.worker" || strings.HasPrefix(fields[2], "local.mycelium.attempt.")) {
+			(!jobsOnly && fields[2] == "local.mycelium.worker" || strings.HasPrefix(fields[2], "local.mycelium.attempt.")) {
 			return errWorkerBusy
 		}
 	}
-	return p.macProcessesIdle(ctx, l, uid)
+	return nil
 }
 
 func (s Setup) checkMacWorkerProcessesIdle(ctx context.Context) error {
-	return installProbe.macProcessesIdle(ctx, s.Layout, strconv.Itoa(os.Getuid()))
+	return installProbe.macProcessesIdle(ctx, s.Layout, strconv.Itoa(os.Getuid()), false)
 }
 
-func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout, uid string) error {
-	processErr := p.executableIdle(ctx, l, "comm", uid)
-	if processErr != nil && !errors.Is(processErr, errWorkerProcess) {
-		return processErr
-	}
-	if err := macAttemptTreesIdle(l); err != nil {
+func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout, uid string, jobsOnly bool) error {
+	if err := p.executableIdle(ctx, l, "comm", uid, jobsOnly); err != nil {
 		return err
 	}
-	return processErr
+	return macAttemptTreesIdle(l)
 }
 
 // A supervisor that already exited can still have live descendants.
@@ -229,11 +229,9 @@ func macAttemptTreesIdle(l Layout) error {
 	return nil
 }
 
-var errWorkerProcess = fmt.Errorf("%w: worker process is still running", errWorkerBusy)
-
 // The installed executable is also every other role on the machine and its
 // CLI. Only a worker or an attempt's supervisor makes the worker busy.
-func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid string) error {
+func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid string, jobsOnly bool) error {
 	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", uid, "-o", "pid=,"+column+"=")
 	if err != nil {
 		if psNoMatch(err) {
@@ -242,7 +240,6 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid s
 		return err
 	}
 	self := strconv.Itoa(os.Getpid())
-	var workerErr error
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, executable, _ := strings.Cut(strings.TrimSpace(line), " ")
 		if pid == self || strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") != l.Binary() {
@@ -256,14 +253,11 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid s
 			return err
 		}
 		words := strings.Fields(string(args))
-		if slices.Contains(words, runtime.ChildArg) {
+		if slices.Contains(words, runtime.ChildArg) || !jobsOnly && slices.Contains(words, "join") {
 			return errWorkerBusy
 		}
-		if slices.Contains(words, "join") {
-			workerErr = errWorkerProcess
-		}
 	}
-	return workerErr
+	return nil
 }
 
 // ps exits 1 without a diagnostic when no process matches the selection.
