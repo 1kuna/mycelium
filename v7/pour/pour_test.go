@@ -1425,6 +1425,34 @@ func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 	}
 }
 
+func TestGuestRAMCountsAgainstHost(t *testing.T) {
+	for _, hostGB := range []uint64{8, 16} {
+		t.Run(fmt.Sprint(hostGB), func(t *testing.T) {
+			const overhead = gb / 2
+			mac := box("mac", 8, hostGB, "darwin")
+			donor := box("donor", 8, 32, "linux")
+			mac.Inventory.Lanes = []contract.ExecutionLane{
+				{Kind: mac.Inventory.Kind},
+				{Kind: donor.Inventory.Kind, From: donor.ID, GuestRAM: overhead},
+			}
+			w := newWorld(mac)
+			j := work("linux-command", time.Minute, 2, 2, "linux")
+			j.v.Variants[0].FirstRunHost = 2 * gb
+			w.submit(j)
+			p := New().Plan(w.snapshot())
+			if len(p.Starts) != 1 || p.Starts[0].Expected["ram"] != 2*gb+overhead {
+				t.Fatalf("want a grant charging payload and guest RAM, got %+v", p.Starts)
+			}
+
+			j.v.Variants[0].MinHostBytes = hostGB * gb
+			p = New().Plan(w.snapshot())
+			if len(p.Starts) != 0 {
+				t.Fatalf("job requiring all host RAM must leave room for the guest: %+v", p.Starts)
+			}
+		})
+	}
+}
+
 func TestProductionIsSizedByItself(t *testing.T) {
 	t.Parallel()
 	for _, source := range []contract.MemorySource{contract.MemoryCapacity, contract.MemoryMedian, contract.MemoryDeclared} {
