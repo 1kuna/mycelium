@@ -1411,14 +1411,17 @@ func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 		t.Fatalf("the machines run %v, want one and two", on)
 	}
 
-	// Only the guest can run this target. A donor would keep the recipe.
+	// Only the guest can run this target. It depends on a donor and has a
+	// separate scratch disk, so it cannot promise private attempt custody.
 	private := work("private", time.Hour, 2, 1, "linux").v
 	private.Ephemeral = true
-	private.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "locked", LockFile: "uv.lock"}
-	s := w.snapshot()
-	s.Machines, s.Jobs = s.Machines[1:], []contract.JobView{private}
-	if p := New().Plan(s); len(p.Starts) != 0 || !strings.Contains(p.Reasons[private.ID].Detail, "private environment") {
-		t.Fatalf("private job got starts %+v, reason %+v", p.Starts, p.Reasons[private.ID])
+	for _, recipe := range []*contract.EnvironmentRecipe{nil, {Key: "locked", LockFile: "uv.lock"}} {
+		private.Variants[0].Environment = recipe
+		s := w.snapshot()
+		s.Machines, s.Jobs = s.Machines[1:], []contract.JobView{private}
+		if p := New().Plan(s); len(p.Starts) != 0 || !strings.Contains(p.Reasons[private.ID].Detail, "private work") {
+			t.Fatalf("private job got starts %+v, reason %+v", p.Starts, p.Reasons[private.ID])
+		}
 	}
 }
 

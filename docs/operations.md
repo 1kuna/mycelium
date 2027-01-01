@@ -790,8 +790,9 @@ keep the queued job ID. Placement can resume after a successful probe.
 - Before a job starts, its whole environment is on the Mac, and so is whatever
   jobs of its kind used elsewhere. A first job of a new kind may still fetch a
   few system files while it runs.
-- Not run this way: production, GPU jobs, sidecars, extensions and unsandboxed
-  jobs. An approval for ARM Linux doesn't change that for production.
+- The borrowed lane takes ordinary sandboxed CPU jobs. Production work,
+  private work, GPU jobs, sidecars, extensions and unsandboxed jobs use native
+  workers.
 - A job sees the donor's files as its account there would. Only system folders,
   environments and the folders the donor's policy opens to jobs are lent; the
   contents of anything else, and of files their owner closed, stay there.

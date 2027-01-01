@@ -167,7 +167,7 @@ For a resident pipeline, run `myce spec check --resolve pipeline.yaml`. Every st
 
 ## Same digits on every machine
 
-Results computed with NumPy or SciPy can differ in the last digits between machines, because their maths library (OpenBLAS) picks its routines by processor. A Linux ARM job may run on a Mac too. When outputs must be the same bytes on every ARM Linux machine and Mac, set `OPENBLAS_CORETYPE=ARMV8` in the job's `run.env`. It made matrix-heavy jobs about 10% slower on one server and no slower on Macs. Nothing sets it for you.
+Results computed with NumPy or SciPy can differ in the last digits between machines, because their maths library (OpenBLAS) picks its routines by processor. An ordinary Linux ARM CPU job may run in a guest on a Mac. Private work uses native workers. When ARM Linux outputs must match byte for byte, try `OPENBLAS_CORETYPE=ARMV8` in the job's `run.env` and verify them on both routes. It made matrix-heavy jobs about 10% slower on one server and no slower on Macs.
 
 ## Registered extensions and production
 
