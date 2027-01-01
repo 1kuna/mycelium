@@ -764,6 +764,50 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 	}
 }
 
+func TestStageSlowestInputIncludesModelPublicCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		revision := strings.Repeat("ab", 20)
+		const model = "model weights"
+		const delay = 2 * time.Second
+		checks := 0
+		hub := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch req.URL.Path {
+			case "/api/models/org/model/revision/" + revision:
+				checks++
+				if checks == 1 {
+					time.Sleep(delay)
+				}
+				fmt.Fprintf(w, `{"sha":%q,"private":false,"gated":false,"siblings":[{"rfilename":"weights","size":%d,"blobId":%q}]}`, revision, len(model), gitBlob(model))
+			case "/org/model/resolve/" + revision + "/weights":
+				fmt.Fprint(w, model)
+			case "/api/models/org/other/revision/" + revision:
+				fmt.Fprintf(w, `{"sha":%q,"private":false,"gated":false,"siblings":[{"rfilename":"weights","size":1,"blobId":%q}]}`, revision, gitBlob("x"))
+			case "/org/other/resolve/" + revision + "/weights":
+				time.Sleep(time.Second)
+				fmt.Fprint(w, "x")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return w.Result(), nil
+		})}
+		s := NewStager(t.TempDir(), "", nil, nil, WithHub("https://hub.example", "", hub))
+		staged, err := s.Stage(t.Context(), contract.Launch{
+			WorkerData: contract.WorkerDataEphemeral,
+			Models: map[string]contract.ModelSnapshot{
+				"model": {Repo: "org/model", Revision: revision},
+				"other": {Repo: "org/other", Revision: revision},
+			},
+		}, filepath.Join(t.TempDir(), "work"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := staged.SlowestInput; !got.Tree || got.Bytes != uint64(len(model)) || got.Total != delay || got.Fetch != delay || got.Wait != 0 {
+			t.Fatalf("slowest input = %+v, want the model delayed by its public check", got)
+		}
+	})
+}
+
 func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	rev := strings.Repeat("ab", 20)
 	weights := pattern(70_000)

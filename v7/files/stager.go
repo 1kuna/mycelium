@@ -601,8 +601,11 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	if err != nil {
 		return "", 0, err
 	}
+	timing := contract.InputSetup{Bytes: size, Tree: true}
+	began := time.Now()
+	defer recordInputTiming(ctx, began, &timing)
 	if runtime.GOOS == "linux" {
-		return s.tree(ctx, key, dir, bytes, size, build)
+		return s.tree(ctx, key, dir, bytes, &timing, build)
 	}
 	// A tree from a release that didn't look may have lost a file already. Jobs
 	// of this machine's own go on using it as they did.
@@ -625,7 +628,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 			}
 		}
 	}
-	return s.tree(ctx, key, dir, bytes, size, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
+	return s.tree(ctx, key, dir, bytes, &timing, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 		n, err := build(ctx, tmp, reserve)
 		if err == nil {
 			err = note()
@@ -1235,10 +1238,8 @@ func moveCached(path, dest string) bool {
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.
-func (s *Stager) tree(ctx context.Context, key, dir string, bytes, size uint64, build func(context.Context, string, func(uint64) error) (uint64, error)) (string, uint64, error) {
-	timing := contract.InputSetup{Bytes: size, Tree: true}
+func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, timing *contract.InputSetup, build func(context.Context, string, func(uint64) error) (uint64, error)) (string, uint64, error) {
 	began := time.Now()
-	defer recordInputTiming(ctx, began, &timing)
 	release, err := s.enter(ctx, key)
 	timing.Wait = time.Since(began)
 	if err != nil {
@@ -1294,7 +1295,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes, size uint64, 
 	}
 	fetch := time.Now()
 	n, err := build(writing, tmp, reserve)
-	timing.Fetch = time.Since(fetch)
+	timing.Fetch += time.Since(fetch)
 	if timing.Bytes == 0 {
 		timing.Bytes = n
 	}

@@ -74,6 +74,9 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 	if err := validateModel(m); err != nil {
 		return "", 0, err
 	}
+	timing := contract.InputSetup{Tree: true}
+	began := time.Now()
+	defer recordInputTiming(ctx, began, &timing)
 	key := contract.ModelKey(m)
 	if s.public != nil {
 		// A model the hub gives anyone is not this attempt's data. One
@@ -81,15 +84,18 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		_, err := os.Stat(filepath.Join(s.public.root, key))
 		public := err == nil
 		if !public {
-			if public, err = s.hub.public(ctx, m); err != nil {
+			start := time.Now()
+			public, err = s.hub.public(ctx, m)
+			timing.Fetch = time.Since(start)
+			if err != nil {
 				return "", 0, err
 			}
 		}
 		if public {
-			return s.public.model(ctx, m, dir, guest)
+			s = s.public
 		}
 	}
-	return s.tree(ctx, key, dir, 0, 0, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
+	return s.tree(ctx, key, dir, 0, &timing, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 		partial := ""
 		if !s.private {
 			partial = filepath.Join(s.root, "tmp", "partial", filepath.Base(key))
