@@ -172,10 +172,13 @@ func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	}
 	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
 	if silent := q.reading(a).SetupQuiet; j.Spec.Logs != "none" && silent >= time.Minute {
-		project := "'" + strings.ReplaceAll(j.Spec.Project, "'", `'\''`) + "'"
-		s += ". To pause this job and request release, run myce pause " + j.ID + " --project " + project +
-			" --yield --confirm-restart --reason 'extension check is silent'" +
-			". The worker is still checking in, its check silent for " + silent.Round(time.Second).String()
+		s += ", its check silent for " + silent.Round(time.Second).String()
+		// A healthy check can wait minutes on a download, so suggest this late.
+		if silent >= 10*time.Minute {
+			project := "'" + strings.ReplaceAll(j.Spec.Project, "'", `'\''`) + "'"
+			s += ". If it is stuck, free the machine and keep the job: myce pause " + j.ID + " --project " + project +
+				" --yield --confirm-restart --reason 'extension check is silent'"
+		}
 	}
 	return s
 }

@@ -270,6 +270,11 @@ func TestSilentQualificationOffersPause(t *testing.T) {
 	if got := q.setupStatus(job, attempt); !strings.Contains(got, want) {
 		t.Fatalf("silent check has no pause command: %q", got)
 	}
+	worker.sample.Attempts[0].SetupQuiet = 5 * time.Minute
+	if got := q.setupStatus(job, attempt); !strings.Contains(got, "silent for 5m0s") || strings.Contains(got, "myce pause") {
+		t.Fatalf("a check that may be downloading was offered a pause: %q", got)
+	}
+	worker.sample.Attempts[0].SetupQuiet = 2 * time.Hour
 	job.Spec.Logs = "none"
 	if got := q.setupStatus(job, attempt); strings.Contains(got, "myce pause") {
 		t.Fatalf("private check advertised silence: %q", got)
