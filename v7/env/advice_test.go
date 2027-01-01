@@ -937,6 +937,50 @@ func TestResolveProductionApprovalByKind(t *testing.T) {
 	check(1)
 }
 
+func TestResolveProductionNamedPixiPlatformRequiresApproval(t *testing.T) {
+	view := fleet()
+	manifest := []byte("[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64'}]\n")
+	targets, _ := PixiManifestTargets(manifest)
+	if len(targets) != 2 {
+		t.Fatalf("expected both native platforms, got %+v", targets)
+	}
+	x := fixtureExtension(t, "true")
+	x.Files = nil // read-only preview of a frozen recipe
+	x.Variants = append(x.Variants, x.Variants[0])
+	for i, target := range targets {
+		target.Platform = "cpu"
+		x.Variants[i].Target = target
+		x.Variants[i].Environments = map[string]contract.EnvironmentRecipe{"tools": {
+			Backend: "pixi", LockFile: "pixi.lock", Files: map[string][]byte{
+				"pixi.toml": manifest,
+				"pixi.lock": []byte("version: 7\nplatforms: [linux-64, {name: mac, subdir: osx-arm64}]\nenvironments: {}\npackages: []\n"),
+			},
+		}}
+		view.Machines[i].Inventory.Sandbox = []string{"bwrap", "seatbelt"}
+	}
+	view.ApprovedKinds = func(project, work string) []string {
+		return contract.ApprovedKinds([]contract.ParityApproval{
+			{Project: "p", Work: "extension:fixture", Kind: "linux/amd64/cpu", Evidence: "comparison"},
+		}, project, work)
+	}
+	body, err := json.Marshal(resolveRequest{Recipe: x, Spec: contract.Spec{
+		Project: "p", Extension: "fixture@1", Class: "production",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := Resolve(t.Context(), body, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := out.(ResolveReport)
+	if r.Hold != nil || len(r.Resolved) != 1 || !strings.Contains(r.Resolved[0], "linux/amd64/cpu") ||
+		len(r.Targets) != 2 || r.Targets[1].Target.OS != "darwin" || r.Targets[1].Eligible ||
+		!strings.Contains(r.Targets[1].Reason, "production approval") {
+		t.Fatalf("expected Linux only and a missing Mac approval, got %+v", r)
+	}
+}
+
 func TestPortabilityReportsTopLevelRequirementReasons(t *testing.T) {
 	body := []byte(`{"requirement_reasons":{"host":"architecture: special hardware"}}`)
 	out, err := Portability(t.Context(), body, fleet())

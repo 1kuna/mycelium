@@ -321,7 +321,7 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 		s.environment = contract.Environment{Backend: "pixi", LockFile: "pixi.lock", Files: s.generated}
 	}
 	if s.targets = nil; len(platforms) < 3 {
-		s.targets = lockTargets(manifest)
+		s.targets, s.namedPlatforms = env.PixiManifestTargets(manifest)
 	}
 	return nil
 }
@@ -407,35 +407,19 @@ func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 var pixiPlatforms = map[string]contract.ExecutionTarget{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
 	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
 
-// lockTargets are the machine kinds a Pixi manifest was solved for.
-func lockTargets(manifest []byte) []contract.ExecutionTarget {
-	var m struct {
-		Workspace, Project struct{ Platforms []string }
-	}
-	if toml.Unmarshal(manifest, &m) != nil {
-		return nil
-	}
-	var out []contract.ExecutionTarget
-	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
-		if t, ok := pixiPlatforms[p]; ok {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
 // suite is how a command gets its tools: the project's own lock, or one
 // generated from the tools the command names.
 type suite struct {
-	command     []string
-	lock        string
-	environment contract.Environment
-	targets     []contract.ExecutionTarget
-	supplied    []string // generated tools, nil when the project declares its own
-	generated   map[string][]byte
-	base        map[string][]byte // the project's own Pixi files that tools are added to
-	note        string            // why the tools it names weren't supplied
-	git         bool
+	command        []string
+	lock           string
+	environment    contract.Environment
+	targets        []contract.ExecutionTarget
+	namedPlatforms bool
+	supplied       []string // generated tools, nil when the project declares its own
+	generated      map[string][]byte
+	base           map[string][]byte // the project's own Pixi files that tools are added to
+	note           string            // why the tools it names weren't supplied
+	git            bool
 }
 
 // supplies reports a tool that Mycelium put in the generated lock.
@@ -457,7 +441,7 @@ func lockedTool(e contract.Environment, tool string, on []contract.ExecutionTarg
 	}
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string, preserveScope bool, declared ...string) (suite, error) {
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string, declared ...string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
@@ -540,11 +524,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		if err != nil {
 			return s, err
 		}
-		if preserveScope {
-			s.targets = lockTargets(manifest)
-		} else {
-			s.targets = env.PixiManifestTargets(manifest)
-		}
+		s.targets, s.namedPlatforms = env.PixiManifestTargets(manifest)
 		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
 			s.addLaunchers(ctx, root, contract.Environment{Backend: "pixi", LockFile: lockFile}, tools, dirs, on)
 		}

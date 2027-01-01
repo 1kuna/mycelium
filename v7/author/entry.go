@@ -286,13 +286,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := cmd.applyNeeds(&requirements); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
-	class := ""
-	if o.Class != nil {
-		class = *o.Class
-	}
-	preserveScope := production || class == "deadline" || class == "interactive" || o.Deadline != nil ||
-		cmd.Qualify || cmd.VerifiedOnly || len(cmd.References) != 0
-	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS, preserveScope, requirements.Needs.Tools...)
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS, requirements.Needs.Tools...)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -325,11 +319,22 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
+	if production && cmd.OS == "" {
+		// Plain production has no extension parity gate. Keep the explicit OS
+		// requirement for named manifests that did not previously supply targets.
+		if suite.namedPlatforms {
+			return contract.Submission{}, nil, refusal(64, "entry_invalid: "+productionTargets)
+		}
+		// Plain production previously inferred only Linux and macOS targets.
+		suite.targets = slices.DeleteFunc(suite.targets, func(t contract.ExecutionTarget) bool {
+			return t.OS != "linux" && t.OS != "darwin"
+		})
+	}
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	if cmd.OS == "" && !preserveScope && len(suite.targets) != 0 {
-		e.RequirementReasons = map[string]string{"target": "platforms declared by the Pixi tool environment"}
+	if cmd.OS == "" && len(suite.targets) != 0 {
+		e.RequirementReasons = map[string]string{"target": "Mycelium inferred these targets from the Pixi tool environment"}
 	}
 	if err := e.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())

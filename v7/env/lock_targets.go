@@ -30,7 +30,8 @@ func FrozenLockTargets(s contract.Spec) []contract.ExecutionTarget {
 	case slices.Contains(files, "uv.lock"):
 		return uvLockTargets(e.Files["uv.lock"])
 	case e.Backend == "pixi":
-		return PixiManifestTargets(e.Files["pixi.toml"])
+		targets, _ := PixiManifestTargets(e.Files["pixi.toml"])
+		return targets
 	}
 	return nil
 }
@@ -60,29 +61,29 @@ func previewVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant
 // PixiManifestTargets reads a workspace's platform coverage from its manifest.
 // A Pixi lock may omit platforms with no dependencies. Read the workspace's
 // explicit platform list, including the native platform of a named entry.
-func PixiManifestTargets(data []byte) []contract.ExecutionTarget {
+// The second result reports whether the list uses named platforms.
+func PixiManifestTargets(data []byte) ([]contract.ExecutionTarget, bool) {
 	type workspace struct{ Platforms []any }
 	var manifest struct{ Workspace, Project *workspace }
 	if toml.Unmarshal(data, &manifest) != nil || (manifest.Workspace == nil) == (manifest.Project == nil) {
-		return nil
+		return nil, false
 	}
 	w := manifest.Workspace
 	if w == nil {
 		w = manifest.Project
 	}
 	var targets []contract.ExecutionTarget
+	var namedPlatforms bool
 	for _, entry := range w.Platforms {
 		name, _ := entry.(string)
 		if named, ok := entry.(map[string]any); ok {
+			namedPlatforms = true
 			name, _ = named["platform"].(string)
 		}
 		t, ok := pixiNodeTargets[name]
-		if !ok {
-			return nil
-		}
-		if !slices.Contains(targets, t) {
+		if ok && !slices.Contains(targets, t) {
 			targets = append(targets, t)
 		}
 	}
-	return targets
+	return targets, namedPlatforms
 }

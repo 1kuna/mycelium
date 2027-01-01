@@ -480,7 +480,7 @@ func TestSuiteTools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "", "", false)
+		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +503,7 @@ func TestSuiteTools(t *testing.T) {
 	}
 	sent := t.TempDir()
 	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
-	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", "", "", false); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
 		t.Fatalf("sent scripts: %+v, %v", s, err)
 	}
 	// go.mod decides, even where this machine has an older Go. With no way to
@@ -522,7 +522,7 @@ func TestSuiteTools(t *testing.T) {
 	writeFiles(t, mod, map[string]string{"go.mod": "module x\n\ngo 1.99.0\n"})
 	if tree, _, err := worktree(ctx, mod, source{}, false); err != nil {
 		t.Fatal(err)
-	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", "", "", false); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
+	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
 		t.Fatalf("impossible version: %v", err)
 	}
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
@@ -601,7 +601,7 @@ func TestSuiteTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ command, supplied string }{{"uv run a.py", "uv 0.9"}, {"ffmpeg -version", ""}} {
-		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "", false)
+		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "")
 		if err != nil || strings.Join(s.supplied, ",") != tc.supplied || s.note != "" {
 			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
@@ -716,19 +716,50 @@ func TestPortableNamedPixiTargets(t *testing.T) {
 		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\n",
 	})
 	t.Chdir(root)
-	sub, _, err := Portable(t.Context(), PortableOptions{
-		Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true,
-	}, contract.Overrides{})
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
-	if !slices.Equal(sub.Spec.Targets, want) || !sub.Spec.HasPlacementReason("targets") {
+	if !slices.Equal(sub.Spec.Targets, want) || !strings.Contains(sub.Spec.RequirementReasons["target"], "Mycelium inferred") {
 		t.Fatalf("targets: %+v, reasons: %v", sub.Spec.Targets, sub.Spec.RequirementReasons)
 	}
-	production, err := suiteEnvironment(t.Context(), root, "HEAD", []string{"sh", "-c", "true"}, nil, "", "pixi.lock", "", true)
-	if err != nil || len(production.targets) != 0 {
-		t.Fatalf("protected target discovery changed: %+v, %v", production.targets, err)
+	opts.OS = "linux"
+	sub, _, err = Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil || !slices.Equal(sub.Spec.Targets, want[:1]) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("legacy OS selection: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+}
+
+func TestPlainProductionNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	class := "production"
+	overrides := contract.Overrides{Class: &class}
+	if _, _, err := Portable(t.Context(), opts, overrides); err == nil || !strings.Contains(err.Error(), productionTargets) {
+		t.Fatalf("expected plain production without explicit targets to be refused, got %v", err)
+	}
+	opts.OS = "linux"
+	sub, _, err := Portable(t.Context(), opts, overrides)
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("plain production targets: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+
+	root, _ = checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', 'win-64']\n",
+		"pixi.lock": "version: 7\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts.OS = ""
+	sub, _, err = Portable(t.Context(), opts, overrides)
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) {
+		t.Fatalf("plain production with string platforms: %+v, error: %v", sub.Spec.Targets, err)
 	}
 }
 
