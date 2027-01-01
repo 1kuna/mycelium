@@ -210,6 +210,9 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if name == "/usr/bin/sudo" {
+					return testUndoAsWorker(t, ctx, u, name, args...)
+				}
 				if name != "launchctl" {
 					t.Fatalf("unexpected service command: %s %v", name, args)
 				}
@@ -301,8 +304,15 @@ func TestUndoCustodyPreservesWorkerFileAndRefusesSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := t.TempDir()
+	state := filepath.Join(t.TempDir(), "not-yet-joined")
 	path := filepath.Join(state, worker.CustodyLockName)
+	service := Service
+	t.Cleanup(func() { Service = service })
+	var creates int
+	Service = func(ctx context.Context, name string, args ...string) error {
+		creates++
+		return testUndoAsWorker(t, ctx, u, name, args...)
+	}
 	lock, err := lockUndoCustody(t.Context(), state, u)
 	if err != nil {
 		t.Fatal(err)
@@ -332,4 +342,16 @@ func TestUndoCustodyPreservesWorkerFileAndRefusesSymlink(t *testing.T) {
 		_ = lock.Close()
 		t.Fatal("undo followed a custody lock symlink")
 	}
+	if creates != 1 {
+		t.Fatalf("undo ran the worker's create command %d times, want 1", creates)
+	}
+}
+
+func testUndoAsWorker(t *testing.T, ctx context.Context, u *user.User, name string, args ...string) error {
+	t.Helper()
+	if name != "/usr/bin/sudo" || len(args) < 4 || !slices.Equal(args[:4], []string{"-n", "-u", "#" + u.Uid, "/bin/sh"}) {
+		t.Fatalf("unexpected worker command: %s %v", name, args)
+	}
+	// The test already runs as the worker account. Run the actual command.
+	return exec.CommandContext(ctx, args[3], args[4:]...).Run()
 }

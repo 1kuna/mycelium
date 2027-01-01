@@ -15,7 +15,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -297,17 +296,16 @@ func (p workerProbe) undoDedicatedWorker(ctx context.Context, l Layout, u *user.
 }
 
 func lockUndoCustody(ctx context.Context, state string, u *user.User) (lock *localfs.HeldLock, err error) {
-	if _, err := os.Stat(state); errors.Is(err, os.ErrNotExist) {
-		// Setup can be interrupted before join makes this directory.
-		if err := Service(ctx, "/usr/bin/sudo", "-n", "-u", "#"+u.Uid, "/bin/mkdir", "-m", "700", "-p", state); err != nil {
-			return nil, err
-		}
-	}
 	path := filepath.Join(state, worker.CustodyLockName)
 	const flags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	fd, err := unix.Open(path, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
-	created := err == nil
-	if errors.Is(err, unix.EEXIST) {
+	fd, err := unix.Open(path, flags, 0)
+	if errors.Is(err, unix.ENOENT) {
+		// Setup can be interrupted before join makes the directory or lock.
+		// Create them as the worker so even an interrupted undo leaves them usable.
+		if err := Service(ctx, "/usr/bin/sudo", "-n", "-u", "#"+u.Uid, "/bin/sh", "-c",
+			`umask 077; /bin/mkdir -m 700 -p "$1" && /usr/bin/touch "$2"`, "myce-undo", state, path); err != nil {
+			return nil, err
+		}
 		fd, err = unix.Open(path, flags, 0)
 	}
 	if err != nil {
@@ -325,20 +323,6 @@ func lockUndoCustody(ctx context.Context, state string, u *user.User) (lock *loc
 	}
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("the worker custody lock is not a regular file")
-	}
-	if created {
-		uid, uidErr := strconv.Atoi(u.Uid)
-		gid, gidErr := strconv.Atoi(u.Gid)
-		if err := errors.Join(uidErr, gidErr); err != nil {
-			return nil, err
-		}
-		if err := errors.Join(f.Chmod(0o600), f.Chown(uid, gid)); err != nil {
-			// Only the file we created could now have incomplete permissions.
-			if current, statErr := os.Lstat(path); statErr == nil && os.SameFile(info, current) {
-				_ = os.Remove(path)
-			}
-			return nil, err
-		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
