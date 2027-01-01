@@ -473,7 +473,7 @@ func (c *Cache) startPublicImage(ctx context.Context, req contract.EnvRequest, k
 	if _, err := os.Lstat(c.envDir(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	} else if err == nil {
-		if err := c.removeEnvironment(key, 0); err != nil {
+		if err := c.removeEnvironment(key); err != nil {
 			return err
 		}
 	}

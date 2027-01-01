@@ -176,46 +176,6 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 	})
 }
 
-func TestUnmarkedEnvironmentWaitsForReadersBeforeRebuild(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
-		exe, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		recipe := contract.EnvironmentRecipe{Key: "shared", Build: []string{exe}}
-		dir := cache.envDir(recipe.Key)
-		mustWrite(t, filepath.Join(dir, markerFile), []byte(`{"key":"shared"}`), 0600)
-		old := filepath.Join(dir, "old-tool")
-		mustWrite(t, old, []byte("old"), 0600)
-		if !cache.Hold(recipe.Key) {
-			t.Fatal("reader could not acquire the installed environment")
-		}
-		drop := sync.OnceFunc(func() { cache.Release(recipe.Key) })
-		defer drop()
-		if err := os.Remove(filepath.Join(dir, markerFile)); err != nil {
-			t.Fatal(err)
-		}
-		prepared := make(chan error, 1)
-		go func() {
-			act, err := cache.acquire(t.Context(), recipe, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1}, io.Discard)
-			cache.Release(act.HeldKeys...)
-			prepared <- err
-		}()
-		synctest.Wait()
-		if contents, err := os.ReadFile(old); err != nil || string(contents) != "old" {
-			t.Fatalf("the held tree was replaced after its marker disappeared: %q, %v", contents, err)
-		}
-		drop()
-		if err := <-prepared; err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stale tree survived the rebuild: %v", err)
-		}
-	})
-}
-
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
@@ -1629,31 +1589,5 @@ func TestGoCacheScope(t *testing.T) {
 		if canSeedGo(req) {
 			t.Fatal("enabled cache for an excluded job")
 		}
-	}
-}
-func TestStaleEnvironmentRechecksBorrowerBeforeReplacing(t *testing.T) {
-	ctx := t.Context()
-	cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
-	recipe := contract.EnvironmentRecipe{Key: "shared"}
-	dir := cache.envDir(recipe.Key)
-	mustWrite(t, filepath.Join(dir, markerFile), []byte(`{"key":"shared","backend":"pixi"}`), 0600)
-	file := filepath.Join(dir, "old-tool")
-	mustWrite(t, file, []byte("old"), 0600)
-	defer cache.lockKey(recipe.Key)()
-	cache.hold(recipe.Key)
-	defer cache.Release(recipe.Key)
-	if err := cache.waitToReplace(ctx, recipe.Key); err != nil {
-		t.Fatal(err)
-	}
-	if !cache.Hold(recipe.Key) {
-		t.Fatal("late renewal could not acquire the published environment")
-	}
-	defer cache.Release(recipe.Key)
-	_, err := cache.build(ctx, recipe, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1}, io.Discard, nil)
-	if err == nil || !strings.Contains(err.Error(), "is in use") {
-		t.Fatalf("build must yield to the late renewal: %v", err)
-	}
-	if b, err := os.ReadFile(file); err != nil || string(b) != "old" {
-		t.Fatalf("late renewal lost its published file: %q, %v", b, err)
 	}
 }

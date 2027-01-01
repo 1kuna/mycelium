@@ -107,8 +107,6 @@ type attempt struct {
 	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
-
-	recoveryCustodies []contract.Custody
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
@@ -366,9 +364,6 @@ func (w *worker) startLocked(l contract.Launch) {
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
-		if _, unresolved := w.orphanHolds[rec.Dirs.Root]; unresolved {
-			return
-		}
 	}
 	a := w.newAttempt(l, rec)
 	w.attempts[l.Ref] = a
@@ -1086,14 +1081,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
-		rec := a.rec
-		err := w.writeRecordLocked(a, rec)
+		err := w.writeRecordLocked(a, a.rec)
 		w.mu.Unlock()
 		if err != nil {
 			return err
-		}
-		if err := writeEnvironmentHoldReceipt(rec); err != nil {
-			log.Printf("worker: %v: environment hold receipt: %v", rec.Ref, err)
 		}
 		if err := w.admitStart(a); err != nil {
 			return err

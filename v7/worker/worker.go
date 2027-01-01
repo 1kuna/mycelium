@@ -188,7 +188,6 @@ type worker struct {
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
 	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
-	orphanHolds       map[string]orphanEnvironmentHold
 	preservedCleanup  sync.WaitGroup
 	inventory         contract.Inventory
 	tools             env.ToolProbe

@@ -60,19 +60,6 @@ func (c *Cache) HoldRecoveredEnvironments(keys []string, imageKeys ...string) fu
 	}
 }
 
-// HoldUnknownEnvironments retains each cache when custody cannot identify
-// which environments a live process might still use.
-func (c *Cache) HoldUnknownEnvironments() func() {
-	ordinary := c.holdRecovered(nil, true)
-	public := c.public.holdRecovered(nil, true)
-	project := c.project.holdRecovered(nil, true)
-	return func() {
-		project()
-		public()
-		ordinary()
-	}
-}
-
 func (c *Cache) holdRecovered(keys []string, blanket bool) func() {
 	if c == nil {
 		return func() {}

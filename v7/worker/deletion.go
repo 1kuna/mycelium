@@ -113,10 +113,7 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 	}
 	preservedAttempts{w.cfg.Node.StateRoot}.receipts(func(receipt string, ref contract.AttemptRef, kept preservation) {
 		w.mu.Lock()
-		a := w.attempts[ref]
-		recovering := a != nil && a.phase == contract.PhaseRecovering && !a.cleaning
-		held := a != nil && !recovering || w.reclaiming[ref]
-		_, unknown := w.orphanHolds[kept.Path]
+		held := w.attempts[ref] != nil || w.reclaiming[ref]
 		w.mu.Unlock()
 		if held {
 			return
@@ -124,9 +121,6 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		job, err := jobs.Job(ctx, ref.Job, "status")
 		var api *contract.APIError
 		expired := errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == contract.CodeJobUnknown
-		if expired && (unknown || recovering) {
-			return
-		}
 		if !expired && (err != nil || job.ID != ref.Job) {
 			return
 		}
@@ -145,15 +139,6 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 			}
 			return
 		}
-		if recovering {
-			w.mu.Lock()
-			if w.attempts[ref] == a && a.phase == contract.PhaseRecovering && !a.cleaning {
-				a.cleaning = true
-				close(a.exited)
-			}
-			w.mu.Unlock()
-			return
-		}
 		// The read can overlap the arrival of a directive. Check local
 		// custody again and keep the attempt fenced throughout deletion.
 		w.mu.Lock()
@@ -163,7 +148,6 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		}
 		w.reclaiming[ref] = true
 		releaseFence := func() {
-			w.releaseOrphanEnvironmentHold(kept.Path)
 			w.mu.Lock()
 			delete(w.reclaiming, ref)
 			w.mu.Unlock()

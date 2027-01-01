@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -400,6 +399,24 @@ func replaceFile(path string, data []byte, syncFile func(*os.File) error) error 
 	return err
 }
 
+// reportOrphans keeps the recovery evidence when there is no custody to
+// prove which, if any, of these files reached the queue.
+func (w *worker) reportOrphans(recs []record) {
+	stateRoot := w.cfg.Node.StateRoot
+	named := map[string]bool{}
+	for _, r := range recs {
+		named[r.Dirs.Root] = true
+	}
+	entries, _ := os.ReadDir(attemptsDir(stateRoot))
+	for _, e := range entries {
+		if root := filepath.Join(attemptsDir(stateRoot), e.Name()); !named[root] && e.IsDir() {
+			if err := w.preserveAttempt(root, "missing attempt custody"); err != nil {
+				log.Printf("worker: preserved %s; receipt: %v", root, err)
+			}
+		}
+	}
+}
+
 func readRecords(stateRoot string) ([]record, error) {
 	dir := custodyDir(stateRoot)
 	entries, err := os.ReadDir(dir)
@@ -439,9 +456,11 @@ func readRecords(stateRoot string) ([]record, error) {
 // recover adopts what a previous worker process left. A record with a
 // settled result is delivered; a record with a live tree is adopted and
 // reported with previous_session; a tree Adopt can't take is preserved.
-// An attempt without launch evidence may replay its grant, staging or
-// preparation under the same attempt, and is reported with previous_session
-// like an adopted one (#2932). Nothing here kills a tree:
+// A record without custody is a launch whose job never ran (the runtime
+// holds every job process until its custody is written): it was granted,
+// staging or preparing its environment when the last process ended, so it
+// launches again from the start under the same attempt and is reported with
+// previous_session like an adopted one (#2932). Nothing here kills a tree:
 // one Adopt refuses is one this worker does not own. Records keep the
 // session the queue holds them under until a check-in rebinds them, so a
 // second restart before that still names it.
@@ -456,9 +475,16 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 	if err != nil {
 		return err
 	}
-	recovery, err := w.inspectRecovery(recs)
-	if err != nil {
-		return err
+	w.reportOrphans(recs)
+	holds := map[contract.AttemptRef]func(){}
+	for _, rec := range recs {
+		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || rec.Launch.Extension != nil) {
+			images := appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews)
+			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
+				images = append(images, rec.PublicEnvironment)
+			}
+			holds[rec.Ref] = holdRecoveredEnvironments(w.cfg.Envs, rec, images)
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -473,8 +499,7 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 		}
 		w.life(a)
 	}
-	for _, prior := range recovery {
-		rec, hold := prior.record, prior.hold
+	for _, rec := range recs {
 		if rec.Released {
 			w.prevSession = rec.Session
 			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
@@ -529,10 +554,10 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 			}()
 			continue
 		}
-		if rec.Result == nil && !prior.started {
+		if rec.Result == nil && rec.Custody == nil {
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
-			a.replay, a.recoveredHold = true, hold
+			a.replay, a.recoveredHold = true, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
 			w.wg.Add(1)
 			go resume(a)
@@ -540,7 +565,7 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 		}
 		var proc contract.Process
 		var sp *spool
-		if rec.Result == nil && len(prior.custodies) == 1 {
+		if rec.Result == nil {
 			if sp, err = openAttemptSpool(rec); err == nil {
 				// The spool holds the tree's output up to where the last
 				// worker stopped reading; the rest is in the supervisor's log.
@@ -565,8 +590,7 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 			}
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
-			a.phase, a.recoveredHold = contract.PhaseRecovering, hold
-			a.recoveryCustodies = prior.custodies
+			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
 			w.resumePromise(a, !rec.Launch.NoRetainedData) // its tree may still be writing
 			w.wg.Go(func() { w.releaseRecoveredAttempt(a) })
@@ -627,8 +651,8 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 		}
 		w.wg.Add(1)
 		go func() {
-			if hold != nil {
-				defer hold()
+			if release := holds[rec.Ref]; release != nil {
+				defer release()
 			}
 			resume(a)
 		}()
@@ -652,159 +676,15 @@ func localEnvironmentHolds(held []string, act contract.Activation) []string {
 	return keys
 }
 
-func retainedEnvironmentImages(rec record) []string {
-	images := appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews)
-	if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
-		images = append(images, rec.PublicEnvironment)
-	}
-	return images
-}
-
-// The receipt is an independent snapshot from the launch callback, before
-// the runtime allows the job to run. Later custody updates never refresh it.
-type environmentHoldReceipt struct {
-	Custody contract.Custody `json:"custody"`
-	Keys    []string         `json:"keys"`
-	Images  []string         `json:"images"`
-}
-
-const environmentHoldReceiptName = ".myce-environment-holds.json"
-
-func writeEnvironmentHoldReceipt(rec record) error {
-	data, err := json.Marshal(environmentHoldReceipt{*rec.Custody, rec.EnvironmentHolds, retainedEnvironmentImages(rec)})
-	if err != nil {
-		return err
-	}
-	return localfs.WriteDurable(filepath.Join(rec.Dirs.Root, environmentHoldReceiptName), data)
-}
-
-func readEnvironmentHoldReceipt(root string) (proof environmentHoldReceipt, err error) {
-	b, err := os.ReadFile(filepath.Join(root, environmentHoldReceiptName))
-	if err != nil {
-		return proof, err
-	}
-	if err := json.Unmarshal(b, &proof); err != nil {
-		return environmentHoldReceipt{}, err
-	}
-	name, ok := attemptName(proof.Custody.Ref)
-	if !ok || name != filepath.Base(root) || proof.Custody.Dirs.Root != root ||
-		proof.Custody.Leader <= 0 || proof.Custody.Birth == "" {
-		return environmentHoldReceipt{}, errors.New("environment hold receipt names another launch")
-	}
-	return proof, nil
-}
-
-type recoveredAttempt struct {
-	record
-	started   bool
-	custodies []contract.Custody
-	hold      func()
-}
-
-// Load launch evidence once per attempt, before enabling maintenance or
-// handing a tree to adoption or replay.
-func (w *worker) inspectRecovery(recs []record) ([]recoveredAttempt, error) {
-	state := w.cfg.Node.StateRoot
-	entries, err := os.ReadDir(attemptsDir(state))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	named := make(map[string]bool, len(recs))
-	recovery := make([]recoveredAttempt, 0, len(recs))
-	for _, rec := range recs {
-		named[rec.Dirs.Root] = true
-		prior := recoveredAttempt{record: rec}
-		if !rec.Released && rec.Result == nil && rec.Deletion == nil {
-			prior = recoverLaunch(w.cfg.Envs, rec)
-		}
-		recovery = append(recovery, prior)
-	}
-	runner, _ := w.cfg.Runner.(interface{ Exited(contract.Custody) bool })
-	for _, e := range entries {
-		root := filepath.Join(attemptsDir(state), e.Name())
-		if named[root] || !e.IsDir() {
-			continue
-		}
-		if launchCopyAttemptName(e.Name()) {
-			proof, err := readEnvironmentHoldReceipt(root)
-			// Legacy Unix supervisors reserve this file before starting
-			// the payload. A plan alone predates that barrier.
-			mayHaveRun := !errors.Is(err, fs.ErrNotExist)
-			if !mayHaveRun {
-				_, err := os.Lstat(filepath.Join(root, ".myce-exit.json"))
-				mayHaveRun = !errors.Is(err, fs.ErrNotExist)
-			}
-			if mayHaveRun && (err != nil || runner == nil || !runner.Exited(proof.Custody)) {
-				if w.orphanHolds == nil {
-					w.orphanHolds = map[string]orphanEnvironmentHold{}
-				}
-				w.orphanHolds[root] = orphanEnvironmentHold{proof.Custody, holdUnknownEnvironments(w.cfg.Envs)}
-			}
-		}
-		if err := w.preserveAttempt(root, "missing attempt custody"); err != nil {
-			log.Printf("worker: preserved %s; receipt: %v", root, err)
-		}
-	}
-	return recovery, nil
-}
-
-func recoverLaunch(envs contract.Environments, rec record) recoveredAttempt {
-	proof, err := readEnvironmentHoldReceipt(rec.Dirs.Root)
-	legacy := rec.EnvironmentHolds == nil && errors.Is(err, fs.ErrNotExist)
-	prior := recoveredAttempt{record: rec, started: rec.Custody != nil || !rec.StartedAt.IsZero() || !legacy}
-	images := retainedEnvironmentImages(rec)
-	if rec.Custody != nil {
-		prior.custodies = append(prior.custodies, *rec.Custody)
-	}
-	if err == nil && !slices.Contains(prior.custodies, proof.Custody) {
-		prior.custodies = append(prior.custodies, proof.Custody)
-		if rec.Custody == nil {
-			prior.record.Custody = &proof.Custody
-			// Adoption can restore the process identity. It cannot vouch
-			// for the hold list in the damaged journal.
-			prior.record.EnvironmentHolds = nil
-		}
-	}
-	if err == nil && rec.Custody != nil && len(prior.custodies) == 1 &&
-		proof.Keys != nil && rec.EnvironmentHolds != nil && !slices.Contains(proof.Keys, "") &&
-		slices.Equal(proof.Keys, rec.EnvironmentHolds) && slices.Equal(proof.Images, images) {
+func holdRecoveredEnvironments(envs contract.Environments, rec record, images []string) func() {
+	if rec.Custody != nil && rec.EnvironmentHolds != nil && !slices.Contains(rec.EnvironmentHolds, "") {
 		if cache, ok := envs.(interface {
 			HoldRecoveredEnvironments([]string, ...string) func()
 		}); ok {
-			prior.hold = cache.HoldRecoveredEnvironments(rec.EnvironmentHolds, images...)
-			return prior
+			return cache.HoldRecoveredEnvironments(rec.EnvironmentHolds, images...)
 		}
 	}
-	if prior.started && (!legacy || rec.Custody == nil) {
-		prior.hold = holdUnknownEnvironments(envs)
-	} else if prior.started || rec.Launch.Check || rec.Launch.Extension != nil {
-		// Old installers can outlive a pre-start journal. Keep their
-		// preparation holds until replay reconciles the build custody.
-		prior.hold = envs.HoldRecovered(images...)
-	}
-	return prior
-}
-
-func holdUnknownEnvironments(envs contract.Environments) func() {
-	if cache, ok := envs.(interface{ HoldUnknownEnvironments() func() }); ok {
-		return cache.HoldUnknownEnvironments()
-	}
-	return envs.HoldRecovered()
-}
-
-type orphanEnvironmentHold struct {
-	custody contract.Custody
-	drop    func()
-}
-
-func (w *worker) releaseOrphanEnvironmentHold(root string) {
-	w.mu.Lock()
-	hold := w.orphanHolds[root]
-	delete(w.orphanHolds, root)
-	w.mu.Unlock()
-	if hold.drop != nil {
-		hold.drop()
-	}
+	return envs.HoldRecovered(images...)
 }
 
 // checkRecoveredExits asks the runtime about custody it could not adopt.
@@ -816,25 +696,19 @@ func (w *worker) checkRecoveredExits() {
 		return
 	}
 	w.mu.Lock()
-	orphans := maps.Clone(w.orphanHolds)
-	pending := map[*attempt][]contract.Custody{}
+	pending := map[*attempt]contract.Custody{}
 	for _, a := range w.attempts {
 		if a.phase == contract.PhaseRecovering && !a.cleaning {
-			pending[a] = a.recoveryCustodies
+			pending[a] = *a.rec.Custody
 		}
 	}
 	w.mu.Unlock()
-	for root, hold := range orphans {
-		if hold.custody.Leader != 0 && runner.Exited(hold.custody) {
-			w.releaseOrphanEnvironmentHold(root)
-		}
-	}
-	for a, custodies := range pending {
-		if len(custodies) == 0 || slices.ContainsFunc(custodies, func(c contract.Custody) bool { return !runner.Exited(c) }) {
+	for a, custody := range pending {
+		if !runner.Exited(custody) {
 			continue
 		}
 		w.mu.Lock()
-		if a.phase == contract.PhaseRecovering && !a.cleaning {
+		if !a.cleaning {
 			a.cleaning = true
 			close(a.exited)
 		}
