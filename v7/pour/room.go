@@ -473,7 +473,8 @@ const (
 type roomReading struct {
 	free   int64
 	growth contract.GrowthWait
-	limit  int
+	owner  *job
+	card   *card
 }
 
 // fit says whether r has room once the work g marks has left.
@@ -520,7 +521,7 @@ func (m *machine) roomFor(r *route, g gone, reading *roomReading) ([]string, roo
 		return nil, roomMacSlots
 	case owner != nil:
 		if reading != nil {
-			reading.limit = owner.v.PlacementCost.HostLimit()
+			reading.owner = owner
 		}
 		return nil, roomConcurrency
 	case !m.gains(r, g):
@@ -542,7 +543,7 @@ func (m *machine) roomFor(r *route, g gone, reading *roomReading) ([]string, roo
 	if r.width == 0 {
 		return nil, roomFits
 	}
-	return m.chooseCards(r, g)
+	return m.chooseCards(r, g, reading)
 }
 
 // hostRoom returns a holder that can't share with r, the free account slots,
@@ -1042,7 +1043,7 @@ func (r *route) sharesWell() bool {
 }
 
 // chooseCards prefers a card no bigger job is waiting for, then the first to be free, then the least busy, then the tightest that fits.
-func (m *machine) chooseCards(r *route, g gone) ([]string, roomLimit) {
+func (m *machine) chooseCards(r *route, g gone, reading *roomReading) ([]string, roomLimit) {
 	type choice struct {
 		id     string
 		wanted bool
@@ -1052,6 +1053,7 @@ func (m *machine) chooseCards(r *route, g gone) ([]string, roomLimit) {
 	}
 	var fits []choice
 	var limit roomLimit
+	var failed *card
 	for _, c := range r.cards {
 		if c.off != "" {
 			continue
@@ -1068,6 +1070,7 @@ func (m *machine) chooseCards(r *route, g gone) ([]string, roomLimit) {
 			fits = append(fits, choice{c.d.ID, wanted, at, m.peers(c, g), m.freeFor(r, c.d.ID, g)})
 		} else if limit == roomFits {
 			limit = need
+			failed = c
 		} else if limit != need {
 			limit = roomCards
 		}
@@ -1075,6 +1078,9 @@ func (m *machine) chooseCards(r *route, g gone) ([]string, roomLimit) {
 	if len(fits) < r.width {
 		if limit == roomFits || r.width > 1 {
 			limit = roomCards
+		}
+		if reading != nil && limit == roomCardRAM {
+			reading.card = failed
 		}
 		return nil, limit
 	}

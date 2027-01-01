@@ -72,16 +72,19 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	if why := r.diskShort(); why != "" {
 		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
 	}
-	return p.waitsForRoom(r, nil)
+	return p.waitsForRoom(r, nil, nil)
 }
 
 // waitsForRoom reports the first failed start check on the chosen route.
-func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
+func (p *pass) waitsForRoom(r *route, at *time.Time, opening *claim) contract.Reason {
 	var reading roomReading
-	c, limit := p.readStartRoom(r, &reading)
+	c, limit := p.readStartRoom(r, nil, &reading)
 	detail, evidence := p.explainRoom(r, c, limit, reading)
 	if r.est.CheckoutHost && (limit == roomRAM || limit == roomPriorRAM || limit == roomGrowth) {
 		detail += "; RAM estimate uses earlier versions of the same command"
+	}
+	if opening != nil {
+		detail += p.roomForecast(opening, limit)
 	}
 	code := contract.ReasonWaitingForRoom
 	if limit == roomClaim && at != nil {
@@ -108,16 +111,16 @@ func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
 
 // Reading room can temporarily charge a speculative start while checking
 // claims. Restore the floating-point CPU tally exactly before placement continues.
-func (p *pass) readStartRoom(r *route, reading *roomReading) (choice, roomLimit) {
+func (p *pass) readStartRoom(r *route, g gone, reading *roomReading) (choice, roomLimit) {
 	m := r.m
 	idle, asOf := m.idle, m.asOf
 	defer func() { m.idle, m.asOf = idle, asOf }()
-	return p.startRoom(r, reading)
+	return p.startRoom(r, g, reading)
 }
 
 func (p *pass) lacks(r *route) string {
 	var reading roomReading
-	c, limit := p.readStartRoom(r, &reading)
+	c, limit := p.readStartRoom(r, nil, &reading)
 	detail, _ := p.explainRoom(r, c, limit, reading)
 	return detail
 }
@@ -142,13 +145,13 @@ func (p *pass) explainRoom(r *route, c choice, limit roomLimit, reading roomRead
 		if t := r.j.v.Refusals.RAM(m.v.ID); t.Next() != "" {
 			why = t.Reason
 		}
-		detail = fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s", why, gib(min(r.opening, m.empty)), gib(max(0, reading.free)))
+		detail = fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s", why, gib(min(r.opening, m.empty)), gib(max(0, reading.free))) + m.poolHolders("ram")
 		kind = "prior_ram_refusal"
 	case roomRAM:
-		detail = fmt.Sprintf("needs %s of RAM, running attempts leave %s", gib(r.ram), gib(max(0, reading.free)))
+		detail = fmt.Sprintf("needs %s of RAM, running attempts leave %s", gib(r.ram), gib(max(0, reading.free))) + m.poolHolders("ram")
 		kind = "ram"
 	case roomGuestRAM:
-		detail = fmt.Sprintf("needs %s of guest RAM, %s is available", gib(r.ram), gib(max(0, reading.free)))
+		detail = fmt.Sprintf("needs %s of guest RAM, %s is available", gib(r.ram), gib(max(0, reading.free))) + m.poolHolders(r.guest)
 		kind = "guest_ram"
 	case roomDisk:
 		detail, kind = m.disk.waits(r), "disk"
@@ -167,7 +170,7 @@ func (p *pass) explainRoom(r *route, c choice, limit roomLimit, reading roomRead
 		kind, evidence.CPU = "cpu", &cpu
 	case roomCUDALaunch:
 		detail = fmt.Sprintf("needs %s of RAM free at once for CUDA launch: %s is free or can be freed, and %s more is file cache its worker can't free",
-			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim))
+			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim)) + m.poolHolders("ram")
 		kind = "cuda_launch_ram"
 	case roomGrowth:
 		detail = fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into", gib(r.ram))
@@ -181,10 +184,15 @@ func (p *pass) explainRoom(r *route, c choice, limit roomLimit, reading roomRead
 	case roomService:
 		detail, kind = "there is too little RAM to try this job beside a running service", "ram_beside_service"
 	case roomConcurrency:
-		detail = fmt.Sprintf("concurrency on this machine is limited to %d", reading.limit)
+		owner := reading.owner
+		detail = fmt.Sprintf("concurrency on this machine is limited to %d", owner.v.PlacementCost.HostLimit())
+		if owner != r.j {
+			detail += " by job " + owner.v.ID
+		}
 		kind = "host_concurrency"
 	case roomCardRAM:
-		detail = fmt.Sprintf("needs %s of %s memory: usable device memory remains too low", gib(r.card), platform)
+		id := reading.card.d.ID
+		detail = fmt.Sprintf("needs %s of %s memory: %s has %s available", gib(r.card), platform, id, gib(max(0, m.freeFor(r, id, nil)))) + m.poolHolders(id)
 		kind = "device_ram"
 	case roomCardExclusive:
 		if r.whole {
@@ -230,8 +238,65 @@ func (p *pass) startsWithoutClaim(r *route, j *job) bool {
 	claims := m.claims
 	m.claims = slices.DeleteFunc(slices.Clone(claims), func(c *claim) bool { return c.j == j })
 	defer func() { m.claims = claims }()
-	_, limit := p.readStartRoom(r, nil)
+	_, limit := p.readStartRoom(r, nil, nil)
 	return limit == roomFits
+}
+
+// poolHolders names tracked charges in the pool that failed the room check.
+// They describe occupancy, without promising that removing any one will help.
+func (m *machine) poolHolders(pool string) string {
+	var charged []*hold
+	for _, h := range m.holds {
+		if h.need[pool] > 0 && h.id() != "" {
+			charged = append(charged, h)
+		}
+	}
+	if len(charged) == 0 {
+		return ""
+	}
+	slices.SortFunc(charged, func(a, b *hold) int {
+		return cmp.Or(cmp.Compare(b.need[pool], a.need[pool]), strings.Compare(a.id(), b.id()))
+	})
+	var ids []string
+	for _, h := range charged[:min(3, len(charged))] {
+		ids = append(ids, h.id())
+	}
+	return "; largest tracked charges: " + strings.Join(ids, ", ")
+}
+
+// roomForecast describes the selected opening and an earlier one when letting
+// an idle model leave would satisfy the same start checks.
+func (p *pass) roomForecast(opening *claim, limit roomLimit) string {
+	r := opening.r
+	var detail string
+	if len(opening.devs) > 0 {
+		departed := by(opening.at)
+		ids := []string{}
+		for _, h := range r.m.holds {
+			if id := h.id(); id != "" && departed(h) && slices.ContainsFunc(h.devs, func(d string) bool {
+				return slices.Contains(opening.devs, d)
+			}) {
+				ids = append(ids, id)
+			}
+		}
+		detail = "; expected first on " + strings.Join(opening.devs, " and ")
+		if len(ids) > 0 {
+			detail += " after " + strings.Join(ids, ", ")
+		}
+	}
+	if limit == roomFits {
+		return detail
+	}
+	for _, h := range r.m.holds {
+		if h.a != nil && p.engine(h.a.Ref) != nil {
+			c, why := p.readStartRoom(r, func(o *hold) bool { return o == h }, nil)
+			if why == roomFits {
+				on := cmp.Or(strings.Join(c.devs, " and "), "this machine")
+				return detail + "; could start sooner on " + on + " if the model " + h.id() + " is idle and leaves"
+			}
+		}
+	}
+	return detail
 }
 
 func (p *pass) startOf(h *hold, why string) contract.Start {

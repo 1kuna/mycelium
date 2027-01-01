@@ -54,7 +54,7 @@ func TestWaitReportsTheHostSharingLimit(t *testing.T) {
 			w.submit(running, waiting)
 			pl := w.step(t, 0)
 			if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
-				got.Detail != "concurrency on this machine is limited to 1" {
+				got.Detail != "concurrency on this machine is limited to 1 by job resident" {
 				t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
 			}
 		})
@@ -2332,14 +2332,16 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	ram := m.pools["ram"]
 	before := ram.Free
 	ram.Free = 0
-	if got := p.waitsForRoom(longRoute, &t0); got.Code != contract.ReasonWaitingForRoom ||
-		got.Wait.Kind != "ram" || strings.Contains(got.Detail, big.v.ID) {
+	if got := p.waitsForRoom(longRoute, &t0, nil); got.Code != contract.ReasonWaitingForRoom ||
+		got.Wait.Kind != "ram" || strings.Contains(got.Detail, big.v.ID) ||
+		!strings.Contains(got.Detail, "largest tracked charges: first") {
 		t.Fatalf("waiting with both a claim and no RAM: %+v", got)
 	}
 	ram.Free = before
 	pl := w.step(t, time.Minute)
 	for _, j := range []*truth{long, unknown} {
-		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.Detail != "the room is promised to job big" {
+		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher ||
+			!strings.HasPrefix(got.Detail, "the room is promised to job big") {
 			t.Errorf("%s: reason %+v, want the job holding the room", j.v.ID, got)
 		}
 	}
@@ -4595,7 +4597,8 @@ func TestAnIdleModelMakesWay(t *testing.T) {
 		if want := (contract.IdleRelease{Head: "small", Engines: []contract.AttemptRef{chat.on.Ref}, DeviceOnly: true}); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: got %+v, want %+v; it waits because %+v", c.name, got, want, why)
 		}
-		if d := why.Detail; strings.Contains(d, "long") || strings.Contains(d, "chat") || !strings.Contains(d, "xpu device") {
+		if d := why.Detail; !strings.Contains(d, "expected first on xpu:0 after long") ||
+			!strings.Contains(d, "could start sooner on xpu:1 if the model chat is idle and leaves") {
 			t.Errorf("%s: the reason is %q", c.name, d)
 		}
 		chat.on, chat.ended = nil, true
@@ -4961,12 +4964,12 @@ func TestOverbookedRAMReason(t *testing.T) {
 		pools: map[string]*room.Pool{"ram": {Free: -1}}}
 	r := &route{m: m, j: &job{v: &contract.JobView{}}, ram: 8 << 30}
 	p := &pass{now: t0}
-	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
+	if got := p.waitsForRoom(r, &t0, nil).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
 		t.Fatal(got)
 	}
 	r.j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": 12 * gb}}}
 	r.opening = 12 << 30
-	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
+	if got := p.waitsForRoom(r, &t0, nil).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
 		t.Fatal(got)
 	}
 }

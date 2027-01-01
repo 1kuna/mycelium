@@ -93,7 +93,7 @@ func (p *pass) place(j *job) {
 		at := later(c.at, p.soon(c.r.m))
 		p.out.Reasons[v.ID], j.aim = p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, &at, c.r.why()), aim{c.r, c.devs, c.at}
 		if best.r.last() && !c.r.last() {
-			x := p.waitsForRoom(c.r, &at)
+			x := p.waitsForRoom(c.r, &at, nil)
 			if best.r.m.v.AgentHost {
 				x.Detail += "; keeping the agent host " + best.r.m.v.ID + " free because this machine opens soon"
 			} else {
@@ -506,23 +506,23 @@ func (c *choice) crowd() int {
 
 // canStart says whether r has room now without taking what is claimed.
 func (p *pass) canStart(r *route) (choice, bool) {
-	c, limit := p.startRoom(r, nil)
+	c, limit := p.startRoom(r, nil, nil)
 	return c, limit == roomFits
 }
 
-func (p *pass) startRoom(r *route, reading *roomReading) (choice, roomLimit) {
+func (p *pass) startRoom(r *route, g gone, reading *roomReading) (choice, roomLimit) {
 	if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 		return choice{}, roomDisk
 	}
-	return p.roomBesidesDisk(r, reading)
+	return p.roomBesidesDisk(r, g, reading)
 }
 
 func (p *pass) besidesDisk(r *route) (choice, bool) {
-	c, limit := p.roomBesidesDisk(r, nil)
+	c, limit := p.roomBesidesDisk(r, nil, nil)
 	return c, limit == roomFits
 }
 
-func (p *pass) roomBesidesDisk(r *route, reading *roomReading) (choice, roomLimit) {
+func (p *pass) roomBesidesDisk(r *route, g gone, reading *roomReading) (choice, roomLimit) {
 	m := r.m
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] != "" {
 		return choice{}, roomReplicaDrain // it would still be draining when that work's room comes back
@@ -538,17 +538,17 @@ func (p *pass) roomBesidesDisk(r *route, reading *roomReading) (choice, roomLimi
 	case m.setups <= 0:
 		return choice{}, roomSetupSlots
 	}
-	return p.claimedRoom(r, nil, reading)
+	return p.claimedRoom(r, g, true, reading)
 }
 
 // fits says whether r would have room once the work g marks is gone, beside
 // everything claimed.
 func (p *pass) fits(r *route, g gone) (choice, bool) {
-	c, limit := p.claimedRoom(r, g, nil)
+	c, limit := p.claimedRoom(r, g, g == nil, nil)
 	return c, limit == roomFits
 }
 
-func (p *pass) claimedRoom(r *route, g gone, reading *roomReading) (choice, roomLimit) {
+func (p *pass) claimedRoom(r *route, g gone, now bool, reading *roomReading) (choice, roomLimit) {
 	m := r.m
 	if r.checkoutTrial && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.j == r.j }) {
 		// The trial replaces this job's full opening if it starts. Keep other
@@ -565,7 +565,7 @@ func (p *pass) claimedRoom(r *route, g gone, reading *roomReading) (choice, room
 	if len(m.claims) == 0 {
 		return c, roomFits
 	}
-	if g == nil && !r.known {
+	if now && !r.known {
 		if i := slices.IndexFunc(m.claims, func(c *claim) bool { return c.soon }); i >= 0 {
 			c.blockedBy = m.claims[i]
 			return c, roomClaim // it may use more than anyone thinks, and that room is about to be needed
@@ -1298,7 +1298,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
-	x := p.waitsForRoom(best.r, &at)
+	x := p.waitsForRoom(best.r, &at, best)
 	if len(m.claims) == 0 && !j.v.Spare { // an added engine takes what is left, and keeps none for later
 		best.due = best.at
 		p.claim(best)
