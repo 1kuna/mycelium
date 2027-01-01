@@ -234,7 +234,7 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	}
 	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
 		command, _ := author.JobCommand(j.ID)
-		if argv := author.UnwrapCommand(command); len(argv) > 0 {
+		if argv := unwrapCommand(command); len(argv) > 0 {
 			return head, clauses("\n", detail, retryLine(c, file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))), note
 		}
 	}
@@ -254,9 +254,7 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 			parts = append(parts, fmt.Sprintf("%s is here but Git ignores it, so it wasn't sent. If the command needs it, add --input %s", name, name))
 		}
 	}
-	if missing := portableMissingTools(log); author.ToolRetryDeclaration(ctx, j.ID, missing) {
-		parts = append(parts, "Declare the missing executables with "+toolDeclaration(missing))
-	} else if missing := missingTools(log); len(missing) > 0 {
+	if missing := missingTools(log); len(missing) > 0 {
 		add := make([]string, len(missing))
 		for i, tool := range missing {
 			add[i] = cmp.Or(author.ToolPackage(tool), tool)
@@ -276,27 +274,6 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. To declare what the project needs: %s", strings.Join(missing, ", "), how))
 	}
 	return head, clauses("\n", parts...), note
-}
-
-func portableMissingTools(log string) []string {
-	var names []string
-	for _, m := range missingTool.FindAllStringSubmatch(ansi.ReplaceAllString(log, ""), -1) {
-		name := strings.Join(m[1:], "")
-		if author.ToolPackage(name) == "" || slices.Contains(names, name) {
-			continue
-		}
-		// Explicit shell, exec and spawn errors identify tools without a
-		// local executable. A generic ENOENT can also mean a missing file.
-		_, err := exec.LookPath(name)
-		if err == nil || strings.HasSuffix(m[0], ": command not found") || m[3] != "" || m[4] != "" {
-			names = append(names, name)
-		}
-	}
-	return names
-}
-
-func toolDeclaration(tools []string) string {
-	return "--needs " + shellWord("{tools: ["+strings.Join(tools, ", ")+"]}")
 }
 
 func summaryLogLimit(spec contract.Spec, limit int) int {
@@ -596,7 +573,7 @@ func moduleRetry(c *client.Client, log string, command []string, lock string) st
 	if m == nil {
 		return ""
 	}
-	command = author.UnwrapCommand(command)
+	command = unwrapCommand(command)
 	if len(command) < 2 || command[0] != "python3" && command[0] != "python" {
 		return ""
 	}
@@ -612,6 +589,19 @@ func moduleRetry(c *client.Client, log string, command []string, lock string) st
 	return retryLine(c, "Missing "+m[1]+".", append(args, command...))
 }
 
+func unwrapCommand(command []string) []string {
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-files", "myce-git":
+			command = command[4:]
+		case "myce-cd":
+			command = command[5:]
+		default:
+			return nil
+		}
+	}
+	return command
+}
 func retryLine(c *client.Client, problem string, command []string) string {
 	if args := safeRetryWords(c, command); args != "" {
 		return problem + " Try " + args

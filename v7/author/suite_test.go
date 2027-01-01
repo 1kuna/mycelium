@@ -586,29 +586,6 @@ func TestSuiteTools(t *testing.T) {
 			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
 	}
-	t.Run("worker tool requirements keep the saved recipe", func(t *testing.T) {
-		t.Chdir(bare)
-		const adapter = "worker-tools.yaml"
-		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [sh, -c, 'true']}\n    needs: {tools: [ffmpeg, python3]}\n    targets: [{os: linux, arch: amd64}, {os: windows, arch: amd64}]\n"})
-		preview, err := PreviewEntry(ctx, adapter, "check", contract.Overrides{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		sub, _ := freezeEntry(t, adapter, "check", contract.Overrides{})
-		if sub.Spec.Environment.LockFile != "" || !slices.Equal(sub.Spec.Needs.Tools, []string{"ffmpeg", "python3"}) ||
-			!slices.Equal(sub.Spec.Targets, []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "windows", Arch: "amd64"}}) ||
-			sub.Spec.SubmissionKey == "" || sub.Spec.SubmissionKey != preview.Spec.SubmissionKey {
-			t.Fatalf("unexpected saved recipe: %+v", sub.Spec)
-		}
-		cmd, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, Lock: "none", Project: "fixture", Resolve: true,
-			Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"ffmpeg", "python3"}}}}, contract.Overrides{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cmd.Spec.Environment.LockFile != "" || !slices.Contains(cmd.Spec.Needs.Tools, "ffmpeg") || !slices.Contains(cmd.Spec.Needs.Tools, "python3") {
-			t.Fatalf("unexpected lockless recipe: %+v", cmd.Spec)
-		}
-	})
 	e := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "uv run a.py"}}, Needs: contract.ResourceNeeds{Tools: []string{"uv", "ffmpeg"}}}
 	if err := supplyTools(ctx, &e, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)

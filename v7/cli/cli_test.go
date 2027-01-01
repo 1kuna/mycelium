@@ -1499,11 +1499,21 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 }
 
 func TestSubmissionNoticePrintsConfirmedMissingTools(t *testing.T) {
-	var out strings.Builder
-	job := contract.Job{State: contract.StateQueued, Portability: &contract.JobPortability{MissingTools: []string{"zip"}}}
-	submissionNotice(t.Context(), &out, job, contract.Spec{}, "", false)
-	if !strings.Contains(out.String(), "report missing required tools on PATH (zip)") {
-		t.Fatalf("submission notice: %q", out.String())
+	for _, tc := range []struct {
+		tools    []string
+		wantLink bool
+	}{
+		{[]string{"ffmpeg", "uv"}, true},
+		{[]string{"uv", "xcodebuild"}, false},
+	} {
+		var out strings.Builder
+		j := contract.Job{State: contract.StateQueued, Portability: &contract.JobPortability{MissingTools: tc.tools}}
+		submissionNotice(&out, j, contract.Spec{}, "")
+		text := out.String()
+		if !strings.Contains(text, strings.Join(tc.tools, ", ")) || !strings.Contains(text, "The job will wait") ||
+			strings.Contains(text, "submit.md#tools") != tc.wantLink {
+			t.Fatalf("submission notice for %v: %q", tc.tools, text)
+		}
 	}
 }
 

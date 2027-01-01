@@ -585,7 +585,7 @@ func admission(m contract.MachineView, v contract.Variant, j contract.JobView, v
 
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
-func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy, checks map[string][]string) (ok bool, why, missingTool string) {
+func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy, checks map[string][]string) (ok bool, why string, missing []string) {
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
 	unavailable := func(d contract.Device) bool {
@@ -595,13 +595,13 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
 	if _, why := pour.StaticFit(&j, &v, &m); why != "" {
-		return false, why, ""
+		return false, why, nil
 	}
 	switch {
 	case m.Off != "":
-		return false, "machine is off: " + m.Off, ""
+		return false, "machine is off: " + m.Off, nil
 	case m.Silent:
-		return false, "machine missed its check-ins", ""
+		return false, "machine missed its check-ins", nil
 	}
 	lane, _ := m.Inventory.Lane(v.Target)
 	var unchecked []string
@@ -610,21 +610,25 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 			continue
 		}
 		if !lane.ToolProbeFailed && slices.Contains(lane.ToolsAsked, tool) {
-			return false, tool + " missing from this execution target's PATH", tool
+			missing = append(missing, tool)
+			continue
 		}
 		unchecked = append(unchecked, tool)
+	}
+	if len(missing) > 0 {
+		return false, missing[0] + " missing from this execution target's PATH", missing
 	}
 	if len(unchecked) > 0 {
 		if checks != nil && v.CompareTools && m.Fresh {
 			checks[m.ID] = append(checks[m.ID], unchecked...)
-			return false, "waiting for the worker to verify " + strings.Join(unchecked, ", ") + ", repeat qualification after its next inventory report", ""
+			return false, "waiting for the worker to verify " + strings.Join(unchecked, ", ") + ", repeat qualification after its next inventory report", nil
 		}
-		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", "), ""
+		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", "), nil
 	}
 	if why := m.Inventory.ToolBlocker(v); why != "" {
-		return false, why, ""
+		return false, why, nil
 	}
-	return true, "eligible", ""
+	return true, "eligible", nil
 }
 
 func gbOf(b uint64) float64 { return float64(b) / (1 << 30) }
@@ -670,9 +674,11 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _, tool := fits(m, v, job, view.Policy, nil)
-			if available && tool != "" && s.EffectiveClass() != "production" {
-				missing[tool] = true
+			ok, _, tools := fits(m, v, job, view.Policy, nil)
+			if available && s.EffectiveClass() != "production" {
+				for _, tool := range tools {
+					missing[tool] = true
+				}
 			}
 			return ok
 		}) {
