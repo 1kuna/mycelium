@@ -255,8 +255,10 @@ every machine. The planner uses the same rules for placement and read-only expla
    only when the waiting job gains more than that work loses, so no stop is
    undone by the next. Production and interactive work take their room at
    once. Ordinary urgent work still gets first choice of room, and the planner
-   weighs the work a stop would discard against the wait it would save. A move
-   keeps the old reservation until exact release.
+   weighs the work a stop would discard against the wait it would save. That
+   price falls to zero over the first five minutes of the current queue wait
+   when the job has nowhere it can start. The stop still has to offer an
+   earlier opening. A move keeps the old reservation until exact release.
 9. **Moving running work.** Once nothing waiting wants the room, a job moves to
    where it would clearly finish sooner, by more than both forecasts could be
    wrong.

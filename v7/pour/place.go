@@ -949,6 +949,14 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 				unsure = best.r.spread
 			}
 		}
+		if j.v.Priority == "urgent" && !j.v.Spare && now.r == nil {
+			// A job that has already waited for room can pay more for
+			// getting it sooner. The discount never makes a stop beat
+			// an opening that is already as soon as the release.
+			const urgentWait = 5 * time.Minute
+			waited := max(0, p.now.Sub(cmp.Or(j.v.WaitingSince, j.v.Queued, p.now)))
+			owed = time.Duration(float64(owed) * (1 - float64(min(waited, urgentWait))/float64(urgentWait)))
+		}
 		if asked && gain <= owed+unsure {
 			return false
 		}
