@@ -247,7 +247,7 @@ func TestAnOutdatedPageInTheCopyIsRefused(t *testing.T) {
 	_, err = file.WriteAt(old, 0)
 	must(t, err)
 	must(t, file.Close())
-	if _, _, err := q.file.run(func() {}); !errors.Is(err, store.ErrCorrupt) {
+	if _, _, err := q.file.run(func() {}, func() {}); !errors.Is(err, store.ErrCorrupt) {
 		t.Fatal("it makes its working database from an outdated page")
 	}
 }

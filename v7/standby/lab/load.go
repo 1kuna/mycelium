@@ -269,6 +269,22 @@ func (l *load) submitter() {
 	}
 }
 
+// awaitSubmissions proves that new decisions are being confirmed after a fault.
+func (l *load) awaitSubmissions(within time.Duration) bool {
+	l.mu.Lock()
+	n := len(l.jobs)
+	l.mu.Unlock()
+	for start := time.Now(); time.Since(start) < within; time.Sleep(20 * time.Millisecond) {
+		l.mu.Lock()
+		more := len(l.jobs) > n+3
+		l.mu.Unlock()
+		if more {
+			return true
+		}
+	}
+	return false
+}
+
 type run struct {
 	ref     contract.AttemptRef
 	started time.Time
