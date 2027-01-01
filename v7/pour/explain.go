@@ -94,7 +94,7 @@ func (p *pass) waitsForRoom(r *route) contract.Reason {
 	x.Next = roomRecheck
 	x.Wait = evidence
 	if limit == roomCardBatch {
-		x.Clears = "job " + reading.holder.id() + " leaves the GPU"
+		x.Clears = "enough conflicting batch jobs leave the GPU"
 	}
 	if limit == roomPriorRAM {
 		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
@@ -122,7 +122,7 @@ func nameReservation(why contract.Reason, m *machine) contract.Reason {
 }
 
 func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason {
-	why.By = p.roomDeadline(opening, why.Wait.Kind == roomBatchWait)
+	why.By = p.roomDeadline(opening)
 	if why.Code == contract.ReasonWaitingForRoom && why.Next == roomRecheck {
 		why.Next = says[why.Code][1]
 	}
@@ -134,17 +134,13 @@ func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason
 
 // A reservation keeps a turn even when there is no timed departure that
 // would make it fit. Only advertise an opening based on running work.
-func (p *pass) roomDeadline(opening *claim, knownDeparture bool) *time.Time {
+func (p *pass) roomDeadline(opening *claim) *time.Time {
 	r, at := opening.r, opening.at
-	if !at.After(p.now) || r.startGate() != roomFits {
+	if !at.After(p.now) || r.startGate() != roomFits || p.unknownBatchDeparture(opening) {
 		return nil
 	}
 	ends := func(h *hold) bool {
-		if h.a == nil || h.a.Exited || h.a.Launching || !h.end.After(p.now) || h.end.After(at) {
-			return false
-		}
-		return !knownDeparture || h.leaves || !h.sure.IsZero() && !h.sure.After(at) ||
-			h.r != nil && h.r.known && h.r.run > p.now.Sub(h.start)
+		return h.a != nil && !h.a.Exited && !h.a.Launching && h.end.After(p.now) && !h.end.After(at)
 	}
 	if !slices.ContainsFunc(r.m.holds, func(h *hold) bool { return ends(h) && h.end.Equal(at) }) {
 		return nil
@@ -156,6 +152,21 @@ func (p *pass) roomDeadline(opening *claim, knownDeparture bool) *time.Time {
 		return nil
 	}
 	return &at
+}
+
+// The reported room limit can be RAM even when the selected GPUs also need
+// a batch job to leave. Check the reserved cards before reporting a time.
+func (p *pass) unknownBatchDeparture(opening *claim) bool {
+	r := opening.r
+	return slices.ContainsFunc(r.m.holds, func(h *hold) bool {
+		if !r.waitsForBatch(h) || h.leaves || !h.sure.IsZero() && !h.sure.After(opening.at) ||
+			h.a != nil && !h.a.Launching && h.r != nil && h.r.known && h.r.run > p.now.Sub(h.start) {
+			return false
+		}
+		return slices.ContainsFunc(r.cards, func(c *card) bool {
+			return c.d.Unified && slices.Contains(opening.devs, c.d.ID) && slices.Contains(h.devs, c.d.ID)
+		})
+	})
 }
 
 // Reading room can temporarily charge a speculative start while checking

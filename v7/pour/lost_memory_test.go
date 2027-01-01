@@ -183,6 +183,69 @@ func TestLostGPUOverRAMNamesBatchDeparture(t *testing.T) {
 	}
 }
 
+func TestLostGPUOverRAMWithRAMShortageWaitsForKnownDeparture(t *testing.T) {
+	card := gpu("card", "cuda", 121)
+	card.Unified = true
+	m := box("worker", 12, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	w := newWorld(m)
+	holder := onGPU(work("holder", time.Hour, 1, 29, "linux"), "cuda", 0)
+	holder.v.LostOverRAM = true
+	waiting := onGPU(work("waiting", time.Minute, 1, 100, "linux"), "cuda", 0)
+	holder.v.Variants[0].FirstRunHost, waiting.v.Variants[0].FirstRunHost = holder.ram, waiting.ram
+	start := t0.Add(-time.Minute)
+	holder.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: holder.v.ID, Attempt: 1}, Machine: m.ID, Devices: []string{card.ID},
+		Class: holder.v.Class, Expected: map[string]uint64{"ram": holder.ram}, Cores: 1, StartedAt: start,
+	}
+	w.submit(holder, waiting)
+	for _, known := range []bool{false, true} {
+		if known {
+			w.seen[w.key(holder, 0, m.ID)] = contract.Estimate{
+				Duration: time.Hour, Spread: time.Second, PeakHost: holder.ram, HostSource: contract.MemoryLearned, Success: 1,
+			}
+		}
+		plan := New().Plan(w.snapshot())
+		why := plan.Reasons[waiting.v.ID]
+		if len(plan.Starts) != 0 || len(plan.Stops) != 0 || why.Wait.Kind != "ram" || plan.Openings[waiting.v.ID] == nil {
+			t.Fatalf("known %t: expected a RAM wait with a saved turn, got %+v", known, why)
+		}
+		if (!known && why.By != nil) || (known && (why.By == nil || !why.By.Equal(start.Add(time.Hour)))) {
+			t.Fatalf("known %t: wrong start estimate in %+v", known, why)
+		}
+	}
+}
+
+func TestLostGPUOverRAMClearsWhenBatchJobsLeave(t *testing.T) {
+	card := gpu("card", "cuda", 121)
+	card.Unified = true
+	m := box("worker", 12, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	w := newWorld(m)
+	retry := onGPU(work("retry", time.Minute, 1, 29, "linux"), "cuda", 0)
+	retry.v.Variants[0].FirstRunHost, retry.v.LostOverRAM = retry.ram, true
+	w.submit(retry)
+	for i, id := range []string{"first", "last"} {
+		holder := onGPU(work(id, time.Hour, 1, 29, "linux"), "cuda", 0)
+		holder.v.Variants[0].FirstRunHost = holder.ram
+		holder.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: id, Attempt: 1}, Machine: m.ID, Devices: []string{card.ID},
+			Class: holder.v.Class, Expected: map[string]uint64{"ram": holder.ram}, Cores: 1, StartedAt: t0.Add(-time.Minute),
+		}
+		w.submit(holder)
+		w.seen[w.key(holder, 0, m.ID)] = contract.Estimate{
+			Duration: time.Duration(i+1) * time.Hour, Spread: time.Second, PeakHost: holder.ram, HostSource: contract.MemoryLearned, Success: 1,
+		}
+	}
+	plan := New().Plan(w.snapshot())
+	why := plan.Reasons[retry.v.ID]
+	if len(plan.Starts) != 0 || len(plan.Stops) != 0 || why.Wait.Kind != roomBatchWait ||
+		why.Clears != "enough conflicting batch jobs leave the GPU" ||
+		why.By == nil || !why.By.Equal(t0.Add(2*time.Hour-time.Minute)) {
+		t.Fatalf("expected a wait for both batch jobs, got %+v", why)
+	}
+}
+
 func TestLostGPUOverRAMKeepsNormalDisplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name, class, priority string
