@@ -227,3 +227,19 @@ func FinishRecoveredPreparation(ctx context.Context, root string, run contract.R
 	}
 	return err
 }
+
+// HoldLoanRecovery retains installed environments before the donor starts.
+// A borrower can move to individual holds as soon as it can renew.
+func (c *Cache) HoldLoanRecovery() func() {
+	var release []func()
+	for _, cache := range []*Cache{c, c.public, c.project} {
+		if cache != nil {
+			release = append(release, cache.HoldRecovered())
+		}
+	}
+	return func() {
+		for _, drop := range release {
+			drop()
+		}
+	}
+}

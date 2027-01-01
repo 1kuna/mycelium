@@ -510,7 +510,6 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	defer cancel(nil)
 	go func() { g.Wait(); cancel(errors.New("the guest stopped")) }()
 	d := Open(p.Donor).of(p.Loans)
-	go d.keep(ctx)
 	fc, err := dial(g, hello{Files: true})
 	if err != nil {
 		return 0, false, err
@@ -525,6 +524,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		}
 	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
+	go d.keep(ctx, shelf.lost)
 	for _, r := range p.Roots { // without it the job would find another program or none
 		if l, err := shelf.list(r); err != nil || l.Err != 0 || l.Broken() != "" {
 			return 0, false, cause("donor_lost", "its environment isn't there")
@@ -633,13 +633,21 @@ func (k *keeper) ended(s *shelf, d *Donor, m said) {
 	}
 }
 
-// keep says that a job's loans are in use until ctx ends, and gives them back.
-// When they are gone that matters only once the job asks for more.
-func (d *Donor) keep(ctx context.Context) {
+// keep renews until the job ends or the donor confirms a loan is gone.
+// A transport failure can still clear on the next renewal.
+func (d *Donor) keep(ctx context.Context, lost func(error)) {
+	if len(d.loans) == 0 {
+		return
+	}
 	for {
 		short, stop := context.WithTimeout(ctx, 10*time.Second)
-		_ = d.renew(short, d.loans)
+		err := d.renew(short, d.loans)
 		stop()
+		var known *contract.CauseError
+		if lost != nil && errors.As(err, &known) && known.Cause.Code == "donor_lost" {
+			lost(err)
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return

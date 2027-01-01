@@ -54,18 +54,18 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			p = &follow.Lacks{Prober: p, Why: why}
 		}
 		open := append(append([]string{tree}, n.ReadRoots...), n.ExecRoots...)
-		go func() {
-			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,
-				Tree: tree, Hidden: append(credentials, outside(hidden, tree)...),
-				Report: func(ctx context.Context, b contract.Body) error {
-					if n.MovesJobs {
-						if err := l.Own(ctx, b); err != nil {
-							log.Printf("worker: no job can move from here: %v", err)
-						}
+		done := follow.StartLending(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,
+			Tree: tree, Hidden: append(credentials, outside(hidden, tree)...),
+			Report: func(ctx context.Context, b contract.Body) error {
+				if n.MovesJobs {
+					if err := l.Own(ctx, b); err != nil {
+						log.Printf("worker: no job can move from here: %v", err)
 					}
-					return api.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, nil)
-				}})
-			if err != nil && ctx.Err() == nil {
+				}
+				return api.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, nil)
+			}})
+		go func() {
+			if err := <-done; err != nil && ctx.Err() == nil {
 				log.Printf("worker: its tools are not lent: %v", err)
 			}
 		}()

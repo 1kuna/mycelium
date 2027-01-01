@@ -466,7 +466,7 @@ func turn(ctx context.Context, what string) (done func(), err error) {
 func fetchAll(ctx context.Context, d *Donor, p Plan) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go d.keep(ctx) // it may take longer than a loan lasts
+	go d.keep(ctx, nil) // it may take longer than a loan lasts
 	done, err := turn(ctx, p.Dir+"\x00"+strings.Join(p.Roots, "\x00"))
 	if err != nil {
 		return err

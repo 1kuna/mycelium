@@ -96,12 +96,29 @@ var system = []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt",
 // something in them runs here.
 var closed = []string{"/proc", "/sys", "/dev", "/mnt", "/media"}
 
-// Serve answers for this machine's tools and environments until ctx ends.
-func Serve(ctx context.Context, l Lend) error {
-	return serveWithLoanDuration(ctx, l, unsaid)
+// StartLending takes recovery holds before returning, so the worker can run
+// maintenance while the donor starts and announces itself in the background.
+func StartLending(ctx context.Context, l Lend) <-chan error {
+	return startLending(ctx, l, unsaid)
 }
 
-func serveWithLoanDuration(ctx context.Context, l Lend, loanDuration time.Duration) error {
+func startLending(ctx context.Context, l Lend, loanDuration time.Duration) <-chan error {
+	drop := func() {}
+	if cache, ok := l.Envs.(interface{ HoldLoanRecovery() func() }); ok {
+		drop = cache.HoldLoanRecovery()
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- serveWithLoanDuration(ctx, l, loanDuration, sync.OnceFunc(drop))
+	}()
+	return done
+}
+
+func serveWithLoanDuration(ctx context.Context, l Lend, loanDuration time.Duration, dropRecovery func()) error {
+	defer dropRecovery()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	id, err := body.LoadIdentity(filepath.Join(l.State, "donor.json"))
 	if err != nil {
 		return err
@@ -143,6 +160,12 @@ func serveWithLoanDuration(ctx context.Context, l Lend, loanDuration time.Durati
 		close(ended)
 	})
 	go func() {
+		var recovery *time.Timer
+		defer func() {
+			if recovery != nil {
+				recovery.Stop()
+			}
+		}()
 		b := contract.Body{Machine: l.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH, Port: ln.Addr().(*net.TCPAddr).Port, Pin: id.Pin, Key: id.Key}
 		if c, err := net.Dial("udp", "192.0.2.1:9"); err == nil { // sends nothing, and says which address leads out
 			b.URL = net.JoinHostPort(c.LocalAddr().(*net.UDPAddr).IP.String(), strconv.Itoa(b.Port))
@@ -150,6 +173,9 @@ func serveWithLoanDuration(ctx context.Context, l Lend, loanDuration time.Durati
 		}
 		for failing := false; ; {
 			err := l.Report(ctx, b)
+			if err == nil && recovery == nil {
+				recovery = time.AfterFunc(loanDuration, dropRecovery)
+			}
 			if err != nil && !failing && ctx.Err() == nil {
 				log.Printf("follow: not announced: %v", err)
 			}

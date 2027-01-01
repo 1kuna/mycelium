@@ -1158,6 +1158,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
+	// A borrower may have renewed after the first wait. Retire an installed
+	// tree under the same lock as Hold, allowing just this builder's hold.
+	if exists(filepath.Join(dir, markerFile)) {
+		if err := c.removeEnvironment(r.Key, 1); err != nil {
+			return marker{}, err
+		}
+	} else if custom || uv || npm {
+		if err := os.RemoveAll(dir); err != nil {
+			return marker{}, err
+		}
+	}
 	if req.BackgroundRAM > 0 {
 		defer func() {
 			if err != nil {
@@ -1166,14 +1177,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				_ = os.RemoveAll(dir)
 			}
 		}()
-	}
-	// A stale published tree carries the published ACL on macOS. Files a
-	// rebuild creates beneath it inherit entries in an order chmod refuses
-	// to extend, so a rebuild starts clean like an unpublished uv install.
-	if custom || uv || npm || exists(filepath.Join(dir, markerFile)) {
-		if err := os.RemoveAll(dir); err != nil {
-			return marker{}, err
-		}
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
@@ -2239,7 +2242,7 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	defer unlock()
-	err := c.removeEnvironment(key)
+	err := c.removeEnvironment(key, 0)
 	if c.public == nil && wheelDigest.MatchString(key) && errors.Is(err, fs.ErrNotExist) {
 		wheels, err := retainedWheelDigests(c.root, key)
 		if err != nil || len(wheels) != 0 {
@@ -2252,14 +2255,14 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 
 // removeEnvironment requires the key lock. The ready path disappears
 // atomically, so neither an acquire nor Ready can see a half-removed tree.
-func (c *Cache) removeEnvironment(key string) error {
+func (c *Cache) removeEnvironment(key string, ownHolds int) error {
 	dir := c.envDir(key)
 	if !c.buildInactive(dir) {
 		return fmt.Errorf("environment build %s may still be running", short(key))
 	}
 	trash := filepath.Join(c.root, envsDir, ".evict-"+rand.Text())
 	c.mu.Lock()
-	if c.recovered > 0 || c.inUse[key] > 0 {
+	if c.recovered > 0 || c.inUse[key] > ownHolds {
 		c.mu.Unlock()
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
