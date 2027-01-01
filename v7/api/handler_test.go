@@ -675,7 +675,7 @@ func TestAdviceAndReceiverRegistration(t *testing.T) {
 // added to contract.Job must be set here, so its shape is checked too.
 func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	at := t0
-	buildSeconds := 2.5
+	buildSeconds, commandSeconds := 2.5, 1.5
 	code, gen := 3, int64(2)
 	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 	release, key, id := "pending", "k", "full-job-id"
@@ -704,6 +704,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		CheckpointWarning: "Checkpoint uploads are blocked. Last accepted checkpoint was 1m ago.",
 		ExecutionCause:    &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticBackend, BuildSeconds: &buildSeconds, ExitCode: &code},
 		WorkerSetup:       &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096},
+		ResultTiming:      &contract.ResultTiming{CommandSeconds: &commandSeconds, UploadSeconds: 0.5, WorkerFinishSeconds: 0.25, QueueFinishSeconds: 0.125},
 		Disk:              &contract.DiskUse{ReadBytes: 1, WriteBytes: 2, Reads: 3, Writes: 4, StallSeconds: 0.5},
 		Beside:            &contract.Load{Cores: 1.5, DiskBytesPerSecond: 2.5},
 		CPU:               &contract.CPUUse{Seconds: 1.5, WaitedSeconds: 0.5},
