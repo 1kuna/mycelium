@@ -50,7 +50,7 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	}
 	f.add(j)
 	out, diagnostic, code := runCLI(t, url, "", "status", j.ID)
-	if code != 0 || out != "demo paused · attempt 3. paused: checking inputs; next: myce resume demo\n" {
+	if code != 0 || out != "demo paused · attempt 3. paused: checking inputs; next: resume the pause using the same queue and authentication\n" {
 		t.Fatalf("status exit %d: %s %s", code, out, diagnostic)
 	}
 	if diagnostic != "To hear when it ends, run this once in the background: myce wait demo\n" {

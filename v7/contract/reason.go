@@ -86,6 +86,7 @@ type Reason struct {
 	By            *time.Time `json:"by,omitempty"`      // required when Owner is mycelium, except for room nobody can say the end of
 	Machine       string     `json:"machine,omitempty"` // where the job is nearest to starting; "" = everywhere
 	Next          string     `json:"next"`              // the owner's next action
+	ResumeJob     string     `json:"resume_job,omitempty"`
 	Detail        string     `json:"detail,omitempty"`
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
 }
@@ -168,7 +169,7 @@ func (r Reason) Hold() *Hold {
 	if detail != "" {
 		text += ": " + detail
 	}
-	return &Hold{Code: r.Code, Deadline: r.By, Kind: r.Code, Owner: r.Owner, Reason: text, Clears: r.Clears, By: r.By, Next: r.Next, Detail: detail, Scope: r.Machine}
+	return &Hold{Code: r.Code, Deadline: r.By, Kind: r.Code, Owner: r.Owner, Reason: text, Clears: r.Clears, By: r.By, Next: r.Next, ResumeJob: r.ResumeJob, Detail: detail, Scope: r.Machine}
 }
 
 // Summary includes the diagnosis and its owner. Next is rendered separately.

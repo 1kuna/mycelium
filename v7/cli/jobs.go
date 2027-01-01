@@ -46,6 +46,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if *project != "" && (f.NArg() > 0 || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
 		return errors.New("usage: myce status --project PROJECT [--since DURATION]")
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -161,6 +162,12 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 					return err
 				}
 				continue
+			}
+			if !j.State.Terminal() {
+				j.Hold = resumeHold(ctx, c, j.Hold)
+				for i := range j.PieceHolds {
+					j.PieceHolds[i].Hold = *resumeHold(ctx, c, &j.PieceHolds[i].Hold)
+				}
 			}
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
@@ -454,6 +461,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if !*verbose {
 		a.err = io.Discard
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return &exitError{2, err}
@@ -692,7 +700,7 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			detail := clauses("; next: ", oneLine(h.Summary()), h.Next)
 			if h.Code == contract.ReasonCantRunAnywhere {
 				if tool := unavailableJobTool(h.Detail); tool != "" {
 					detail = "No available worker can run this job with " + tool + "."
@@ -763,6 +771,12 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 		for i, w := range reply.Jobs {
 			if !strings.HasPrefix(w.ID, ids[i]) {
 				return fmt.Errorf("wait reply names %q for requested ID %q", w.ID, ids[i])
+			}
+			if !w.State.Terminal() {
+				w.Hold = resumeHold(ctx, c, w.Hold)
+				for i := range w.PieceHolds {
+					w.PieceHolds[i].Hold = *resumeHold(ctx, c, &w.PieceHolds[i].Hold)
+				}
 			}
 			if !ended[w.ID] { // a prefix and the full ID can name one job
 				line := waitLine(w)
@@ -1044,6 +1058,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	if *after < 0 {
 		return errors.New("logs --after must be nonnegative")
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return err

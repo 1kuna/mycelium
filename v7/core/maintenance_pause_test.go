@@ -108,7 +108,7 @@ func TestExtendFanOutPauseSurvivesLostReplyAndRestart(t *testing.T) {
 	}
 	j, err := e.q.Resume(e.ctx, pieces[1], contract.ResumeJobRequest{IfRevision: direct.PauseRevision})
 	if err != nil || j.State != contract.StatePaused || j.Pause.Parent != parent.ID || j.Hold == nil ||
-		j.Hold.Detail != extension.Reason || !strings.Contains(j.Hold.Next, parent.ID) {
+		j.Hold.Detail != extension.Reason || j.Hold.ResumeJob != parent.ID || !strings.Contains(j.Hold.Next, parent.ID) {
 		t.Fatalf("manually resumed piece: %+v, %v", j, err)
 	}
 	e.clock.Advance(30 * time.Minute)

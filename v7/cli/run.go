@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -130,6 +129,7 @@ Options:`)
 		}
 		return fail(exitUsage, "%s. See myce run --help.", err)
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	defer func() {
 		var conflict *author.ReceiptKeyConflict
 		if errors.As(err, &conflict) {
@@ -1013,23 +1013,10 @@ func resumeRun(id, out string) string {
 }
 
 func waitForOriginal(f *flag.FlagSet, a *authority, id string) string {
-	fallback := "To get the original result, run myce wait " + id + " with the same queue and authentication options."
-	args := []string{"myce", "wait", id}
-	if isSet(f, "queue") && a.queue != "" {
-		queue, err := url.Parse(a.queue)
-		if err != nil || queue.User != nil || queue.ForceQuery || queue.RawQuery != "" || queue.Fragment != "" {
-			return fallback
-		}
-		args = append(args, "--queue", a.queue)
-	}
-	for _, option := range []string{"config", "joining-file"} {
-		if isSet(f, option) {
-			args = append(args, "--"+option, f.Lookup(option).Value.String())
-		}
-	}
-	command := shellWords(args)
-	if command == "" || redact(command) != command {
-		return fallback
+	c, err := a.client()
+	command := connectionCommand(f, c, "myce", "wait", id)
+	if command == "" || err != nil && (a.config != "" || a.joining != "") {
+		return "To get the original result, run myce wait " + id + " with the same queue and authentication options."
 	}
 	message := "To get the original result, run:\n" + command
 	if isSet(f, "token") {
@@ -1162,8 +1149,8 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 	return nil
 }
 
-// Keep every original flag, including repeats and trials. Only rewrite
-// project flags and local paths affected by changing directories.
+// Keep workload flags, including repeats and trials, and rebase local paths.
+// Rebuild the connection from the effective options.
 func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
 	const guidance = " Set the owning project in your original command and reuse its queue and authentication settings."
 	if isSet(f, "token") {
@@ -1190,7 +1177,10 @@ func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string,
 		}
 		return abs
 	}
-	out := []string{"myce", "run", "--project", owner.Project}
+	out := appendConnectionFlags(f, []string{"myce", "run", "--project", owner.Project}, rebase)
+	if out == nil {
+		return guidance
+	}
 	flags := args[:len(args)-f.NArg()]
 	for i := 0; i < len(flags); i++ {
 		arg := flags[i]
@@ -1208,7 +1198,7 @@ func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string,
 			value = flags[i]
 		}
 		switch key {
-		case "project":
+		case "project", "queue", "config", "joining-file", "token":
 			continue
 		case "input", "reference":
 			_, statErr := os.Stat(value)
@@ -1226,7 +1216,7 @@ func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string,
 					return projectRetry(c, f, args, root, owner, false)
 				}
 			}
-		case "adapter", "config", "joining-file", "out":
+		case "adapter", "out":
 			value = rebase(value)
 		}
 		if joined {
