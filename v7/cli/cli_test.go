@@ -3030,6 +3030,47 @@ await import('https://example.org/private')`,
 	}
 }
 
+func TestPortableReportsMappedCommandPaths(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.resolveEligible = true
+	external := filepath.Join(t.TempDir(), "external")
+	if err := os.Mkdir(external, 0755); err != nil {
+		t.Fatal(err)
+	}
+	input, output := filepath.Join(external, "fixture.txt"), filepath.Join(external, "run.log")
+	if err := os.WriteFile(input, []byte("fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("cat %s %s > %s", shellWord(input), shellWord(input), shellWord(output))
+	for _, flag := range []string{"--resolve", "--id-only"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--lock", "none", flag, "--", "sh", "-c", script)
+		if code != 0 {
+			t.Fatalf("%s exited %d: %s", flag, code, diagnostic)
+		}
+		for from, to := range map[string]string{input: "fixture.txt", output: "outside-external/run.log"} {
+			note := fmt.Sprintf("Path in command text changes from %q to %q", from, to)
+			if strings.Count(diagnostic, note) != 1 {
+				t.Errorf("%s should print %q once: %s", flag, note, diagnostic)
+			}
+		}
+		var spec contract.Spec
+		if flag == "--resolve" {
+			var request adviceRequest
+			if json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &request) != nil || request.Spec == nil {
+				t.Fatal("missing resolve spec")
+			}
+			spec = *request.Spec
+		} else if err := json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"sh", "-c", "cat fixture.txt fixture.txt > outside-external/run.log"}
+		if !slices.Equal(spec.Run.Command, want) {
+			t.Errorf("%s command = %q, want %q", flag, spec.Run.Command, want)
+		}
+	}
+}
+
 func TestPortableLockSelection(t *testing.T) {
 	standInPixi(t)
 	files := map[string]string{

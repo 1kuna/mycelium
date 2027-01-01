@@ -902,7 +902,8 @@ func TestNameFiles(t *testing.T) {
 	if got := n.places([]string{"report/"}); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "data/c.npz", "local-only", "out", "scene.json", "set", "report"}) {
 		t.Fatalf("places %q", got)
 	}
-	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/c.npz") {
+	if len(n.notes) != 2 || !slices.Contains(n.notes, fmt.Sprintf("Path in command text changes from %q to %q on the worker.", other+"/scene.json", "scene.json")) ||
+		!slices.ContainsFunc(n.notes, func(note string) bool { return strings.Contains(note, "add --input data/c.npz") }) {
 		t.Fatalf("notes %q", n.notes)
 	}
 	writeFiles(t, dir, map[string]string{"local-only/w.sh": "echo hi > out/log\n"})

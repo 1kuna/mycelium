@@ -483,6 +483,12 @@ func (n *named) arguments(args []string) error {
 			args[i] = shellWord.ReplaceAllStringFunc(arg, func(word string) string {
 				name, err := n.path(word, false, false)
 				fault = errors.Join(fault, err)
+				if err == nil && name != word {
+					note := fmt.Sprintf("Path in command text changes from %q to %q on the worker.", word, name)
+					if !slices.Contains(n.notes, note) {
+						n.notes = append(n.notes, note)
+					}
+				}
 				return name
 			})
 			if fault != nil {
