@@ -640,7 +640,9 @@ Undo handles automatic login first, then the screen lock. It removes
 Mycelium's saved login password after the screen lock is resolved and that
 step is recorded. If undo says it kept the password, turn off automatic
 login and restore the screen-lock password requirement in System Settings,
-then retry undo before restarting.
+then retry undo before restarting. When there are audio settings to restore,
+undo restarts the drained managed worker so a mute pass from an older
+worker cannot race the restoration.
 
 Older setups changed sleep and automatic macOS updates without saving the
 original values. Set sleep in System Settings > Energy and Lock Screen, and

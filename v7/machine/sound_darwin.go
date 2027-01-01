@@ -463,14 +463,11 @@ func importSound(ctx context.Context, journal map[string]undoValue) error {
 	return nil
 }
 
-// An old worker lacks the lock and may already be inside its mute pass.
-// Once the active record has moved, restarting the drained managed service
-// ends that pass and the replacement sees no active dedication.
-func (m *mac) stopLegacyMute(ctx context.Context) error {
+// The running worker may predate the binary on disk and lack the lock.
+// Restart the drained service after moving the active record so no mute pass
+// that read the old record can race with audio restoration.
+func (m *mac) stopOldMutePass(ctx context.Context) error {
 	if !hasAudioEntries(m.Undo) || m.Host == "" {
-		return nil
-	}
-	if _, err := m.asUser(ctx, m.Binary, Command, "sound-journal-supported"); err == nil {
 		return nil
 	}
 	target := "gui/" + m.uid + "/local.mycelium.worker"

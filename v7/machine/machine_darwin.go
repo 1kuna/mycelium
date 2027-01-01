@@ -137,7 +137,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	if len(args) != 1 {
 		return errors.New("one machine action is required")
 	}
-	if args[0] == "supported" || args[0] == "sound-journal-supported" {
+	if args[0] == "supported" {
 		return nil
 	}
 	if args[0] == "sound-status" {

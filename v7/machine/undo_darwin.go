@@ -401,7 +401,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		return err
 	})
 	if soundErr == nil {
-		if err := m.stopLegacyMute(ctx); err != nil {
+		if err := m.stopOldMutePass(ctx); err != nil {
 			errs = append(errs, err)
 		} else {
 			errs = append(errs, restoreAudio(ctx, m.Undo, stdout, finishEntry))
