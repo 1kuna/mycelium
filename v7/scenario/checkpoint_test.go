@@ -112,6 +112,7 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 				replaying.Store(true)
 				blockResult.Store(false)
 				l.startWorker("fake-1")
+				l.awaitBound("fake-1")
 			}
 			l.eventually("paused after final save", func() bool {
 				paused = l.job(j.ID)
