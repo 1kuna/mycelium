@@ -758,7 +758,9 @@ func unavailableJobTool(detail string) string {
 func resultRecovery(id string, err error) string {
 	next := "retry myce result " + id + " --out DIR"
 	var result *resultError
-	if errors.As(err, &result) && result.code == contract.CodeResultExpired {
+	if errors.Is(err, author.ErrReturnedPathCollision) {
+		next = "use myce result " + id + " --out DIR on a filesystem that distinguishes both names"
+	} else if errors.As(err, &result) && result.code == contract.CodeResultExpired {
 		next = "look for an earlier download or rerun the job with a new key"
 	}
 	return fmt.Sprintf("%s output retrieval: %s; next: %s", id, oneLine(err.Error()), next)
@@ -1489,9 +1491,11 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	freshKey := ""
 	if sub.Spec.SubmissionKey != "" {
-		terminalSubmission(s.err, job, "a new submission_key in the YAML")
+		freshKey = "a new submission_key in the YAML"
 	}
+	submissionNotice(s.err, job, sub.Spec, freshKey)
 	_ = printPortability(s.err, job.Portability)
 	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)

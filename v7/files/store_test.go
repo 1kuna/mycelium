@@ -219,6 +219,50 @@ func TestUploadWaitsForEachStorageDecision(t *testing.T) {
 	})
 }
 
+func TestSlowUploadCreationCanBackOffPastInitialDecisionWindow(t *testing.T) {
+	data := []byte("output")
+	ref := refOf(data)
+	path := filepath.Join(t.TempDir(), "file")
+	writeFile(t, path, data)
+	synctest.Test(t, func(t *testing.T) {
+		var heads, posts, patches int
+		hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+			res := &http.Response{Body: http.NoBody, Header: make(http.Header)}
+			switch r.Method {
+			case http.MethodHead:
+				heads++
+				res.StatusCode = http.StatusNotFound
+			case http.MethodPost:
+				posts++
+				select {
+				case <-time.After(5 * time.Second):
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				res.StatusCode = http.StatusCreated
+				res.Header.Set("Upload-Offset", "0")
+				res.Header.Set("Upload-Length", strconv.FormatInt(ref.SizeBytes, 10))
+			case http.MethodPatch:
+				patches++
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return nil, err
+				}
+				res.StatusCode = http.StatusNoContent
+				res.Header.Set(verifiedHead, ref.SHA256)
+			default:
+				return nil, errors.New("unexpected method")
+			}
+			return res, nil
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
+		defer cancel()
+		got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+		if got != ref || err != nil || heads != 2 || posts != 2 || patches != 1 {
+			t.Fatalf("got %v, %v with %d HEADs, %d POSTs and %d PATCHes", got, err, heads, posts, patches)
+		}
+	})
+}
+
 func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
 	q := newQueueSide(t, OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
 		var reused []contract.FileRef
@@ -238,8 +282,9 @@ func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
 	sound := q.storeBytes(t, []byte("another blob"))
 	writeFile(t, q.store.blobPath(doubtful.SHA256), []byte("badbytes"))
 	q.store.damaged.Store(doubtful.SHA256, damage{of: blobFile(doubtful)})
-	if present, err := q.store.Stat(t.Context(), doubtful); present || err != nil {
-		t.Fatalf("Stat of doubtful copy returned %t, %v", present, err)
+	var refusal *contract.APIError
+	if present, err := q.store.Stat(t.Context(), doubtful); present || !errors.As(err, &refusal) || refusal.Code != contract.CodeFileStoreBusy {
+		t.Fatalf("Stat of doubtful copy returned %t, %v, want retryable file_store_busy", present, err)
 	}
 	head := httptest.NewRequest(http.MethodHead, blobsPath+doubtful.SHA256, nil)
 	headResult := httptest.NewRecorder()
