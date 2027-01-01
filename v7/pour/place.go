@@ -359,11 +359,10 @@ func (h *hold) owes(j *job) bool {
 	return j.tier < h.tier || h.a == nil || o != nil && o.Machine == h.a.Machine && !o.Since.After(h.a.StartedAt)
 }
 
-// atOnce says whether h's work gives way to j whatever it loses. Urgent work
-// starts as soon as it can, and low work whose progress can be kept makes way
-// for anything, as does low work submitted for idle time only. Other low work
-// that would start over is weighed like any other: near its end, waiting for
-// it costs less than doing it again.
+// atOnce says whether h's work gives way to j whatever it loses. Production
+// and interactive work start as soon as they can. Ordinary priority decides
+// who gets the room next, but still pays for discarding work that has to be
+// redone. Work using spare room can be asked to give it back immediately.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
 	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
@@ -371,7 +370,8 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
 	}
-	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.j.v.Spare || p.keeps(h))
+	return h.j.v.Priority == "low" && h.j.v.Spare ||
+		(j.v.Priority == "urgent" || h.j.v.Priority == "low") && p.keeps(h)
 }
 
 func (p *pass) limit(v *contract.JobView) string {

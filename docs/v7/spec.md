@@ -253,10 +253,10 @@ every machine. The planner uses the same rules for placement and read-only expla
    first, they are known to be brief, or they can be stopped and give it back.
 8. **Making room**. The planner stops or moves work
    only when the waiting job gains more than that work loses, so no stop is
-   undone by the next. Urgent work takes its room at once. Low work whose
-   progress can be kept makes way at once. Low work that would start over keeps
-   its place while stopping it costs more. A move keeps the old reservation until
-   exact release.
+   undone by the next. Production and interactive work take their room at
+   once. Ordinary urgent work still gets first choice of room, and the planner
+   weighs the work a stop would discard against the wait it would save. A move
+   keeps the old reservation until exact release.
 9. **Moving running work.** Once nothing waiting wants the room, a job moves to
    where it would clearly finish sooner, by more than both forecasts could be
    wrong.

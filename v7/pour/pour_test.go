@@ -1556,7 +1556,7 @@ func TestLessThanStatedIsALastResort(t *testing.T) {
 }
 
 // Low work that would start over gives way only when the job that waits gains
-// more than it loses. Urgent work and production never wait for it.
+// more than it loses. Production and interactive work never wait for it.
 func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
@@ -1578,7 +1578,9 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		"but it can be frozen where it stands": {ran: 4 * time.Hour, move: contract.MoveProgram, gives: true},
 		"but it is for idle time only":         {ran: 290 * time.Minute, spare: true, gives: true},
 		"and other low work wants its room":    {ran: 4 * time.Hour, spare: true, priority: "low", gives: true},
-		"but for urgent work":                  {ran: 4 * time.Hour, priority: "urgent", gives: true},
+		"urgent near end":                      {ran: 4 * time.Hour, priority: "urgent"},
+		"urgent early in the run":              {ran: time.Hour, priority: "urgent", gives: true},
+		"but for interactive":                  {ran: 4 * time.Hour, class: "interactive", gives: true},
 		"but for production":                   {ran: 4 * time.Hour, class: "production", gives: true},
 	} {
 		w := newWorld(box("a", 8, 16, "linux"))
