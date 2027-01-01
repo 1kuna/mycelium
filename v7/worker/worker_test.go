@@ -5364,7 +5364,7 @@ func TestFinishedTreeWithMountDoesNotBlockAnotherJob(t *testing.T) {
 			h.cycle()
 			h.until(func() bool {
 				r, ok := h.report(ref1)
-				return ok && r.Phase == contract.PhaseExited && r.FilesStay &&
+				return ok && r.Phase == contract.PhaseExited && r.FilesStay && !r.DiskCleanupOnly() &&
 					strings.Contains(r.Held, filepath.Join(dirs.Work, "volume"))
 			}, false)
 
@@ -5483,7 +5483,7 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	checkin := h.api.last()
 	if !checkin.LedgerComplete || len(checkin.Attempts) != 1 ||
 		checkin.Attempts[0].Ref != ref1 || checkin.Attempts[0].Phase != contract.PhaseExited ||
-		checkin.Attempts[0].Deletion != nil || !checkin.Attempts[0].FilesStay {
+		checkin.Attempts[0].Deletion != nil || !checkin.Attempts[0].FilesStay || !checkin.Attempts[0].DiskCleanupOnly() {
 		t.Fatalf("check-in while removal is blocked: %+v", checkin)
 	}
 	if _, err := os.Stat(recordPath(cfg.Node.StateRoot, ref1)); err != nil {

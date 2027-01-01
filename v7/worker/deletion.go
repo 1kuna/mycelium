@@ -281,18 +281,39 @@ func (w *worker) retryCustodyWhile(ctx context.Context, a *attempt, op func() er
 		err := op()
 		var mount *localfs.MountBoundaryError
 		atMount := errors.As(err, &mount)
-		w.mu.Lock()
-		previous := a.held
-		a.filesStay = atMount || err != nil && failed // once can be a file still in use
-		if a.held = ""; a.filesStay {
-			a.held = err.Error()
+		var disk *releasedTreeError
+		diskOnly := errors.As(err, &disk)
+		reason := ""
+		if err != nil {
+			reason = err.Error()
 		}
-		changed := a.held != previous
+		var diskDetail string
+		if diskOnly {
+			diskDetail = disk.detail()
+		}
+		w.mu.Lock()
+		previous, since := a.held, a.diskCleanupSince
+		switch {
+		case !diskOnly:
+			a.diskCleanupSince = time.Time{}
+		case since.IsZero():
+			a.diskCleanupSince = w.clock.Now().UTC()
+		}
+		a.filesStay = diskOnly || atMount || err != nil && failed // other custody errors may clear on their first retry
+		if a.held = ""; a.filesStay {
+			a.held = reason
+		}
+		if diskOnly {
+			a.held = diskDetail
+		}
+		changed := a.held != previous || a.diskCleanupSince != since
 		w.mu.Unlock()
+		if changed {
+			w.poke()
+		}
 		if err == nil {
 			return true
 		}
-		reason := err.Error()
 		if reason != previousReason {
 			if atMount || w.cfg.Cluster == "" {
 				log.Printf("worker: %v: deletion pending: %v", a.ref, err)
@@ -300,9 +321,6 @@ func (w *worker) retryCustodyWhile(ctx context.Context, a *attempt, op func() er
 				log.Printf("worker: %v: custody update pending: %v", a.ref, err)
 			}
 			previousReason = reason
-		}
-		if changed {
-			w.poke()
 		}
 		period := w.currentPeriod()
 		if failed && (atMount || errors.Is(err, fs.ErrPermission)) {
@@ -316,6 +334,38 @@ func (w *worker) retryCustodyWhile(ctx context.Context, a *attempt, op func() er
 	}
 }
 
+// This error is only produced after the remaining environment views have
+// proved idle. Other custody retries can still be waiting on a process.
+type releasedTreeError struct {
+	root string
+	err  error
+}
+
+func (e *releasedTreeError) Error() string { return e.err.Error() }
+func (e *releasedTreeError) Unwrap() error { return e.err }
+
+func (e *releasedTreeError) detail() string {
+	path := e.root
+	var mount *localfs.MountBoundaryError
+	var failure *fs.PathError
+	switch {
+	case errors.As(e.err, &mount):
+		// Even a stat at the mount point can block on the mounted filesystem.
+		return fmt.Sprintf("Owner unknown. %v", e.err)
+	case errors.As(e.err, &failure):
+		path = failure.Path
+	}
+	owner := func(path string) string {
+		if st, err := os.Lstat(path); err == nil {
+			if uid := localfs.OwnerUID(st); uid >= 0 {
+				return fmt.Sprintf("UID %d", uid)
+			}
+		}
+		return "unknown"
+	}
+	return fmt.Sprintf("Owner %s, parent owner %s. %v", owner(path), owner(filepath.Dir(path)), e.err)
+}
+
 // Only after exit and result settlement may a worker ask the platform to
 // remove directories that the payload's account left inaccessible.
 func (w *worker) removeReleasedTree(root string) error {
@@ -323,8 +373,15 @@ func (w *worker) removeReleasedTree(root string) error {
 		return err
 	}
 	if err := w.releaseImageCopy(root); err != nil {
-		return err
+		return &releasedTreeError{root: root, err: err}
 	}
+	if err := w.removeReleasedAttemptTree(root); err != nil {
+		return &releasedTreeError{root: root, err: err}
+	}
+	return nil
+}
+
+func (w *worker) removeReleasedAttemptTree(root string) error {
 	err := removeAttemptTree(root)
 	if !errors.Is(err, fs.ErrPermission) {
 		return err

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/cli"
 	"mycelium/v7/contract"
 )
 
@@ -121,5 +122,84 @@ func checkMountedCleanup(t *testing.T, mountVolume func(*testing.T, string) func
 	l.awaitBound("fake-1")
 	if got, err := os.ReadFile(unowned); err != nil || string(got) != "unowned data" {
 		t.Fatalf("unowned data after cleanup and worker restart: %q, %v", got, err)
+	}
+}
+
+func TestHostSettlesWithPrivateDeletionPending(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove the permission fixture")
+	}
+	const host = "fake-1"
+	var blocked atomic.Bool
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/checkin" {
+				data, err := io.ReadAll(r.Body)
+				var c contract.Checkin
+				if err != nil || json.Unmarshal(data, &c) != nil {
+					t.Error("cannot read check-in")
+					http.Error(w, "invalid check-in", http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				next.ServeHTTP(w, r)
+				if c.Machine == host {
+					for _, a := range c.Attempts {
+						if a.FilesStay {
+							blocked.Store(true)
+						}
+					}
+				}
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	parent := filepath.Join(l.workers[host].node.StateRoot, "attempts")
+	t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
+	s := sized(command("chmod", "0500", parent), 1)
+	s.AllowedMachines = []string{host}
+	s.WorkerData = contract.WorkerDataEphemeral
+	j := l.submit(s)
+	l.finishes(j.ID)
+	l.eventually("worker reports deletion blocked by permissions", blocked.Load)
+
+	var out, stderr bytes.Buffer
+	if code := cli.Main([]string{"host", "status", host, "--queue", l.srv.URL, "--token", "live-token"}, strings.NewReader(""), &out, &stderr); code != 0 {
+		t.Fatalf("host status exited %d: %s", code, stderr.String())
+	}
+	// Keep the status proof independent of the test machine's temporary path.
+	t.Logf("host status: %s", strings.ReplaceAll(out.String(), l.root, "<fixture>"))
+	var st contract.HostState
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil || !st.Quiescent {
+		t.Errorf("host with only disk cleanup left should be quiescent: %s (%v)", out.String(), err)
+	}
+	root := filepath.Join(parent, j.ID+"-1")
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("blocked attempt directory: %v", err)
+	}
+	if len(st.DiskCleanup) != 1 || st.DiskCleanup[0].Ref.Job != j.ID ||
+		!strings.Contains(st.DiskCleanup[0].Reason, "Owner UID") || st.DiskCleanup[0].Next == "" {
+		t.Errorf("host status is missing the folder owner or next step: %+v", st.DiskCleanup)
+	}
+	if job := l.job(j.ID); job.WorkerDataPending[1] != host || job.WorkerDataDeletions[1].Verified {
+		t.Fatalf("expected private deletion to remain pending: pending=%v deleted=%v", job.WorkerDataPending, job.WorkerDataDeletions)
+	}
+	// A worker restart is allowed here. The pending deletion survives it.
+	l.stopWorker(host)
+	blocked.Store(false)
+	l.startWorker(host)
+	l.eventually("worker resumes blocked deletion after restart", blocked.Load)
+	if l.job(j.ID).WorkerDataDeletions[1].Verified {
+		t.Fatal("restarted worker verified deletion while the attempt directory still exists")
+	}
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	l.eventually("worker confirms deletion after permissions are restored", func() bool {
+		return l.job(j.ID).WorkerDataDeletions[1].Verified
+	})
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("attempt directory after verified deletion: %v", err)
 	}
 }

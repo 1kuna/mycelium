@@ -273,8 +273,17 @@ type AttemptReport struct {
 	FilesStay       bool               `json:"files_stay,omitempty"` // its files can't be deleted, though the worker keeps trying
 	Held            string             `json:"held,omitempty"`       // the error that keeps an attempt whose processes are gone from finishing here
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
+
+	// DiskCleanupSince is evidence that only filesystem cleanup remains.
+	// It carries no deletion proof and does not change the attempt phase.
+	DiskCleanupSince time.Time `json:"disk_cleanup_since,omitzero"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
+}
+
+// DiskCleanupOnly excludes reports that may still have executable custody.
+func (r AttemptReport) DiskCleanupOnly() bool {
+	return !r.DiskCleanupSince.IsZero() && !r.LiveTree && (r.Phase == PhaseExited || r.Phase == PhaseRefused)
 }
 
 const CauseCheckpointRefused = "checkpoint_storage_refused"

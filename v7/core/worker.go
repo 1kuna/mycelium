@@ -667,11 +667,28 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		m.ramReading = reading
 	}
 	m.held = map[contract.AttemptRef]string{}
+	var cleanup []contract.DiskCleanupHold
 	for _, r := range c.Attempts {
+		if r.DiskCleanupOnly() {
+			since := r.DiskCleanupSince
+			if since.After(now) {
+				since = now
+			}
+			for _, previous := range m.diskCleanup {
+				if previous.Ref == r.Ref && previous.Since.Before(since) {
+					since = previous.Since
+					break
+				}
+			}
+			cleanup = append(cleanup, contract.DiskCleanupHold{Ref: r.Ref, Since: since,
+				Reason: "The worker could not delete files. " + r.Held,
+				Next:   "Inspect the path and its parent on the worker. Fix ownership or permissions, or detach a leftover mount, so the worker can retry."})
+		}
 		if r.Held != "" {
 			m.held[r.Ref] = r.Held
 		}
 	}
+	m.diskCleanup = cleanup
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
@@ -927,6 +944,12 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.settleExpiry(w, a)
 	}
 	if a.EndedAt != nil {
+		// Stop waiting for executable custody once the worker proves that
+		// only disk is left. Private deletion still needs its own receipt.
+		if r.DiskCleanupOnly() && (a.ResultTransferred || a.Outcome != contract.OutcomeAccepted) {
+			q.releaseAttempt(w, w.attempt(id), nil)
+			return nil, false
+		}
 		switch r.Phase {
 		case contract.PhaseRecovering:
 			return nil, false // the worker cannot yet signal the tree
