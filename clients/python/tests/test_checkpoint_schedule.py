@@ -10,7 +10,7 @@ from mycelium import Checkpoint
 
 
 class CheckpointScheduleTests(unittest.TestCase):
-    def measure(self, duration, interruption):
+    def measure(self, duration, interruption, payload=b"a"):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
             "MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-files-v1",
             "MYCE_CHECKPOINT_INTERRUPTION_SECONDS": str(interruption),
@@ -20,7 +20,7 @@ class CheckpointScheduleTests(unittest.TestCase):
             self.assertTrue(checkpoint.due(), "measure a first save at the first safe boundary")
             with checkpoint.save_files(expected_bytes=1) as path:
                 now.return_value += duration
-                (path / "state.bin").write_bytes(b"a")
+                (path / "state.bin").write_bytes(payload)
 
             marker = json.loads(Path(folder, "generation.json").read_bytes())
             self.assertEqual(marker["myce_checkpoint"]["save_seconds"], duration)
@@ -44,6 +44,23 @@ class CheckpointScheduleTests(unittest.TestCase):
         ):
             with self.subTest(duration=duration, interruption=interruption):
                 self.assertEqual(self.measure(duration, interruption), (expected, expected))
+
+    @patch("mycelium.checkpoint._CHECKPOINT_REFERENCE_BYTES_PER_SECOND", 1)
+    def test_file_size_increases_interval_even_after_restore(self):
+        # Tiny files at a scaled reference rate exercise the same scheduling
+        # path, including the size from an older manifest on restart.
+        self.assertEqual(self.measure(2, 16, b"12345678"), (16, 16))
+
+    @patch("mycelium.checkpoint._CHECKPOINT_REFERENCE_BYTES_PER_SECOND", 1)
+    def test_explicit_save_does_not_wait_until_due(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-files-v1",
+        }), patch("mycelium.checkpoint.time.monotonic", return_value=100):
+            checkpoint = Checkpoint(folder)
+            checkpoint.save({"step": 1})
+            self.assertFalse(checkpoint.due())
+            checkpoint.save({"step": 2})
+            self.assertEqual(checkpoint.load(), {"step": 2})
 
     def test_resume_uses_the_destination_rate(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {

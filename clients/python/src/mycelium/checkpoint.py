@@ -54,6 +54,9 @@ _PROTOCOL = "checkpoint-local-first-v1"
 _FILES_PROTOCOL = "checkpoint-local-files-v1"
 _TORCH_FILE = "myce-torch.pt"
 _DEFAULT_INTERRUPTION_SECONDS = 2 * 60 * 60
+# Price durable transfer at a reference rate, independent of a worker's local
+# disk. This is an estimate for scheduling, not an upload limit.
+_CHECKPOINT_REFERENCE_BYTES_PER_SECOND = 64 * 2**20
 
 
 def _atomic_local(path: Path, data: bytes) -> None:
@@ -95,15 +98,17 @@ class Checkpoint:
         if self.protocol not in {"", _PROTOCOL, _FILES_PROTOCOL}:
             raise CheckpointError("checkpoint_protocol_unsupported", "unknown checkpoint protocol")
 
-    def _save_interval(self, save_seconds: float) -> float:
+    def _save_interval(self, save_seconds: float, size_bytes: int) -> float:
         between_interruptions = float(os.environ.get("MYCE_CHECKPOINT_INTERRUPTION_SECONDS", _DEFAULT_INTERRUPTION_SECONDS))
         if not math.isfinite(between_interruptions) or between_interruptions <= 0:
             raise ValueError("MYCE_CHECKPOINT_INTERRUPTION_SECONDS must be positive and finite")
-        # Young's rule, with a full save's worth of time between save opportunities.
-        return max(save_seconds, math.sqrt(2 * save_seconds * between_interruptions))
+        # Charge the larger cost in Young's rule. Transfer can run in the
+        # background, so don't add it to the measured blocking save time.
+        cost = max(save_seconds, size_bytes / _CHECKPOINT_REFERENCE_BYTES_PER_SECOND)
+        return max(cost, math.sqrt(2 * cost * between_interruptions))
 
     def due(self) -> bool:
-        """True at the next safe boundary after the measured work interval."""
+        """True at the next safe boundary after the scheduled work interval."""
         if self.protocol != _FILES_PROTOCOL:
             raise CheckpointError("checkpoint_protocol_unsupported", "due requires the local_files policy")
         if self._next_save is None:
@@ -112,8 +117,9 @@ class Checkpoint:
             seconds = metadata.get("save_seconds", 0)
             if type(seconds) not in {int, float} or not math.isfinite(seconds) or seconds < 0:
                 raise CheckpointError("checkpoint_generation_invalid", "invalid measured save duration")
-            # First save (or first save after upgrading) measures the cost.
-            self._next_save = self._opened_at + self._save_interval(seconds)
+            # The restored manifest already has sizes, even on older saves.
+            size_bytes = sum(ref["size_bytes"] for ref in metadata.get("files", {}).values())
+            self._next_save = self._opened_at + self._save_interval(seconds, size_bytes)
         return time.monotonic() >= self._next_save
 
     def _notify(self, name: str, generation: int) -> None:
@@ -363,7 +369,7 @@ class Checkpoint:
         if not files:
             raise CheckpointError("checkpoint_generation_invalid", "file generation is empty")
         save_seconds = time.monotonic() - started
-        interval = self._save_interval(save_seconds)
+        interval = self._save_interval(save_seconds, hashed)
         marker = json.dumps({
             "protocol": _FILES_PROTOCOL,
             "myce_checkpoint": {"generation": generation, "files": files, "save_seconds": save_seconds},

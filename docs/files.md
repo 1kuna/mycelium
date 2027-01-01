@@ -436,9 +436,11 @@ newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).
 A later attempt gets its checkpoint from the queue, which reads whichever copy
 it has. If the queue's disk is lost, the hourly database backup and the NAS
 restore the job and its checkpoint. The backup can be up to an hour old, so
-the job may resume from an earlier save than its newest. `due()` uses the measured save time and the host's
-measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
-the interval. A save never waits for the previous one's upload. The worker
+the job may resume from an earlier save than its newest. `due()` uses the last
+save's local duration and file sizes, along with the host's measured
+interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`), to pick the interval.
+It prices size at a reference rate of 64 MiB/s. Save explicitly on a stop or at
+completion regardless of `due()`. A save never waits for the previous one's upload. The worker
 publishes the newest save, and the folder keeps only the newest save, the
 newest accepted one and the one being uploaded, so a slow or unreachable
 queue doesn't fill the disk. A planned stop releases host capacity after the
