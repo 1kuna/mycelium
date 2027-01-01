@@ -246,6 +246,7 @@ esac
 			}
 			c.Release(act.Key)
 			shared = act.Key
+			waitForTestBuildCleanup(t, c)
 			if _, err := os.Stat(filepath.Join(c.public.root, publicBuilds, shared)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("completed build left staging behind: %v", err)
 			}
