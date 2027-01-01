@@ -426,10 +426,18 @@ func TestSourceArchiveUsesTrackedAttributes(t *testing.T) {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
 	}
+	if err := os.Chmod(filepath.Join(dir, "configured.txt"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	gitRun("add", "-A")
+	gitRun("update-index", "--chmod=+x", "configured.txt")
 	gitRun("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "attributes")
 	attrs := t.TempDir()
-	writeFiles(t, attrs, map[string]string{"system": "system.txt export-ignore\n", "configured": "configured.txt export-ignore\n"})
+	writeFiles(t, attrs, map[string]string{
+		"system": "system.txt export-ignore\n", "configured": "configured.txt export-ignore\n",
+		"gitconfig": "[tar]\n    umask = 0777\n",
+	})
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(attrs, "gitconfig"))
 	t.Setenv("GIT_ATTR_SYSTEM", filepath.Join(attrs, "system"))
 	gitRun("config", "core.attributesFile", filepath.Join(attrs, "configured"))
 	writeFiles(t, dir, map[string]string{".git/info/attributes": "local.txt export-ignore\ntracked.txt -export-ignore\n"})
@@ -441,7 +449,7 @@ func TestSourceArchiveUsesTrackedAttributes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeArchive()
-	seen := map[string]bool{}
+	seen := map[string]int64{}
 	r := tar.NewReader(archive)
 	for {
 		h, err := r.Next()
@@ -451,9 +459,9 @@ func TestSourceArchiveUsesTrackedAttributes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		seen[h.Name] = true
+		seen[h.Name] = h.Mode
 	}
-	if seen["tracked.txt"] || !seen["system.txt"] || !seen["configured.txt"] || !seen["local.txt"] {
+	if seen["tracked.txt"] != 0 || seen["system.txt"] == 0 || seen["configured.txt"]&0111 == 0 || seen["local.txt"] == 0 {
 		t.Fatalf("archive did not use only the tracked attributes: %v", seen)
 	}
 }

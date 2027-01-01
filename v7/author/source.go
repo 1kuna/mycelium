@@ -377,8 +377,14 @@ func archiveTree(ctx context.Context, root, stage string, s source, b *bundle) e
 	repo := filepath.Join(stage, "archive.git")
 	env := slices.DeleteFunc(git(ctx, root).Environ(), func(v string) bool {
 		key, _, _ := strings.Cut(v, "=")
-		return slices.Contains([]string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"}, strings.ToUpper(key))
+		switch strings.ToUpper(key) {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE",
+			"GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE":
+			return true
+		}
+		return false
 	})
+	env = append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ATTR_NOSYSTEM=1")
 	init := git(ctx, stage, "init", "--quiet", "--bare", "--template=", "--object-format="+strings.TrimSpace(format), repo)
 	init.Env = env
 	if err := init.Run(); err != nil {
@@ -386,7 +392,7 @@ func archiveTree(ctx context.Context, root, stage string, s source, b *bundle) e
 	}
 	defer os.RemoveAll(repo)
 	cmd := git(ctx, stage, "--no-replace-objects", "--git-dir="+repo, "-c", "core.attributesFile="+os.DevNull, "archive", "--format=tar", s.Git)
-	cmd.Env = append(env, "GIT_OBJECT_DIRECTORY="+objects, "GIT_ATTR_NOSYSTEM=1")
+	cmd.Env = append(env, "GIT_OBJECT_DIRECTORY="+objects)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
