@@ -752,7 +752,7 @@ func TestPlainProductionNamedPixiTargets(t *testing.T) {
 	}
 
 	root, _ = checkout(t, map[string]string{
-		"pixi.toml": "[workspace]\nplatforms = ['linux-64', 'win-64']\n",
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', 'win-64', 'linux-ppc64le']\n",
 		"pixi.lock": "version: 7\nenvironments: {}\npackages: []\n",
 	})
 	t.Chdir(root)

@@ -321,7 +321,7 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 		s.environment = contract.Environment{Backend: "pixi", LockFile: "pixi.lock", Files: s.generated}
 	}
 	if s.targets = nil; len(platforms) < 3 {
-		s.targets, s.namedPlatforms = env.PixiManifestTargets(manifest)
+		s.targets = env.PixiManifestCoverage(manifest).Targets
 	}
 	return nil
 }
@@ -524,7 +524,8 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		if err != nil {
 			return s, err
 		}
-		s.targets, s.namedPlatforms = env.PixiManifestTargets(manifest)
+		coverage := env.PixiManifestCoverage(manifest)
+		s.targets, s.namedPlatforms = coverage.Targets, coverage.Named
 		// Plain command authoring infers targets only for its supported OS selectors.
 		s.targets = slices.DeleteFunc(s.targets, func(t contract.ExecutionTarget) bool {
 			return t.OS != "linux" && t.OS != "darwin"

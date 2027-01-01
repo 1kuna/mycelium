@@ -940,7 +940,7 @@ func TestResolveProductionApprovalByKind(t *testing.T) {
 func TestResolveProductionNamedPixiPlatformRequiresApproval(t *testing.T) {
 	view := fleet()
 	manifest := []byte("[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64'}]\n")
-	targets, _ := PixiManifestTargets(manifest)
+	targets := PixiManifestCoverage(manifest).Targets
 	if len(targets) != 2 {
 		t.Fatalf("expected both native platforms, got %+v", targets)
 	}
