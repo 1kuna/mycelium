@@ -1556,7 +1556,7 @@ func TestLessThanStatedIsALastResort(t *testing.T) {
 }
 
 // Low work that would start over gives way only when the job that waits gains
-// more than it loses. Urgent work and production never wait for it.
+// more than it loses. Production and interactive work never wait for it.
 func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
@@ -1578,7 +1578,9 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		"but it can be frozen where it stands": {ran: 4 * time.Hour, move: contract.MoveProgram, gives: true},
 		"but it is for idle time only":         {ran: 290 * time.Minute, spare: true, gives: true},
 		"and other low work wants its room":    {ran: 4 * time.Hour, spare: true, priority: "low", gives: true},
-		"but for urgent work":                  {ran: 4 * time.Hour, priority: "urgent", gives: true},
+		"urgent near end":                      {ran: 4 * time.Hour, priority: "urgent"},
+		"urgent early in the run":              {ran: time.Hour, priority: "urgent", gives: true},
+		"but for interactive":                  {ran: 4 * time.Hour, class: "interactive", gives: true},
 		"but for production":                   {ran: 4 * time.Hour, class: "production", gives: true},
 	} {
 		w := newWorld(box("a", 8, 16, "linux"))
@@ -1607,6 +1609,51 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		if pl := New().Plan(w.snapshot()); (len(pl.Stops) == 1) != c.gives {
 			t.Errorf("%s: %d stops, want it to give way %t", name, len(pl.Stops), c.gives)
 		}
+	}
+}
+
+func TestUrgentWorkAgesWhileWaitingForARestartableHolder(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name     string
+		duration time.Duration
+		priority string
+	}{
+		{"hours left", 8 * time.Hour, "normal"},
+		{"unknown duration", contract.Unknown, "normal"},
+		{"low priority allows restart", 8 * time.Hour, "low"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(box("a", 8, 16, "linux"))
+			add := func(j *truth, duration time.Duration) {
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+				w.seen[w.key(j, 0, "a")] = contract.Estimate{
+					Duration: duration, Spread: time.Minute, Success: 1, Samples: 9, Cores: 8, SaveTime: contract.Unknown,
+				}
+				w.submit(j)
+			}
+			holder := work("holder", 8*time.Hour, 8, 12, "linux")
+			holder.v.Priority, holder.v.Preemptible = c.priority, true
+			add(holder, c.duration)
+			w.step(t, 5*time.Hour)
+			next := work("urgent", time.Minute, 8, 12, "linux")
+			next.v.Priority, next.v.WaitingSince = "urgent", w.now
+			add(next, time.Minute)
+
+			pl := New().Plan(w.snapshot())
+			if len(pl.Stops) != 0 || len(pl.Starts) != 0 {
+				t.Fatalf("fresh arrival discarded work: %+v %+v", pl.Stops, pl.Starts)
+			}
+			for range 12 {
+				if next.on != nil {
+					break
+				}
+				w.step(t, 30*time.Second)
+			}
+			if next.on == nil || w.stops != 1 {
+				t.Fatalf("urgent work should start within six minutes with one stop, got %d stops, %v", w.stops, New().Plan(w.snapshot()).Reasons[next.v.ID])
+			}
+		})
 	}
 }
 
