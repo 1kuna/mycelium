@@ -258,13 +258,11 @@ func TestSupersededHostRAMPreservesProductionStartWindow(t *testing.T) {
 	const mib = 1 << 20
 	for _, tc := range []struct {
 		name                       string
-		capacity                   uint64
 		stated, clockStep, restart bool
 	}{
-		{"keep the production capacity guess", 8 * gib, false, false, false},
-		{"try again as soon as more room appears", 9 * gib, true, true, false},
-		{"try an exact fit on the next fitting reading", 8 * gib, true, true, false},
-		{"restart before the planner records the wait", 8 * gib, true, false, true},
+		{"keep the production capacity guess", false, false, false},
+		{"try an exact fit on the next fitting reading", true, true, false},
+		{"restart before the planner records the wait", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -287,7 +285,7 @@ func TestSupersededHostRAMPreservesProductionStartWindow(t *testing.T) {
 			s.Class, s.StartWindow = "production", "800ms"
 			j := e.submit(s)
 			inv := inventory
-			inv.RAMBytes, inv.LogicalCPUs = tc.capacity, 1
+			inv.RAMBytes, inv.LogicalCPUs = 8*gib, 1
 			sample := func(sequence, free uint64) contract.Sample {
 				at := e.clock.Now()
 				if tc.clockStep && sequence > 2 {

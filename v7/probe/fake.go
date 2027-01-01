@@ -76,13 +76,18 @@ func (f *FakeProber) Memory(ctx context.Context, attempts []contract.Process) (c
 	s := contract.Sample{At: time.Now(), FreeCPUs: float64(f.inv.LogicalCPUs)}
 	used := map[string]uint64{}
 	s.Attempts = runtime.Readings(ctx, attempts)
-	for _, r := range s.Attempts {
-		// The worker gives no footprint credit for an incomplete reading.
-		// Leave its held grant to account for it in the synthetic pool.
-		if r.Incomplete {
-			continue
+	for i, r := range s.Attempts {
+		// Readings preserves attempt order. Before the command starts, its
+		// grant covers supervisor RAM that cannot get footprint credit.
+		ignoreRAM := false
+		if r.Incomplete && r.Footprint["ram"] != 0 {
+			_, started := attempts[i].Started()
+			ignoreRAM = !started
 		}
 		for pool, b := range r.Footprint {
+			if pool == "ram" && ignoreRAM {
+				continue
+			}
 			used[pool] += b
 		}
 	}
