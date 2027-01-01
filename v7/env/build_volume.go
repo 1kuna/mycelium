@@ -296,11 +296,7 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	if err != nil {
 		return err
 	}
-	return checkBuildVolumeUnmounted(stage, work)
-}
-
-func checkBuildVolumeUnmounted(stage, work string) error {
-	mounted, err := mountedBuildVolume(stage, work)
+	mounted, err = mountedBuildVolume(stage, work)
 	if err != nil {
 		return err
 	}
