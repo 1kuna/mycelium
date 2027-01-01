@@ -159,7 +159,7 @@ func (p *pass) roomDeadline(opening *claim) *time.Time {
 func (p *pass) unknownBatchDeparture(opening *claim) bool {
 	r := opening.r
 	return slices.ContainsFunc(r.m.holds, func(h *hold) bool {
-		if !r.waitsForBatch(h) || h.leaves || !h.sure.IsZero() && !h.sure.After(opening.at) ||
+		if !r.waitsForBatch(h) || h.leaves || h.sure.After(p.now) && !h.sure.After(opening.at) ||
 			h.a != nil && !h.a.Launching && h.r != nil && h.r.known && h.r.run > p.now.Sub(h.start) {
 			return false
 		}
