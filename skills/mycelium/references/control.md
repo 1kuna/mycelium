@@ -4,8 +4,9 @@ Every command keeps the job's ID and key.
 
 - `myce pause JOB_ID --reason TEXT` pauses a queued job (`--until RFC3339`
   resumes it automatically). Pause again to change the deadline or reason.
-  `myce resume JOB_ID` releases the job's pause. A piece still waits if its
-  parent is paused. A start window is suspended while paused.
+  `myce resume JOB_ID` releases the job's pause. `--project PROJECT` checks
+  ownership before resuming. A piece still waits if its parent is paused.
+  A start window is suspended while paused.
 - `myce pause JOB_ID --yield --project NAME --reason TEXT` stops a running
   job through a save; wait for `paused` before resuming. A job that can't save
   needs `--confirm-restart`.

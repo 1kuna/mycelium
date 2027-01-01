@@ -122,7 +122,7 @@ Options:`)
 	usage := f.Usage
 	f.Usage = func() {}
 	f.SetOutput(io.Discard)
-	if err := f.Parse(args); err != nil {
+	if err := parseOptions(f, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			f.SetOutput(s.err)
 			usage()
@@ -302,10 +302,11 @@ Options:`)
 	if useEntry {
 		o.RequireOSReason = bareOS
 		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
-		for _, opt := range []string{"gpu", "cpu"} {
-			if isSet(f, opt) {
-				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
-			}
+		if isSet(f, "gpu") {
+			return errors.New("--gpu is not supported with an adapter entry. Use --platform to select one of the entry's supported platforms")
+		}
+		if isSet(f, "cpu") {
+			return errors.New("--cpu is not supported with an adapter entry. Set cpu_cores in its platform's needs")
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
 		if *resolve {

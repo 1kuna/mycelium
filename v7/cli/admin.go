@@ -28,10 +28,16 @@ const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce h
 // host turns a machine or one device off or on, or reads its state; --wait
 // reads until fresh reports show no known work or cleanup left.
 func host(ctx context.Context, s stdio, args []string) error {
+	if showSubcommandHelp(s, args, hostUsage) {
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New(hostUsage)
 	}
 	action := args[0]
+	if action == "list" {
+		return fail(2, "unknown command %q. Use myce status --sections machines to list machines", "host list")
+	}
 	if action != "off" && action != "on" && action != "status" && action != "profile" {
 		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
 	}

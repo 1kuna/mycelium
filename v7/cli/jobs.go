@@ -1284,8 +1284,12 @@ func priority(ctx context.Context, s stdio, args []string) error {
 
 func resume(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "resume")
-	if err := positionals(f, args, 1, "usage: myce resume JOB_ID"); err != nil {
+	project := f.String("project", "", "check that the job belongs to this project")
+	if err := positionals(f, args, 1, "usage: myce resume JOB_ID [--project PROJECT]"); err != nil {
 		return err
+	}
+	if isSet(f, "project") && *project == "" {
+		return errors.New("--project requires the owning project name")
 	}
 	c, err := a.client()
 	if err != nil {
@@ -1294,6 +1298,9 @@ func resume(ctx context.Context, s stdio, args []string) error {
 	j, err := c.Job(ctx, f.Arg(0), "") // resume only the pause observed here
 	if err != nil {
 		return err
+	}
+	if *project != "" && *project != j.Spec.Project {
+		return fmt.Errorf("job %s belongs to project %q. Check the job ID and --project", j.ID, j.Spec.Project)
 	}
 	var raw []byte
 	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/resume"), contract.ResumeJobRequest{IfRevision: j.PauseRevision}, &raw); err != nil {
@@ -1623,6 +1630,9 @@ func notify(ctx context.Context, s stdio, args []string) error {
 
 func file(ctx context.Context, s stdio, args []string) error {
 	const usage = "usage: myce file put [--project NAME --wheel] FILE | get --size-bytes N SHA256 DEST | holdings"
+	if showSubcommandHelp(s, args, usage) {
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
