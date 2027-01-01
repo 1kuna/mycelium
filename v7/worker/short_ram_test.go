@@ -440,6 +440,67 @@ func TestGrowingBuildsYieldForProduction(t *testing.T) {
 	}
 }
 
+func TestBuildsBesideUnusedOrdinaryGrants(t *testing.T) {
+	const second = time.Second
+	const gib = 1024 // the simulator measures RAM in MiB
+	for _, tc := range []struct {
+		name         string
+		jobs, builds int
+		grant        uint64 // total unused grant in MiB
+		jump         uint64 // additional RAM used between consecutive samples
+		wantStops    int
+	}{
+		{name: "zero booked room", jobs: 8, builds: 1, grant: 40 * gib},
+		{name: "fall through booked room", jobs: 21, builds: 2, grant: 32*gib + gib/2},
+		{name: "fast physical fall", jobs: 12, builds: 2, grant: 24 * gib, jump: 8 * gib, wantStops: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builds := simBuilds(tc.builds, "experiment", "normal", 4*gib, 6*second, 0, second)
+			for _, b := range builds {
+				b.takes = 12 * second
+			}
+			m := &simMachine{id: "a", ram: 60 * gib, reserve: 4 * gib, reads: 1,
+				others: []simUse{{0, time.Minute, 22 * gib}, {4 * second, 5 * second, tc.jump}}}
+			s := &ramSim{items: builds, machines: []*simMachine{m}}
+			s.run(t, 4*second, builds)
+			w := m.h.w
+			if got := len(contract.ActiveBuilds(w.checkin().Environments)); got != tc.builds {
+				t.Fatalf("began %d installers before the grant change, want %d", got, tc.builds)
+			}
+			// Add the queue's newly held grants without growing physical
+			// use. The installers alone account for the sustained decline.
+			var readings []contract.AttemptReading
+			w.mu.Lock()
+			for i := range tc.jobs {
+				ref := contract.AttemptRef{Job: fmt.Sprintf("held-%d", i), Attempt: 1}
+				expected := map[string]uint64{"ram": (tc.grant << 20) / uint64(tc.jobs)}
+				w.attempts[ref] = &attempt{ref: ref, phase: contract.PhaseRunning,
+					launch: contract.Launch{Class: "experiment", Expected: expected}}
+				readings = append(readings, contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": 0}})
+			}
+			w.mu.Unlock()
+			m.h.prober.set(func(sample *contract.Sample) { sample.Attempts = readings })
+			s.run(t, second, builds)
+			w.mu.Lock()
+			for _, reading := range readings {
+				delete(w.attempts, reading.Ref)
+			}
+			w.mu.Unlock()
+			m.h.prober.set(func(sample *contract.Sample) { sample.Attempts = nil })
+			done := s.run(t, 30*second, builds)
+			for _, b := range builds {
+				if !b.ended.IsZero() {
+					t.Logf("%s finished at %s", b.id, b.ended.Sub(s.open))
+				}
+			}
+			t.Logf("finished=%t stops=%d", done, s.stops)
+			if !done || s.stops != tc.wantStops {
+				t.Fatalf("finished=%t stops=%d, want all builds and %d stops", done, s.stops, tc.wantStops)
+			}
+		})
+	}
+}
+
 // Whatever comes to some machines, whenever other programs there take RAM and
 // let it go, and whichever is full or away for a while: a build gets done soon
 // once one of them has room for it. One that never fits is given up after a few

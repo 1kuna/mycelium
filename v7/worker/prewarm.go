@@ -54,7 +54,7 @@ type preparation struct {
 
 // Capture the first stop request under w.mu. Later probes and cleanup can
 // change both the active phase and the pressure evidence before Prepare returns.
-func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, reason, ramTrigger string, cause error) {
+func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, reason, decision string, cause error) {
 	if p.ctx.Err() != nil {
 		return
 	}
@@ -64,8 +64,8 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	}
 	mv := w.memoryViewLocked(sample)
 	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, w.ramEvidence(&mv))
-	if ramTrigger != "" {
-		p.stopEvidence += " ram_trigger=" + ramTrigger
+	if decision != "" {
+		p.stopEvidence += " " + decision
 	}
 	p.yielded = map[string]string{"ram": "other work needed its RAM", "disk": "the cache volume was nearly full"}[reason]
 	p.cancel(cause)
@@ -602,13 +602,14 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 	}
 	short := ram.AtAdmissionReserve()
-	hasJobs := false
-	if !short && !s.MemoryStale && running > 0 {
+	hasJobs, protected := false, false
+	if running > 0 {
 		mv := w.memoryViewLocked(s)
 		hasJobs = len(mv.Running) > 0
-		if slices.ContainsFunc(mv.Running, func(a contract.RunningAttempt) bool {
+		protected = slices.ContainsFunc(mv.Running, func(a contract.RunningAttempt) bool {
 			return contract.JobTier(a.Class, "") <= contract.JobTier("interactive", "low")
-		}) {
+		})
+		if protected && !short && !s.MemoryStale {
 			mv.Sample.Relieves = false // count every job at its full grant
 			headroom = min(headroom, room.RAM(&mv, now))
 		}
@@ -616,8 +617,11 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	// Forecast how much to free among several builds. For a lone build
 	// beside running jobs, forecast only from the physical reading.
 	fall := w.ramFalls * yieldTime.Seconds()
-	soon := !s.MemoryStale && headroom > 0 &&
-		(running > 1 && float64(headroom) <= fall || hasJobs && float64(physical) <= fall)
+	forecastRoom := headroom
+	if running == 1 {
+		forecastRoom = physical
+	}
+	soon := !s.MemoryStale && headroom > 0 && (running > 1 || hasJobs) && float64(forecastRoom) <= fall
 	if headroom > 0 && !soon {
 		w.ramYield = time.Time{}
 		return
@@ -629,16 +633,21 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		return
 	}
 	trigger := "forecast"
+	decisionRoom := forecastRoom
 	switch {
 	case short:
 		trigger = "physical_reserve"
+		decisionRoom = physical
 	case headroom == 0:
 		trigger = "protected_promise"
+		decisionRoom = headroom
 	}
+	decision := fmt.Sprintf("ram_trigger=%s ram_fall_bytes_per_second=%.6f active_installers=%d protected_work=%t decision_headroom_bytes=%d",
+		trigger, w.ramFalls, running, protected, decisionRoom)
 	w.ramYield = now
 	for {
 		p := w.firstToYield(func(*preparation) bool { return true })
-		w.interruptPreparation(p, s, "ram", trigger, errBuildRAM)
+		w.interruptPreparation(p, s, "ram", decision, errBuildRAM)
 		reckoned, running = reckoned-2*max(p.usedRAM, p.shortRAM), running-1
 		if running == 0 && !s.MemoryStale {
 			w.buildLeft, p.stoppedAt = p, w.probeGeneration
