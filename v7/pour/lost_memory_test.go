@@ -115,7 +115,8 @@ func TestLostGPUOverRAMWaitsForBatchBesideService(t *testing.T) {
 		s := w.snapshot()
 		p := planner{}
 		plan := p.Plan(s)
-		if len(plan.Starts) != 0 || len(plan.Stops) != 0 || !strings.Contains(plan.Reasons["retry"].Detail, "after batch") {
+		if why := plan.Reasons["retry"]; len(plan.Starts) != 0 || len(plan.Stops) != 0 ||
+			why.Code != contract.ReasonWaitingForRoom || !strings.HasPrefix(why.Detail, "waiting for job batch to end because these jobs cannot share the unified GPU") {
 			t.Fatalf("resident %t: expected retry to wait behind batch, starts %+v, stops %+v, reason %+v",
 				resident, plan.Starts, plan.Stops, plan.Reasons["retry"])
 		}
@@ -138,6 +139,47 @@ func TestLostGPUOverRAMWaitsForBatchBesideService(t *testing.T) {
 		if len(mixed.Starts) != 2 || !slices.ContainsFunc(mixed.Starts, func(st contract.Start) bool { return st.Job == "cpu" }) {
 			t.Fatalf("ordinary CPU work should fit beside the retry: %+v, %v", mixed.Starts, mixed.Reasons)
 		}
+	}
+}
+
+func TestLostGPUOverRAMNamesBatchDeparture(t *testing.T) {
+	for _, marked := range []string{"waiting", "running"} {
+		t.Run(marked, func(t *testing.T) {
+			card := gpu("card", "cuda", 121)
+			card.Unified = true
+			m := box("worker", 12, 121, "linux", card)
+			m.Inventory.Kind.MemoryLayout = "unified"
+			w := newWorld(m)
+			running := onGPU(work("running", time.Hour, 1, 29, "linux"), "cuda", 0)
+			waiting := onGPU(work("waiting", time.Minute, 1, 29, "linux"), "cuda", 0)
+			for _, j := range []*truth{running, waiting} {
+				j.v.Variants[0].FirstRunHost = j.ram
+				j.v.LostOverRAM = j.v.ID == marked
+			}
+			start := t0.Add(-time.Minute)
+			running.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: running.v.ID, Attempt: 1}, Machine: m.ID, Devices: []string{card.ID},
+				Class: running.v.Class, Expected: map[string]uint64{"ram": running.ram}, Cores: 1, StartedAt: start,
+			}
+			w.submit(running, waiting)
+			const detail = "waiting for job running to end because these jobs cannot share the unified GPU"
+			for _, known := range []bool{false, true} {
+				if known {
+					w.seen[w.key(running, 0, m.ID)] = contract.Estimate{
+						Duration: time.Hour, Spread: time.Second, PeakHost: running.ram, HostSource: contract.MemoryLearned, Success: 1,
+					}
+				}
+				plan := New().Plan(w.snapshot())
+				why := plan.Reasons[waiting.v.ID]
+				if len(plan.Starts) != 0 || len(plan.Stops) != 0 || why.Code != contract.ReasonWaitingForRoom ||
+					why.Wait.Kind != roomBatchWait || !strings.HasPrefix(why.Detail, detail) {
+					t.Fatalf("known %t: starts %+v, stops %+v, reason %+v", known, plan.Starts, plan.Stops, why)
+				}
+				if (!known && why.By != nil) || (known && (why.By == nil || !why.By.Equal(start.Add(time.Hour)))) {
+					t.Fatalf("known %t: wrong start estimate in %+v", known, why)
+				}
+			}
+		})
 	}
 }
 
