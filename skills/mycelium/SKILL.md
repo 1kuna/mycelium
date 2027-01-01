@@ -12,7 +12,7 @@ Put `myce run --` in front of the project's own command, in the folder you'd run
 Mycelium works out what the command needs and picks the computer, so leave that choice to it. It sends uncommitted files and returns output and changed files. Let it finish in the background. Put options before `--`.
 
 - **Saved job:** if `.mycelium/adapter.yaml` names one, use `myce run --summary --entry NAME`.
-- **PR tests:** When running an attached test on an already-pushed PR commit, use `--github-status SUITE` with a stable public suite name unless the saved entry declares `github_status`.
+- **PR tests:** For an optional advisory status on a pushed PR commit, use `--github-status SUITE` with a stable public suite name. A saved entry can declare `github_status`.
 - **One run per value:** `myce run -- python3 try.py --seed {} ::: 1 2 3`
 - **GPU work:** add `--gpu`. If the setup doesn't identify a backend, name it with `--gpu cuda`, `xpu` or `metal`.
 - **Keep here:** a check of a few seconds, such as one small test file, or work that needs this computer's hardware, a signed-in app, a running database or Git history. Send whole test suites, even for a quick check.

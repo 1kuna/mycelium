@@ -62,14 +62,11 @@ address and TLS pin.
 
 ## Install and upgrade
 
-### 0. Ask the user
+### Choose the hub and workers
 
-1. Which computer is the **hub**? Pick one that stays on, running Linux or an
-   Apple Silicon Mac. It keeps the job list and can also run jobs.
-2. Which other computers should join, and how can you reach each one (a terminal
-   on it, SSH, or the user pasting commands)?
-3. Is there a shared network drive (NAS) to use, and where is it mounted? It is
-   optional.
+The hub stays on, runs Linux or an Apple Silicon Mac, and keeps the job list.
+It can also run jobs. Identify the workers, how to reach them, and the mount
+path of any NAS being used.
 
 ### Shared orchestration hosts
 
