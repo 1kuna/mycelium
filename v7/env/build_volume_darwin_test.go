@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -100,46 +100,44 @@ func TestMacDetachDoesNotRetryUnreadableBacking(t *testing.T) {
 	})
 }
 
-func TestBuildStageRetainsImageWithoutMountedVolume(t *testing.T) {
+func TestBuildStageRecoversImageWithoutMountedVolume(t *testing.T) {
 	stage, err := os.MkdirTemp("", "myce-unmounted-image-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	work := filepath.Join(stage, "work")
-	image := filepath.Join(stage, buildVolumeBacking)
-	ctx := context.WithoutCancel(t.Context())
-	if err := os.Mkdir(work, 0700); err != nil {
-		t.Fatal(err)
-	}
+	v := newMacDetachTestVolume(t, stage)
 	t.Cleanup(func() {
-		// Mount the test's own backing file again so cleanup has a path.
-		if errors.Is(checkBuildImageUnlocked(image), unix.EWOULDBLOCK) {
-			if err := runHdiutil(ctx, "attach", "-nobrowse", "-mountpoint", work, image); err != nil {
-				t.Error(err)
-				return
-			}
+		// Give the normal cleanup a mount path even if recovery regresses.
+		ctx := context.WithoutCancel(t.Context())
+		mounted, locked, err := macBuildVolumeState(stage, v.work, v.image)
+		if err != nil {
+			t.Error(err)
+			return
 		}
-		if err := removeBuildStage(ctx, stage); err != nil {
+		if mounted || !locked {
+			return
+		}
+		if err := os.MkdirAll(v.work, 0700); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := runHdiutil(ctx, "attach", "-nobrowse", "-mountpoint", v.work, v.image); err != nil {
 			t.Error(err)
 		}
 	})
-	if err := runHdiutil(ctx, "create", "-sectors", strconv.Itoa(probeBytes/512),
-		"-type", "SPARSE", "-fs", "Case-sensitive APFS", image); err != nil {
+	// Reproduce the state left by an eject that unmounts successfully
+	// but cannot finish its detach.
+	if out, err := exec.CommandContext(t.Context(), "/usr/sbin/diskutil", "unmount", v.work).CombinedOutput(); err != nil {
+		t.Fatalf("unmount the test image: %v: %s", err, out)
+	}
+	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || !locked {
+		t.Fatalf("expected an attached-only image: mounted=%t locked=%t err=%v", mounted, locked, err)
+	}
+	if err := detachBuildVolume(t.Context(), stage, unmountBuildVolume); err != nil {
 		t.Fatal(err)
 	}
-	if err := runHdiutil(ctx, "attach", "-nomount", image); err != nil {
-		t.Fatal(err)
-	}
-	synctest.Test(t, func(t *testing.T) {
-		if err := removeBuildStage(t.Context(), stage); !errors.Is(err, syscall.EBUSY) {
-			t.Fatalf("cleanup must retain an image without a mount: %v", err)
-		}
-	})
-	if _, err := os.Stat(image); err != nil {
-		t.Fatalf("cleanup removed the backing file: %v", err)
-	}
-	if mounted, locked, err := macBuildVolumeState(stage, work, image); err != nil || mounted || !locked {
-		t.Fatalf("expected the original attached-only image: mounted=%t locked=%t err=%v", mounted, locked, err)
+	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || locked {
+		t.Fatalf("expected the image to be detached: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
 }
 

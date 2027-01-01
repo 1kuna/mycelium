@@ -102,7 +102,8 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 	return file, nil
 }
 
-// Find the expected mount's source in the backing image's inventory.
+// Find the expected mount's source, or an empty source for a listed image
+// that has no mounts. An omitted image provides neither proof.
 func buildImageMountSource(ctx context.Context, image, mount string) (string, error) {
 	plist, err := procenv.CommandContext(ctx, hdiutil, "info", "-plist").Output()
 	if err != nil {
@@ -130,9 +131,17 @@ func buildImageMountSource(ctx context.Context, image, mount string) (string, er
 	resolvedImage := filepath.Join(filepath.Dir(mount), filepath.Base(image))
 	originalMount := filepath.Join(filepath.Dir(image), filepath.Base(mount))
 	var source string
+	found := false
 	for _, entry := range inventory.Images {
 		if entry.Path != image && entry.Path != resolvedImage {
 			continue
+		}
+		if found {
+			return "", errors.New("build image has multiple attachments")
+		}
+		found = true
+		if len(entry.Entities) == 0 {
+			return "", errors.New("build image inventory has no device entries")
 		}
 		for _, entity := range entry.Entities {
 			if entity.Mount == "" {
@@ -141,11 +150,17 @@ func buildImageMountSource(ctx context.Context, image, mount string) (string, er
 			if entity.Mount != mount && entity.Mount != originalMount {
 				return "", fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
 			}
+			if entity.Device == "" {
+				return "", errors.New("build image mount has no device")
+			}
 			if source != "" && entity.Device != source {
 				return "", errors.New("build image has conflicting mount sources")
 			}
 			source = entity.Device
 		}
+	}
+	if !found {
+		return "", errors.New("backing image missing from inventory")
 	}
 	return source, nil
 }
@@ -161,11 +176,6 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 	if err != nil || !mounted && !locked {
 		return err
 	}
-	// An attached-only image has no safe eject target. A device number
-	// can be reused between a lookup and the eject.
-	if !mounted {
-		return buildVolumeError("backing image is attached without its stage mount", syscall.EBUSY)
-	}
 	if !locked {
 		return buildVolumeError("has no confirmed mount of its backing image", syscall.EBUSY)
 	}
@@ -177,6 +187,9 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 	source, err := findSource(ctx, image, mount)
 	if err != nil {
 		return errors.Join(buildVolumeError("find build image mount", err), syscall.EBUSY)
+	}
+	if !mounted && source == "" {
+		return remountBuildImage(ctx, filepath.Join(resolved, buildVolumeBacking), mount)
 	}
 	var st unix.Statfs_t
 	if err := unix.Statfs(mount, &st); err != nil {
@@ -205,6 +218,33 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 		return errors.Join(buildVolumeError("detach backing file", detachErr), syscall.EBUSY)
 	}
 	return buildVolumeError("image is still attached after detach", syscall.EBUSY)
+}
+
+// A normal eject can unmount the filesystem and still leave the image
+// attached. Mount that writable image by backing path, then have the next
+// attempt verify the mount in the same way as any other eject.
+func remountBuildImage(ctx context.Context, image, mount string) error {
+	if err := os.Mkdir(mount, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return buildVolumeError("restore stage mount directory", err)
+	}
+	info, err := os.Lstat(mount)
+	if err != nil {
+		return buildVolumeError("check stage mount directory", err)
+	}
+	if !info.IsDir() {
+		return errors.New("isolated environment stage mount point is not a directory")
+	}
+	mounted, locked, err := macBuildVolumeState(filepath.Dir(mount), mount, image)
+	if err != nil {
+		return err
+	}
+	if mounted || !locked {
+		return buildVolumeError("attachment changed before remount", syscall.EBUSY)
+	}
+	if err := runHdiutil(ctx, "attach", "-readwrite", "-nobrowse", "-owners", "on", "-mountpoint", mount, image); err != nil {
+		return errors.Join(buildVolumeError("remount backing image", err), syscall.EBUSY)
+	}
+	return buildVolumeError("recheck remounted image before detach", syscall.EBUSY)
 }
 
 func macBuildVolumeState(stage, work, image string) (mounted, locked bool, err error) {
