@@ -58,7 +58,7 @@ func TestLostAttemptBooksObservedOverageBeforeReplacement(t *testing.T) {
 		e.clock.Advance(machineLossGrace)
 		if tc.restart {
 			e.tick()
-			if got := e.lastObs().MemoryFloor["ram"]; got != peak*gib {
+			if got := e.lastObs().MemoryFloor; got != peak*gib {
 				t.Fatalf("before restart: recorded %d bytes, want %d GiB", got, peak)
 			}
 			r.restart(t)
@@ -209,7 +209,7 @@ func TestLostMemoryFloorTracksExactRecipeAndLayout(t *testing.T) {
 	kind := m.Inventory.KindFor(v.Target)
 	o := contract.Observation{At: time.Now(), MemoryWork: "recipe", Variant: contract.VariantKeyOn(v, kind), Platform: kind}
 	lost := o
-	lost.MemoryFloor = map[string]uint64{"ram": 100 * gib}
+	lost.MemoryFloor = 100 * gib
 	e := learn.Build(nil, []contract.Observation{lost}, lost.At)
 	same := contract.EstimateInput{MemoryWork: "recipe"}
 	if got := e.Estimate(same, v, m).LostHost; got != 100*gib {

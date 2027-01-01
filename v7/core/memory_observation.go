@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -62,26 +61,8 @@ func (q *Queue) observeMemoryFloor(w *txn, j *store.Job, a *store.Attempt) {
 	if m == nil || a.StartedAt == nil {
 		return
 	}
-	var floor map[string]uint64
-	for pool, bytes := range a.PeakSamples {
-		if grant := a.Expected[pool]; grant == 0 || bytes <= grant {
-			continue
-		}
-		if pool != "ram" {
-			// The learner quotes a balanced total for this card set.
-			if !slices.Contains(a.Devices, pool) {
-				continue
-			}
-			width := uint64(len(a.Devices))
-			bytes = min(bytes, ^uint64(0)/width) * width
-			pool = "card"
-		}
-		if floor == nil {
-			floor = make(map[string]uint64, 2)
-		}
-		floor[pool] = max(floor[pool], bytes)
-	}
-	if len(floor) != 0 {
+	floor, grant := a.PeakSamples["ram"], a.Expected["ram"]
+	if grant > 0 && floor > grant {
 		w.obs = append(w.obs, contract.Observation{Job: j.ID, MemoryWork: memoryWork(j), At: w.now,
 			Variant: a.VariantKey, Platform: m.rec.Inventory.KindFor(a.Target), MemoryFloor: floor})
 	}

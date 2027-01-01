@@ -74,12 +74,11 @@ platform family.
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
-If a worker loses contact after reporting a peak above the grant, the next
-attempt raises its reservation for that exact recipe and memory layout.
-Each candidate machine caps the increase at its own usable RAM and card
-space after other jobs leave. An available smaller machine can still run
-the job if the original worker is missing. A clean accepted run replaces
-the temporary floor with measured history.
+If a worker loses contact after reporting a RAM peak above the grant, the
+next attempt raises the RAM reservation for that exact recipe and memory
+layout. This includes the shared pool on unified GPUs. Each candidate caps
+the increase at the RAM it can lend after other jobs leave. A clean accepted
+RAM reading replaces the temporary floor with measured history.
 
 Checkout history gives ordinary CPU work a starting guess and follows the
 same admission safeguards as the RAM family median. It matches the project,

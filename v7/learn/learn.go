@@ -519,14 +519,11 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
-	if o.MemoryWork != "" && len(o.MemoryFloor) != 0 {
-		fam := family(o.Variant, o.Platform.MemoryLayout)
-		for pool, bytes := range o.MemoryFloor {
-			w := windowOf(s.Windows, o.MemoryWork, fam, pool)
-			w.Floor = max(w.Floor, bytes)
-		}
+	if o.MemoryFloor > 0 && o.MemoryWork != "" {
+		w := windowOf(s.Windows, o.MemoryWork, family(o.Variant, o.Platform.MemoryLayout), "ram")
+		w.Floor = max(w.Floor, o.MemoryFloor)
 	}
-	if o.Outcome == "" && len(o.MemoryFloor) != 0 {
+	if o.Outcome == "" && o.MemoryFloor > 0 {
 		return // memory evidence alone says nothing about the route
 	}
 	if f := o.Form; f != nil {
@@ -614,17 +611,9 @@ func (s *State) fold(o *contract.Observation) {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
 	fam := family(o.Variant, layout)
-	if accepted && len(o.Peaks) > 0 {
-		clean := true
-		for _, pk := range o.Peaks {
-			clean = clean && pk.Clean
-		}
-		if clean {
-			for _, pool := range []string{"ram", "card"} {
-				if w := lookup(s.Windows, o.MemoryWork, fam, pool); w != nil {
-					w.Floor = 0
-				}
-			}
+	if accepted && o.Peaks["ram"].Clean {
+		if w := lookup(s.Windows, o.MemoryWork, fam, "ram"); w != nil {
+			w.Floor = 0
 		}
 	}
 	var kind *window
@@ -875,11 +864,8 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
-		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil {
-			out.LostCard = w.Floor
-			if out.CardSource == contract.MemoryDoubled {
-				out.CardPast = w.From
-			}
+		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil && out.CardSource == contract.MemoryDoubled {
+			out.CardPast = w.From
 		}
 	}
 	return out
