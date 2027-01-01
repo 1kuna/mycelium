@@ -1,14 +1,17 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/cli"
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
@@ -23,7 +26,7 @@ func TestHealthHistoryReadsTwoDays(t *testing.T) {
 		seed("first", t0, 2*time.Second, contract.StateSucceeded, "")
 		seed("retry", t0.Add(-time.Hour), 8*time.Second, contract.StateSucceeded, "retry")
 		seed("job", t0.Add(-time.Hour), 0, contract.StateFailed, "job")
-		seed("unknown", t0.Add(-time.Hour), 4*time.Second, contract.StateFailed, "unknown")
+		seed("command", t0.Add(-time.Hour), 4*time.Second, contract.StateFailed, "command")
 		seed("unknown-build", t0.Add(-time.Hour), 4*time.Second, contract.StateFailed, "build")
 		seed("after", t0.Add(-time.Hour), time.Hour, contract.StateSucceeded, "after")
 		seed("parent", t0.Add(-time.Hour), time.Hour, contract.StateSucceeded, "parent")
@@ -34,39 +37,37 @@ func TestHealthHistoryReadsTwoDays(t *testing.T) {
 	})
 	must(t, err)
 
-	_, got, err := e.q.healthHistory(t.Context(), t0.Add(-time.Hour), t0, t0)
+	_, got, err := e.q.ReadHealthHistory(t.Context(), t0.Add(-time.Hour), t0, t0)
 	must(t, err)
-	if want := (FirstTry{Finished: 6, Succeeded: 2, Job: 1, Mycelium: 1, Unknown: 2}); *got.Latest.FirstTry != want {
-		t.Fatalf("latest outcomes = %+v, want %+v", *got.Latest.FirstTry, want)
+	if d := got.Latest; d.Finished != 6 || d.FirstTry != 2 || d.CommandFailed != 1 || d.Interrupted != 2 || d.Unknown != 1 ||
+		d.ShortJobs != 3 || d.MissingTiming != 0 || *d.MedianSeconds != 4 || *d.P90Seconds != 8 ||
+		d.CPUHours != 5 || d.OneOSHours != 4 || d.OneHostHours != 1 {
+		t.Fatalf("latest = %+v", d)
 	}
-	if want := (FirstTry{Finished: 1, Succeeded: 1}); *got.Previous.FirstTry != want {
-		t.Fatalf("previous outcomes = %+v, want %+v", *got.Previous.FirstTry, want)
-	}
-	w := got.Latest.ShortWait
-	if w.Jobs != 3 || w.MissingTiming != 0 || *w.MedianSeconds != 4 || *w.P90Seconds != 8 {
-		t.Fatalf("latest waits = %+v", w)
-	}
-	c := got.Latest.CPUPlacement
-	if c.Unavailable == "" || c.MeteredHours != 5 || c.UnmeteredAttempts != 0 ||
-		len(c.Restrictions) != 1 || c.Restrictions[0].Hours != 5 || got.Previous.CPUPlacement.UnmeteredAttempts != 1 {
-		t.Fatalf("processor evidence = %+v, previous %+v", c, got.Previous.CPUPlacement)
-	}
-	if w := got.Previous.ShortWait; w.Jobs != 0 || w.MissingTiming != 1 || w.Unavailable == "" || w.P90Seconds != nil {
-		t.Fatalf("previous waits = %+v", w)
+	if d := got.Previous; d.Finished != 1 || d.FirstTry != 1 || d.ShortJobs != 0 || d.MissingTiming != 1 || d.P90Seconds != nil || d.CPUHours != 0 {
+		t.Fatalf("previous = %+v", d)
 	}
 
-	handler := api.Handler(e.q, e.blobs, api.Options{Token: "fixture-token"})
-	for _, path := range []string{"/api/health", "/api/health?project=example"} {
-		req := httptest.NewRequest("GET", path, nil)
-		req.Header.Set("Authorization", "Bearer fixture-token")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-		var response struct {
-			History *HealthHistory `json:"last_two_days"`
+	server := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture-token"}))
+	defer server.Close()
+	for _, options := range [][]string{{"--summary"}, {"--json"}, {"--json", "--project", "example"}} {
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"health", "--queue", server.URL, "--token", "fixture-token"}, options...)
+		if code := cli.Main(args, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("health %v exited %d: %s", options, code, &stderr)
 		}
-		must(t, json.Unmarshal(w.Body.Bytes(), &response))
-		if w.Code != 200 || (response.History != nil) != (path == "/api/health") {
-			t.Fatalf("%s returned %d, comparison present %v", path, w.Code, response.History != nil)
+		if options[0] == "--summary" {
+			if lines := strings.Split(stdout.String(), "\n"); len(lines) < 4 ||
+				!strings.Contains(lines[1], "33.3% (2/6)") || !strings.Contains(lines[2], "100.0%") ||
+				!strings.Contains(lines[3], "4.00 s median, 8.00 s 90th percentile") {
+				t.Fatalf("summary:\n%s", &stdout)
+			}
+			continue
+		}
+		var response contract.HealthReport
+		must(t, json.Unmarshal(stdout.Bytes(), &response))
+		if (response.LastTwoDays != nil) != (len(options) == 1) {
+			t.Fatalf("health %v, comparison present %v", options, response.LastTwoDays != nil)
 		}
 	}
 }
@@ -86,6 +87,7 @@ func putHealthFixture(tx *store.Tx, id string, end time.Time, wait time.Duration
 	switch kind {
 	case "retry":
 		first := a
+		first.Phase = contract.PhaseRefused
 		first.Outcome, first.Cause = contract.OutcomePlanned, &contract.Cause{Code: contract.CauseMemoryHeadroom}
 		first.StartedAt, first.WorkerStartedAt, first.CPU, first.ResultTiming = nil, nil, nil, nil
 		first.EndedAt = &queued
@@ -96,8 +98,10 @@ func putHealthFixture(tx *store.Tx, id string, end time.Time, wait time.Duration
 	case "job":
 		j.Starts = 0
 		a.Outcome, a.Cause, a.StartedAt = contract.OutcomeJobFault, &contract.Cause{Code: "workdir_invalid"}, nil
-	case "unknown":
-		a.Outcome, a.Cause = contract.OutcomeJobFault, &contract.Cause{Class: "command_exit"}
+	case "command":
+		exit := 1
+		a.Outcome, a.Cause = contract.OutcomeJobFault, &contract.Cause{Class: "command_exit", ExitCode: &exit}
+		j.Spec.AllowedMachines = []string{"example"}
 	case "build":
 		j.Starts = 0
 		a.Outcome, a.Cause, a.StartedAt = contract.OutcomeHostFault, &contract.Cause{Code: contract.CauseEnvironmentBuildFailed}, nil
@@ -137,21 +141,10 @@ func BenchmarkHealthHistory(b *testing.B) {
 		}
 	}
 	q := &Queue{db: db}
-	from := t0.Add(-24 * time.Hour)
-	b.Run("existing_reliability", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := q.Reliability(from, t0); err != nil {
-				b.Fatal(err)
-			}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := q.ReadHealthHistory(b.Context(), t0.Add(-24*time.Hour), t0, t0); err != nil {
+			b.Fatal(err)
 		}
-	})
-	b.Run("with_daily_comparison", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, _, err := q.ReadHealthHistory(b.Context(), from, t0, t0); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
+	}
 }

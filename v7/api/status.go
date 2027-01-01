@@ -354,30 +354,8 @@ func numbers(v contract.View, spells []spell) contract.FleetNumbers {
 			n.IdleWhileWaitingLegitimateSlotHours += s.hours
 		}
 	}
-	for i := range v.Jobs {
-		j := &v.Jobs[i]
-		if !j.State.Terminal() && unreasonedPin(j.Spec) {
-			n.UnreasonedPins++
-		}
-	}
 	n.GPUBusyShare = busyShare(v)
 	return n
-}
-
-func unreasonedPin(s contract.Spec) bool {
-	if a := s.Advanced; a != nil && a.Pin != nil && (a.Pin.Host != "" || a.Pin.Device != "") && strings.TrimSpace(a.Pin.Reason) == "" {
-		return true
-	}
-	if len(s.AllowedMachines) > 0 && !s.HasPlacementReason("allowed_machines") {
-		return true
-	}
-	if s.Extension != "" || s.ExtensionDigest != "" || len(s.Targets) == 0 || s.HasPlacementReason("targets") {
-		return false
-	}
-	system := s.Targets[0].OS
-	return system != "" && !slices.ContainsFunc(s.Targets, func(t contract.ExecutionTarget) bool {
-		return t.OS != system
-	})
 }
 
 type spell struct {

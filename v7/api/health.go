@@ -2,8 +2,6 @@ package api
 
 import (
 	"cmp"
-	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -14,10 +12,6 @@ import (
 
 	"mycelium/v7/contract"
 )
-
-type healthHistoryReader interface {
-	ReadHealthHistory(ctx context.Context, from, through, now time.Time) (contract.Reliability, json.RawMessage, error)
-}
 
 func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
@@ -37,18 +31,15 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	var webhooks *contract.WebhookFailures
 	var reliability *contract.Reliability
-	var history json.RawMessage
+	var history *contract.HealthHistory
 	if err == nil && project == "" {
 		webhooks, err = webhookFailures(r.Context(), s.q, v)
 	}
 	if err == nil && project == "" {
 		var counts contract.Reliability
-		if reader, ok := s.q.(healthHistoryReader); ok {
-			counts, history, err = reader.ReadHealthHistory(r.Context(), from, through, v.At)
-		} else {
-			counts, err = s.q.Reliability(from, through)
-		}
-		reliability = &counts
+		var days contract.HealthHistory
+		counts, days, err = s.q.ReadHealthHistory(r.Context(), from, through, v.At)
+		reliability, history = &counts, &days
 	}
 	if err != nil {
 		fail(w, err)
@@ -56,7 +47,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	report := healthOf(v, project, from, through)
-	report.Reliability = reliability
+	report.Reliability, report.LastTwoDays = reliability, history
 	report.Webhooks = webhooks
 	if project == "" {
 		var state struct{ Failure *contract.AlertFailure }
@@ -82,10 +73,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		state := s.o.FileCopies()
 		report.FileCopies = &state
 	}
-	reply(w, struct {
-		LastTwoDays json.RawMessage `json:"last_two_days,omitempty"`
-		contract.HealthReport
-	}{history, report})
+	reply(w, report)
 }
 
 // healthPeriod reads since (a duration) and until (a time, now by default).

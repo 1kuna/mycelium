@@ -734,7 +734,6 @@ type FleetNumbers struct {
 	IdleWhileWaitingDefectSlotHours      float64 `json:"idle_while_waiting_defect_slot_hours"`
 	IdleWhileWaitingLegitimateSlotHours  float64 `json:"idle_while_waiting_legitimate_slot_hours"`
 	IdleWhileWaitingOpportunitySlotHours float64 `json:"idle_while_waiting_opportunity_slot_hours"`
-	UnreasonedPins                       int     `json:"unreasoned_pins"`
 	GPUBusyShare                         float64 `json:"gpu_busy_share"`
 }
 
