@@ -39,6 +39,9 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc(contract.RouteEnvironmentImagePut, s.serveEnvironmentImage)
 	mux.HandleFunc(contract.RouteEnvironmentImage, s.serveEnvironmentImage)
 	mux.HandleFunc(contract.RouteBlob, s.serveBlob)
+	if s.reuseFiles != nil {
+		mux.HandleFunc(contract.RouteReuseFiles, s.serveReuseFiles)
+	}
 	mux.HandleFunc(contract.RouteBlobChunks, s.serveBlobChunks)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
@@ -109,7 +112,7 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		// Senders with the bytes can restore a hot copy. GET still
 		// reports the outage to callers who need the queue's copy.
 		err = nil
-		if _, doubt := s.damaged.Load(sha); doubt {
+		if !s.canReuse(sha) {
 			f = nil
 			localOnly = localOnly || s.needLocal != nil && s.needLocal(sha)
 		}
@@ -162,6 +165,35 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	serveFile(w, r, f, info.Size(), &s.index.served)
+}
+
+// serveReuseFiles confirms hot files for a sender that already froze its
+// inputs. A miss takes the existing single-file path, including cold copies,
+// peer custody and upload recovery.
+func (s *Store) serveReuseFiles(w http.ResponseWriter, r *http.Request) {
+	var refs []contract.FileRef
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&refs); err != nil || len(refs) > contract.ReuseFilesLimit {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file reuse batch")
+		return
+	}
+	for _, ref := range refs {
+		if !validRef(ref) {
+			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file identity")
+			return
+		}
+	}
+	reused, err := s.reuseFiles(r.Context(), refs, func(ctx context.Context, ref contract.FileRef) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return s.presentLocal(ref.SHA256, ref.SizeBytes)
+	})
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(reused)
 }
 
 // serveBlobChunks lists the chunks of a file the store itself holds. A

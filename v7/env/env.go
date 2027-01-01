@@ -122,7 +122,6 @@ type marker struct {
 	Bytes               uint64            `json:"bytes"`
 	Build               time.Duration     `json:"build"`
 	PrepareID           string            `json:"prepare_id,omitempty"`
-	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
 	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
@@ -1229,7 +1228,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			if err != nil {
 				return installerFailure(r.Key, err, output, lock, version)
 			}
-			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 			m.CPUSeconds += reading.CPUSeconds
 			return nil
 		}

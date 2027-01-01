@@ -32,6 +32,7 @@ type entry struct {
 	Version       string                `yaml:"version,omitempty"`
 	Purpose       string                `yaml:"purpose,omitempty"`
 	Assets        contract.FileManifest `yaml:"assets,omitempty"`
+	GitHubStatus  string                `yaml:"github_status,omitempty"`
 	Notes         string                `yaml:"notes,omitempty"`
 	Pieces        []piece               `yaml:"pieces,omitempty"`
 	pythonDefault bool

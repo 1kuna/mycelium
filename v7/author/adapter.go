@@ -92,7 +92,14 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 	if err := refuseFlatBesideVariants(data); err != nil {
 		return a, err
 	}
+	statuses := map[string]bool{}
 	for name, e := range a.Entries {
+		if e.GitHubStatus != "" {
+			if statuses[e.GitHubStatus] {
+				return a, errors.New("entries must declare different GitHub status names")
+			}
+			statuses[e.GitHubStatus] = true
+		}
 		if !nameRule.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
@@ -108,6 +115,27 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 		}
 	}
 	return a, nil
+}
+
+// GitHubStatusReserved checks only the local reporting declarations.
+func GitHubStatusReserved(data []byte, name string) (bool, error) {
+	if len(data) > maxDocument {
+		return false, errDocumentTooLarge
+	}
+	var a struct {
+		Entries map[string]struct {
+			Status string `yaml:"github_status"`
+		} `yaml:"entries"`
+	}
+	if err := yaml.Unmarshal(data, &a); err != nil {
+		return false, err
+	}
+	for _, e := range a.Entries {
+		if e.Status == name {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // refuseFlatBesideVariants reads the raw document: a variant entry is a
@@ -225,8 +253,9 @@ func (e entry) validate() error {
 // a native recipe built for a variant entry, and the canonical authoring
 // bytes that become submission identity.
 type selected struct {
-	discovery *Discovery
-	sent      *Sent // how a Git HEAD source differs from the commit
+	githubStatus string
+	discovery    *Discovery
+	sent         *Sent // how a Git HEAD source differs from the commit
 	contract.Spec
 	Source      source
 	Check       []string
@@ -259,7 +288,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if len(e.Variants) == 0 && zero(e.Needs) {
 		e.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}}
 	}
-	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
+	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass, githubStatus: e.GitHubStatus}
 	// A pipeline in an adapter contributes to the canonical key below.
 	// Only batch files submit pipeline jobs.
 	p.Pipeline = nil
@@ -294,6 +323,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	}
 	// The canonical selected authoring, apart from its frozen bytes.
 	value := &yaml.Node{}
+	e.GitHubStatus = "" // client reporting does not change what runs
 	if err := value.Encode(e); err != nil {
 		return p, err
 	}

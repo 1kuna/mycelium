@@ -101,6 +101,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
 	supersedes := f.String("supersedes", "", "replace a same-project job for notification only")
 	key := f.String("key", "", "reuse a submission with the same spec; change the key to rerun")
+	githubStatus := f.String("github-status", "", "report an attached test result to GitHub as mycelium/NAME")
 	target := notifyFlag(f)
 	var inputArgs []string
 	f.Func("input", "send PATH or rename with DEST=PATH (repeatable; entries need DEST=PATH files)", func(v string) error {
@@ -286,6 +287,17 @@ Options:`)
 	}
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
+	github := &githubReport{out: s.err, explicit: isSet(f, "github-status"), name: *githubStatus}
+	if clientErr == nil {
+		github.redact = credentialClient.Redact
+	}
+	if waiting && !*resolve && !*qualify && (useEntry || *portable) {
+		if github.explicit || useEntry {
+			opts.github = github
+		}
+	} else {
+		github.skip("reporting requires an attached checkout run")
+	}
 	bareOS := selected && osReason == "" && !*resolve
 	if useEntry {
 		o.RequireOSReason = bareOS
@@ -341,6 +353,9 @@ Options:`)
 			GPU: *gpu, CPU: *cpu, Needs: resources, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		if opts.github != nil {
+			opts.github.prepare(ctx, "", "", nil)
+		}
 		cmd.ReportNamed = func(total string, names []string) {
 			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
 		}
@@ -442,7 +457,7 @@ Options:`)
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir)
+	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir, nil)
 }
 
 func printHostHold(out io.Writer, job contract.Job) {
@@ -471,13 +486,22 @@ type entryRunReply struct {
 }
 
 type entryOptions struct {
+	github                   *githubReport
 	target, out              string
 	waiting, idOnly, summary bool
 	uploads                  map[string]string
 }
 
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
-	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
+	var observe func(string, string, []byte)
+	if opts.github != nil {
+		opts.github.modified = len(o.Args)+len(o.Inputs)+len(o.Outputs) > 0 || o.OS != "" ||
+			o.Platform != nil || o.Project != nil || o.Name != nil || o.Class != nil
+		observe = func(name, path string, data []byte) {
+			opts.github.prepare(ctx, name, path, data)
+		}
+	}
+	sub, unlock, err := author.LockEntryObserved(ctx, adapter, entry, o, observe)
 	if err != nil {
 		return recoverEntry(ctx, s, a, o, opts, err)
 	}
@@ -497,6 +521,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
+	opts.github = opts.github.verify(ctx, sub)
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {
 			fmt.Fprintln(s.err, "Sending "+note)
@@ -524,7 +549,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		previewToolHints(ctx, s.err, c, &sub.Spec)
 	}
 	if uploads == nil {
-		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
+		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source, sub.Receipt != "")
 		if err != nil {
 			return err
 		}
@@ -596,6 +621,10 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 	if note := sourceNote(author.ReceiptSource(sub.Receipt)); note != "" {
 		fmt.Fprintln(s.err, job.ID+" source: "+note)
 	}
+	if opts.github != nil {
+		opts.github.skip("the frozen files are unavailable")
+		opts.github = nil
+	}
 	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
 }
 
@@ -643,7 +672,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out)
+	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github)
 }
 
 // A submission acknowledgement can describe a job that already ended.
@@ -670,7 +699,7 @@ func registerExtension(ctx context.Context, c *client.Client, x *contract.Extens
 
 // upload sends local inputs and the source bundle, naming each in
 // spec.Files. A name the spec already holds must keep the same bytes.
-func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
+func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string, frozen bool) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {
 		if files == nil {
@@ -681,13 +710,29 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 	uploads := map[string]string{}
 	names := slices.Sorted(maps.Keys(files))
 	refs := make([]contract.FileRef, len(names))
+	if frozen {
+		reuseFrozenInputs(ctx, c, names, spec.Files, refs)
+	}
 	// Each file costs several round trips and disk syncs, however small.
 	// Several at once keep the network busy meanwhile.
 	sending, sendCtx := errgroup.WithContext(ctx)
 	sending.SetLimit(4)
 	for i, name := range names {
 		sending.Go(func() (err error) {
-			if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
+			// Preserve the frozen-receipt check even for a file we won't
+			// transfer, including receipts resumed after a client restart.
+			if refs[i].SHA256 != "" {
+				if err := sendCtx.Err(); err != nil {
+					return err
+				}
+				found, err := client.Identify(files[name])
+				if err != nil {
+					return fmt.Errorf("read frozen input %s: %w", name, err)
+				}
+				if found != refs[i] {
+					return fmt.Errorf("upload %s: the file changed after the entry was read", name)
+				}
+			} else if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
 				return fmt.Errorf("upload %s: %w", name, err)
 			}
 			return nil
@@ -709,6 +754,35 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 	return uploads, nil
 }
 
+// The receipt already hashes frozen copies. An older queue, a failed
+// retention renewal or a cold/missing blob falls back to the regular upload.
+func reuseFrozenInputs(ctx context.Context, c *client.Client, names []string, manifest contract.FileManifest, refs []contract.FileRef) {
+	for names := range slices.Chunk(names, contract.ReuseFilesLimit) {
+		want := make([]contract.FileRef, 0, len(names))
+		for _, name := range names {
+			if ref, ok := manifest[name]; ok {
+				want = append(want, ref)
+			}
+		}
+		if len(want) > 1 {
+			hits, err := c.ReuseFiles(ctx, want)
+			if err != nil {
+				return
+			}
+			confirmed := make(map[contract.FileRef]bool, len(hits))
+			for _, ref := range hits {
+				confirmed[ref] = true
+			}
+			for i, name := range names {
+				if ref := manifest[name]; confirmed[ref] {
+					refs[i] = ref
+				}
+			}
+		}
+		refs = refs[len(names):]
+	}
+}
+
 func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -726,12 +800,21 @@ func writeJSON(path string, v any) error {
 
 // follow waits for a job and fetches its outputs. Attached runs stream logs
 // unless summary mode is selected. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string) error {
+func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string, github *githubReport) error {
 	id := accepted.ID
 	logsOff := accepted.Spec.Logs == "none" || submitted.Logs == "none"
 	limit := summaryLogLimit(accepted.Spec, summaryLogLimit(submitted, outcomeBytes))
 	var cursor int64
 	var last contract.WaitState
+	if github != nil {
+		defer func() {
+			state := last.State
+			if !state.Terminal() {
+				state = accepted.State
+			}
+			github.finish(ctx, state)
+		}()
+	}
 	var progress waitProgress
 	retries := retryNotes{client: c, job: id}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {

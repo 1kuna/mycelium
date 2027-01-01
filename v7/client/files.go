@@ -66,6 +66,13 @@ func (c *Client) Put(ctx context.Context, f *os.File) (contract.FileRef, error) 
 	return files.Upload(ctx, c.base.String(), c.token, c.hc, f, c.say, c.saySlowed)
 }
 
+// ReuseFiles returns the subset whose retention the queue renewed together.
+func (c *Client) ReuseFiles(ctx context.Context, refs []contract.FileRef) ([]contract.FileRef, error) {
+	var reused []contract.FileRef
+	err := c.Call(ctx, http.MethodPost, strings.TrimPrefix(contract.RouteReuseFiles, "POST "), refs, &reused)
+	return reused, err
+}
+
 // Has reports whether the queue holds exactly these bytes.
 func (c *Client) Has(ctx context.Context, ref contract.FileRef) (bool, error) {
 	var ok bool
