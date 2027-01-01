@@ -361,3 +361,21 @@ func TestSharedJobWaitsForAnExclusiveHolder(t *testing.T) {
 		t.Fatalf("waiting job got reason %+v, starts %+v, stops %+v", reason, p.Starts, p.Stops)
 	}
 }
+
+// A future check on one machine doesn't explain a feasible idle slot on another.
+func TestIdleNeedsBlockerOnItsRoute(t *testing.T) {
+	w := newWorld(box("a", 8, 64, "linux"), box("b", 8, 64, "linux"))
+	cpu := work("job", time.Minute, 1, 1, "linux")
+	cpu.v.Variants[0].FirstRunHost = gb
+	w.submit(cpu)
+	snapshot := w.snapshot()
+	p := newPass(&snapshot)
+	at := p.now.Add(time.Minute)
+	p.out.Reasons[cpu.v.ID] = p.reason(contract.ReasonPreparing, "b", &at, "waiting for its environment")
+	a := p.byID["a"]
+	idle := &slot{m: a, unused: true, fit: contract.DeviceFit{Machine: "a", Slot: "cpu"}}
+	p.whyUnused(idle, p.jobs[cpu.v.ID])
+	if idle.idle.Job != cpu.v.ID || idle.idle.Legitimate || idle.fit.Reason != contract.IdleSeemedToFit {
+		t.Fatalf("other machine's status explained this idle slot: %+v", idle)
+	}
+}

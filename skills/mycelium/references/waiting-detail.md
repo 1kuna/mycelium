@@ -103,8 +103,8 @@ observed by the planner.
 | --- | --- | --- |
 | `starting` | mycelium | Placed; the launch is in flight. Wait. |
 | `preparing` | mycelium | Staging inputs, building the environment or running its check. The detail says whether the environment is being built, is next to be built, or what its build waits for. Wait. |
-| `waiting_for_room` | mycelium | The selected route lacks room now. The detail gives the limit. Mycelium says it is gathering room when it has reserved the opening for this job. |
-| `behind_higher` | mycelium | A reservation or production hold keeps this job waiting. The detail names another job when its reservation alone prevents this job from starting. |
+| `waiting_for_room` | mycelium | The selected route lacks room now. The detail gives the limit. The job with the reservation gets a start estimate. Other jobs see the current limit and who holds the next reservation on that machine, when there is one. |
+| `behind_higher` | mycelium | A reservation or production hold keeps this job waiting. A named reservation is for the selected machine. Its holder's opening gives no start time for the waiting job. |
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |

@@ -61,10 +61,15 @@ func (p *pass) place(j *job) {
 	}
 	shape := p.shape(j)
 	if s, ok := p.stuck[shape]; ok {
-		p.out.Reasons[v.ID], j.aim = s.why, s.j.aim
-		if s.why.Code == contract.ReasonBehindHigher && s.why.Detail == productionWait {
-			p.out.Reasons[v.ID] = p.productionReason(v, s.why.Machine)
+		why := s.why
+		j.aim = s.j.aim
+		switch {
+		case why.Code == contract.ReasonBehindHigher && why.Detail == productionWait:
+			why = p.productionReason(v, why.Machine)
+		case j.aim.r != nil && capacityWait(why):
+			why = nameReservation(why, j.aim.r.m)
 		}
+		p.out.Reasons[v.ID] = why
 		p.prepareToo(j, s.j)
 		if s.r != nil {
 			j.hope = s.opens.Sub(p.now) + s.r.m.queued[s.r.width > 0] + s.r.ready + s.r.run
@@ -91,23 +96,32 @@ func (p *pass) place(j *job) {
 			return
 		}
 		at := later(c.at, p.soon(c.r.m))
-		p.out.Reasons[v.ID], j.aim = p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, &at, c.r.why()), aim{c.r, c.devs, c.at}
-		if best.r.last() && !c.r.last() {
-			x := p.waitsForRoom(c.r, &at, c, len(c.r.m.claims) == 0)
-			if best.r.m.v.AgentHost {
-				x.Detail += "; keeping the agent host " + best.r.m.v.ID + " free because this machine opens soon"
+		j.aim = aim{c.r, c.devs, c.at}
+		gathering := len(c.r.m.claims) == 0
+		why := p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, &at, c.r.why())
+		if !gathering || best.r.last() && !c.r.last() {
+			why = p.waitsForRoom(c.r)
+			if gathering {
+				why = p.forecastRoom(why, c)
 			} else {
-				x.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
+				why = nameReservation(why, c.r.m)
 			}
-			p.out.Reasons[v.ID] = x
+			if best.r.last() && !c.r.last() {
+				if best.r.m.v.AgentHost {
+					why.Detail += "; keeping the agent host " + best.r.m.v.ID + " free"
+				} else {
+					why.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
+				}
+			}
 		}
+		p.out.Reasons[v.ID] = why
 		if c.forecast {
 			x := p.out.Reasons[v.ID]
 			x.Wait.DeferredMachine, x.Wait.DeferredVariant = best.r.m.v.ID, best.r.vi
 			p.out.Reasons[v.ID] = x
 		}
 		c.r.queue()
-		if len(c.r.m.claims) == 0 {
+		if gathering {
 			c.due = c.at
 			p.claim(c)
 		}
@@ -123,13 +137,21 @@ func (p *pass) place(j *job) {
 			}
 		}
 	}
-	p.out.Reasons[v.ID] = why
 	s := stuck{j: j, why: why}
 	if c != nil {
 		s.r, s.opens = c.r, c.at
+		if capacityWait(why) {
+			if slices.Contains(c.r.m.claims, c) {
+				why = p.forecastRoom(why, c)
+			}
+		}
 		j.hope = c.at.Sub(p.now) + c.r.m.queued[c.r.width > 0] + c.r.ready + c.r.run
 		c.r.queue()
 	}
+	if why.By == nil && j.aim.r != nil && capacityWait(why) {
+		why = nameReservation(why, j.aim.r.m)
+	}
+	p.out.Reasons[v.ID] = why
 	p.stuck[shape] = s
 }
 
@@ -1297,14 +1319,12 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		at := later(best.at, p.soon(m).Add(best.r.ready))
 		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
-	at := later(best.at, p.soon(m))
-	gathering := len(m.claims) == 0 && !j.v.Spare
-	x := p.waitsForRoom(best.r, &at, best, gathering)
-	if gathering { // an added engine takes what is left, and keeps none for later
+	why := p.waitsForRoom(best.r)
+	if len(m.claims) == 0 && !j.v.Spare { // an added engine takes what is left, and keeps none for later
 		best.due = best.at
 		p.claim(best)
 	}
-	return x, best
+	return why, best
 }
 
 // gathers says whether j was gathering room for r's form there last time.

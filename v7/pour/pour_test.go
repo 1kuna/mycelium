@@ -101,7 +101,7 @@ func TestReplicaStatusNamesItsOwnReservation(t *testing.T) {
 	m.claims = []*claim{{j: j, soon: true}}
 	p.replicas()
 	where := contract.ReplicaLocation{Parent: first.v.Group, Machine: m.v.ID, Device: "cuda:0"}
-	if got := p.out.ReplicaReasons[where]; got != "the room is reserved for this set's own replica" {
+	if got := p.out.ReplicaReasons[where]; got != "a replica in this set holds a reservation" {
 		t.Fatalf("replica status: %q", got)
 	}
 }
@@ -2325,14 +2325,14 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	p := newPass(&snapshot)
 	p.place(p.jobs[big.v.ID])
 	longRoute := p.route(p.jobs[long.v.ID], 0, p.machines[0])
-	if got := p.lacks(longRoute); got != "the room is promised to job big" {
+	if got := p.lacks(longRoute); got != "room is reserved for higher-ranked work" {
 		t.Errorf("reservation detail: %q", got)
 	}
 	m := longRoute.m
 	ram := m.pools["ram"]
 	before := ram.Free
 	ram.Free = 0
-	if got := p.waitsForRoom(longRoute, &t0, nil, false); got.Code != contract.ReasonWaitingForRoom ||
+	if got := p.waitsForRoom(longRoute); got.Code != contract.ReasonWaitingForRoom ||
 		got.Wait.Kind != "ram" || strings.Contains(got.Detail, big.v.ID) ||
 		!strings.Contains(got.Detail, "largest tracked charges: first") {
 		t.Fatalf("waiting with both a claim and no RAM: %+v", got)
@@ -2340,16 +2340,14 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	ram.Free = before
 	follower := *longRoute
 	follower.ram, follower.cores = 40<<30, 4
-	ahead := m.claims[0]
-	opening := &claim{r: &follower, devs: ahead.devs, at: ahead.at}
-	if got := p.waitsForRoom(&follower, &ahead.at, opening, false); got.Wait.Kind != "ram" || got.By != nil ||
-		!strings.Contains(got.Detail, "for job big") || strings.Contains(got.Next, "gathering") {
+	if got := nameReservation(p.waitsForRoom(&follower), m); got.Wait.Kind != "ram" || got.By != nil ||
+		!strings.Contains(got.Detail, "job big has the next reserved opening") || strings.Contains(got.Next, "gathering") {
 		t.Fatalf("waiting for an opening reserved for another job: %+v", got)
 	}
 	pl := w.step(t, time.Minute)
 	for _, j := range []*truth{long, unknown} {
-		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher ||
-			!strings.HasPrefix(got.Detail, "the room is promised to job big") {
+		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.By != nil || got.Validate() != nil ||
+			!strings.Contains(got.Detail, "job big has the next reserved opening") {
 			t.Errorf("%s: reason %+v, want the job holding the room", j.v.ID, got)
 		}
 	}
@@ -4971,12 +4969,12 @@ func TestOverbookedRAMReason(t *testing.T) {
 		pools: map[string]*room.Pool{"ram": {Free: -1}}}
 	r := &route{m: m, j: &job{v: &contract.JobView{}}, ram: 8 << 30}
 	p := &pass{now: t0}
-	if got := p.waitsForRoom(r, &t0, nil, false).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
+	if got := p.waitsForRoom(r).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
 		t.Fatal(got)
 	}
 	r.j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": 12 * gb}}}
 	r.opening = 12 << 30
-	if got := p.waitsForRoom(r, &t0, nil, false).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
+	if got := p.waitsForRoom(r).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
 		t.Fatal(got)
 	}
 }

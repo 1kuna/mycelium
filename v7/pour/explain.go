@@ -38,7 +38,7 @@ var says = map[string][2]string{
 func (p *pass) reason(code, machine string, by *time.Time, detail string) contract.Reason {
 	owner, _ := contract.ReasonOwner(code)
 	r := contract.Reason{Code: code, Owner: owner, Clears: says[code][0], Next: says[code][1], Machine: machine, Detail: detail}
-	if owner == contract.OwnerMycelium {
+	if owner == contract.OwnerMycelium && by != nil {
 		at := later(p.now, *by)
 		r.By = &at
 	}
@@ -72,44 +72,25 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	if why := r.diskShort(); why != "" {
 		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
 	}
-	return p.waitsForRoom(r, nil, nil, false)
+	return p.waitsForRoom(r)
 }
 
+const roomRecheck = "wait for the queue to check for room again"
+
 // waitsForRoom reports the first failed start check on the chosen route.
-func (p *pass) waitsForRoom(r *route, at *time.Time, opening *claim, gathering bool) contract.Reason {
+func (p *pass) waitsForRoom(r *route) contract.Reason {
 	var reading roomReading
 	c, limit := p.readStartRoom(r, &reading)
 	detail, evidence := p.explainRoom(r, c, limit, reading)
 	if r.est.CheckoutHost && (limit == roomRAM || limit == roomPriorRAM || limit == roomGrowth) {
 		detail += "; RAM estimate uses earlier versions of the same command"
 	}
-	if opening != nil {
-		detail += roomForecast(opening)
-		if limit != roomClaim && len(r.m.claims) > 0 {
-			if holder, blocked := p.forecastBlocker(opening); blocked {
-				detail += "; higher-ranked work has reserved this opening"
-				if holder != nil {
-					detail += " for job " + holder.v.ID
-				}
-				at = nil
-			}
-		}
-	}
 	code := contract.ReasonWaitingForRoom
-	if limit == roomClaim && at != nil {
+	if limit == roomClaim {
 		code = contract.ReasonBehindHigher
 	}
-	by := p.now
-	if at != nil {
-		by = *at
-	}
-	x := p.reason(code, r.m.v.ID, &by, detail)
-	if !gathering && code == contract.ReasonWaitingForRoom {
-		x.Next = "wait for the queue to check for room again"
-	}
-	if at == nil {
-		x.By = nil
-	}
+	x := p.reason(code, r.m.v.ID, nil, detail)
+	x.Next = roomRecheck
 	x.Wait = evidence
 	if limit == roomPriorRAM {
 		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
@@ -118,6 +99,32 @@ func (p *pass) waitsForRoom(r *route, at *time.Time, opening *claim, gathering b
 		x.Next = r.m.pools["ram"].Advice
 	}
 	return x
+}
+
+func capacityWait(why contract.Reason) bool {
+	return why.Code == contract.ReasonWaitingForRoom || why.Code == contract.ReasonBehindHigher
+}
+
+// nameReservation reports a fact about this machine without forecasting
+// when the waiting job will start.
+func nameReservation(why contract.Reason, m *machine) contract.Reason {
+	if len(m.claims) > 0 {
+		next := slices.MinFunc(m.claims, func(a, b *claim) int {
+			return cmp.Or(a.at.Compare(b.at), strings.Compare(a.j.v.ID, b.j.v.ID))
+		})
+		why.Detail += "; job " + next.j.v.ID + " has the next reserved opening here"
+	}
+	return why
+}
+
+func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason {
+	at := later(opening.at, p.soon(opening.r.m))
+	why.By = &at
+	if why.Code == contract.ReasonWaitingForRoom && why.Next == roomRecheck {
+		why.Next = says[why.Code][1]
+	}
+	why.Detail += roomForecast(opening)
+	return why
 }
 
 // Reading room can temporarily charge a speculative start while checking
@@ -213,7 +220,7 @@ func (p *pass) explainRoom(r *route, c choice, limit roomLimit, reading roomRead
 		detail = fmt.Sprintf("needs %s of %s memory: %s has %s available", gib(r.card), platform, id, gib(max(0, m.freeFor(r, id, nil)))) + m.poolHolders(id)
 		kind = "device_ram"
 	case roomCardSet:
-		detail = fmt.Sprintf("there is room on %d %s devices, but this job needs a verified compatible set; qualify it on these devices", r.width, platform)
+		detail = fmt.Sprintf("there is room on %d %s devices, but no available set passed its checks; investigate any output difference before qualifying these devices", r.width, platform)
 		kind = "device_set"
 	case roomCardExclusive:
 		if r.whole {
@@ -244,54 +251,15 @@ func (p *pass) explainRoom(r *route, c choice, limit roomLimit, reading roomRead
 		detail, kind = "another job is checking whether setup works again", "setup_retry"
 	case roomClaim:
 		detail, kind = "room is reserved for higher-ranked work", "higher_rank_reservation"
-		if h := c.blockedBy; h != nil && p.startsWithoutClaim(r, h.j) {
+		if h := c.blockedBy; h != nil {
 			waiting, holder := r.j.v, h.j.v
 			if waiting.Replica && holder.Replica && waiting.Group != "" && waiting.Group == holder.Group {
-				detail, kind = "the room is reserved for this set's own replica", "replica_reservation"
-			} else {
-				detail = "the room is promised to job " + holder.ID
+				detail, kind = "a replica in this set holds a reservation", "replica_reservation"
 			}
 		}
 	}
 	evidence.Kind = kind
 	return detail, evidence
-}
-
-func (p *pass) startsWithoutClaim(r *route, j *job) bool {
-	m := r.m
-	claims := m.claims
-	m.claims = slices.DeleteFunc(slices.Clone(claims), func(c *claim) bool { return c.j == j })
-	defer func() { m.claims = claims }()
-	_, limit := p.readStartRoom(r, nil)
-	return limit == roomFits
-}
-
-// forecastBlocker names a reservation only if it changes the outcome at the
-// proposed opening. The current shortage is still the first wait reason.
-func (p *pass) forecastBlocker(opening *claim) (holder *job, blocked bool) {
-	r, m := opening.r, opening.r.m
-	asOf, idle, claims := m.asOf, m.idle, m.claims
-	defer func() { m.asOf, m.idle, m.claims = asOf, idle, claims }()
-	leaves := by(opening.at)
-	out := func(h *hold) bool { return leaves(h) || h.owes(r.j) }
-	m.asOf = opening.at
-	c, limit := p.claimedRoom(r, out, opening.at, false, nil)
-	if limit != roomClaim {
-		return nil, false
-	}
-	if c.blockedBy == nil || c.blockedBy.j == r.j {
-		return nil, true
-	}
-	j := c.blockedBy.j
-	if len(claims) == 1 {
-		return j, true // physical room already passed; this was the only reservation
-	}
-	m.claims = slices.DeleteFunc(slices.Clone(claims), func(c *claim) bool { return c.j == j })
-	m.asOf, m.idle = opening.at, idle
-	if _, limit := p.claimedRoom(r, out, opening.at, false, nil); limit == roomFits {
-		return j, true
-	}
-	return nil, true
 }
 
 // poolHolders names tracked charges in the pool that failed the room check.

@@ -149,7 +149,7 @@ func (r Reason) Validate() error {
 		return fmt.Errorf("reason %q is owned by %s, not %s", r.Code, owner, r.Owner)
 	case r.Clears == "":
 		return fmt.Errorf("reason %q has no clearing condition", r.Code)
-	case r.Owner == OwnerMycelium && r.By == nil && r.Code != ReasonWaitingForRoom:
+	case r.Owner == OwnerMycelium && r.By == nil && r.Code != ReasonWaitingForRoom && r.Code != ReasonBehindHigher:
 		return fmt.Errorf("mycelium reason %q has no by time", r.Code)
 	case r.Owner != OwnerMycelium && r.Next == "":
 		return fmt.Errorf("reason %q owned by %s names no next action", r.Code, r.Owner)
