@@ -578,7 +578,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			// free: another build of it works in a folder of its own.
 			done := c.leaveBehind(stage)
 			free := func() {}
-			if mounted == nil {
+			if mounted == nil || runtime.GOOS == "darwin" {
 				free, release = release, free // it may still write what it was granted
 			}
 			pending.cleanup = func(ctx context.Context) error {
@@ -593,9 +593,20 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			if mounted == nil {
 				return
 			}
-			// A stalled volume holds this no longer than its abort takes.
 			if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
 				log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
+			}
+			if runtime.GOOS == "darwin" && hold != nil {
+				// Keep the backing file's allowance even if sealing failed.
+				// A stopped installer won't need a publication copy.
+				written, err := allocatedBytes(backing)
+				if err != nil {
+					written = mounted.written
+				}
+				files.KeepStagingHold(hold, staging, written)
+				if err := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600); err != nil {
+					log.Printf("worker: isolated environment %s: could not save its staging budget: %.1024q", short(r.Key), err.Error())
+				}
 			}
 			return // unfinished: its installer may be waiting on the volume
 		}
@@ -605,7 +616,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			release = func() {}
 			c.clearBuildStageLater(context.WithoutCancel(ctx), stage, func(ctx context.Context) error {
 				return removeBuildStage(ctx, stage)
-			}, free)
+			}, func() {
+				files.KeepStagingHold(hold, 0, 0) // a failed rename never became a cache entry
+				free()
+			})
 			return
 		}
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {

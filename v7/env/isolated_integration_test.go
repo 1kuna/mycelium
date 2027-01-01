@@ -501,7 +501,12 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	runner := stalledBuildRunner{done: make(chan contract.Exit, 1), stopErr: errors.New("stop failed")}
-	c := newCacheAt(t.TempDir(), nil, runner, nil)
+	const lent = 4 * probeBytes
+	var sweep contract.Sweeper
+	if goruntime.GOOS == "darwin" {
+		sweep = files.NewSweeper(lent)
+	}
+	c := newCacheAt(isolatedBuildTestDir(t), sweep, runner, nil)
 	c.fixedStaging = 96 << 20
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
@@ -543,6 +548,9 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 		t.Error("a new build would share the folder of an installer that has not exited")
 	}
 	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
+	if sweep != nil {
+		assertBuildRoom(t, sweep, c.root, lent-c.fixedStaging)
+	}
 	runner.done <- contract.Exit{Signaled: true}
 	select {
 	case <-pending.Exited:
@@ -554,6 +562,9 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 	}
 	if c.buildStage(r.Key) != stage {
 		t.Fatal("the folder is still held after cleanup")
+	}
+	if sweep != nil {
+		assertBuildRoom(t, sweep, c.root, lent)
 	}
 	if goruntime.GOOS != "linux" {
 		return
@@ -1127,6 +1138,23 @@ func isolatedBuildTestDir(t *testing.T) string {
 		}
 	})
 	return dir
+}
+
+func assertBuildRoom(t *testing.T, sweep contract.Sweeper, root string, want uint64) {
+	t.Helper()
+	write := contract.DiskWrite{Path: filepath.Join(root, "competing-write"), Bytes: want + 1, NoEvict: true}
+	if hold, err := sweep.Reserve(t.Context(), write); !errors.Is(err, files.ErrNoRoom) {
+		if hold != nil {
+			hold.Release()
+		}
+		t.Fatalf("%d bytes should exceed the remaining room: %v", write.Bytes, err)
+	}
+	write.Bytes = want
+	hold, err := sweep.Reserve(t.Context(), write)
+	if err != nil {
+		t.Fatalf("remaining room should be %d bytes, got %d: %v", want, files.ReservationRoom(err, 0), err)
+	}
+	hold.Release()
 }
 
 func waitForTestBuildCleanup(t *testing.T, c *Cache) {
