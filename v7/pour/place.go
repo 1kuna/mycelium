@@ -898,11 +898,6 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 func (p *pass) leavers(j *job, r *route) []leave {
 	var out []leave
 	for _, h := range r.m.holds {
-		if r.waitsForBatch(h) && slices.ContainsFunc(r.cards, func(c *card) bool {
-			return c.d.Unified && slices.Contains(h.devs, c.d.ID)
-		}) {
-			continue // wait for batch neighbours to finish
-		}
 		if l, ok := p.canLeave(j, h); ok {
 			out = append(out, l)
 		}

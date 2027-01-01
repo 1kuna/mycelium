@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -138,4 +139,102 @@ func TestLostGPUOverRAMWaitsForBatchBesideService(t *testing.T) {
 			t.Fatalf("ordinary CPU work should fit beside the retry: %+v, %v", mixed.Starts, mixed.Reasons)
 		}
 	}
+}
+
+func TestLostGPUOverRAMKeepsNormalDisplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, class, priority string
+		earnStop              bool
+	}{
+		{"production", "production", "normal", true},
+		{"time-limited interactive", "interactive", "normal", true},
+		{"urgent", "experiment", "urgent", true},
+		{"equal rank", "experiment", "low", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("worker", 12, 117, "linux", gpu("card", "cuda", 121))
+			m.Inventory.Devices[0].Unified = true
+			m.Inventory.Kind.MemoryLayout = "unified"
+			holder := onGPU(work("holder", time.Hour, 1, 29, "linux"), "cuda", 0)
+			holder.v.Priority, holder.v.Preemptible, holder.v.LostOverRAM = "low", true, true
+			holder.v.Variants[0].FirstRunHost = holder.ram
+			holder.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: holder.v.ID, Attempt: 1}, Machine: m.ID, Devices: []string{"card"},
+				Class: holder.v.Class, Cores: 1, Expected: map[string]uint64{"ram": holder.ram}, StartedAt: t0.Add(-time.Second),
+			}
+			want := onGPU(work("incoming", time.Minute, 1, 100, "linux"), "cuda", 0)
+			want.v.Class, want.v.Priority, want.v.WallTime = tc.class, tc.priority, time.Minute
+			if !tc.earnStop {
+				want.ram = 29 * gb // the only conflict is sharing the marked job's card
+			}
+			want.v.Variants[0].FirstRunHost = want.ram
+			w := newWorld(m)
+			w.submit(holder, want)
+			w.seen[w.key(holder, 0, m.ID)] = contract.Estimate{Duration: time.Hour, Spread: time.Second, PeakHost: holder.ram, HostSource: contract.MemoryLearned, Success: 1}
+			p := planner{}
+			plan := p.Plan(w.snapshot())
+			if len(plan.Starts) != 0 || (len(plan.Stops) == 1 && plan.Stops[0].Ref == holder.on.Ref) != tc.earnStop {
+				t.Fatalf("starts %+v, stops %+v, reason %+v", plan.Starts, plan.Stops, plan.Reasons[want.v.ID])
+			}
+			if tc.earnStop {
+				w.obey(plan)
+				if got := p.Plan(w.snapshot()); len(got.Starts) != 0 {
+					t.Fatalf("started while displaced worker still held the card: %+v", got.Starts)
+				}
+			}
+			holding := w.snapshot()
+			holder.on, holder.ended = nil, true
+			open := w.snapshot()
+			got := p.Plan(open)
+			if len(got.Starts) != 1 || got.Starts[0].Job != want.v.ID {
+				t.Fatalf("after departure: starts %+v, reasons %v", got.Starts, got.Reasons)
+			}
+			if why, _ := p.Delivery(t0, contract.Policy{}, holding.Machines[0], holding.Jobs).Check(got.Starts[0]); why == "" {
+				t.Fatal("delivery accepted before departure")
+			}
+			if why, _ := p.Delivery(t0, contract.Policy{}, open.Machines[0], open.Jobs).Check(got.Starts[0]); why != "" {
+				t.Fatalf("delivery refused after departure: %s", why)
+			}
+		})
+	}
+}
+
+func TestLostGPUOverRAMKeepsItsTurnThroughBatchArrivals(t *testing.T) {
+	card := gpu("card", "cuda", 121)
+	card.Unified = true
+	m := box("worker", 12, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	w := newWorld(m)
+	batch := func(id string, run time.Duration) *truth {
+		j := onGPU(work(id, run, 1, 29, "linux"), "cuda", 0)
+		j.v.Variants[0].FirstRunHost = j.ram
+		w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: run, Spread: time.Second, PeakHost: j.ram, HostSource: contract.MemoryLearned, Success: 1}
+		return j
+	}
+	holder := batch("holder", 15*time.Second)
+	w.submit(holder)
+	w.step(t, time.Second)
+	if holder.on == nil {
+		t.Fatal("missing original batch start")
+	}
+	retry := batch("retry", time.Minute)
+	retry.v.LostOverRAM, retry.v.CutOff = true, true
+	w.submit(retry)
+	if plan := w.step(t, time.Second); plan.Openings[retry.v.ID] == nil {
+		t.Fatalf("the retry did not keep an opening: %+v", plan.Reasons[retry.v.ID])
+	}
+	for tick := range 20 {
+		w.submit(batch(fmt.Sprintf("arriving-%02d", tick), time.Minute))
+		plan := w.step(t, time.Second)
+		if len(plan.Stops) != 0 {
+			t.Fatalf("equal rank displaced a job: %+v", plan.Stops)
+		}
+		if retry.on != nil {
+			if !holder.ended || len(plan.Starts) != 1 || plan.Starts[0].Job != retry.v.ID {
+				t.Fatalf("retry started without its own turn: holder done %t, starts %+v", holder.ended, plan.Starts)
+			}
+			return
+		}
+	}
+	t.Fatalf("arriving batch jobs kept the retry from its turn: holder done %t, opening %+v", holder.ended, retry.v.Opening)
 }
