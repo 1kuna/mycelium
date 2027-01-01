@@ -172,6 +172,53 @@ func TestSlowBlobMissDoesNotDelayStalledUploadRecovery(t *testing.T) {
 	})
 }
 
+func TestUploadWaitsForEachStorageDecision(t *testing.T) {
+	data := []byte("new file")
+	ref := refOf(data)
+	path := filepath.Join(t.TempDir(), "file")
+	writeFile(t, path, data)
+	synctest.Test(t, func(t *testing.T) {
+		var requested []string
+		hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+			requested = append(requested, r.Method+" "+r.URL.Path)
+			res := &http.Response{Body: http.NoBody, Header: make(http.Header)}
+			switch {
+			case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, blobsPath):
+				res.StatusCode = http.StatusNotFound
+			case r.Method == http.MethodPost:
+				res.StatusCode = http.StatusCreated // older queues omit the offset
+			case r.Method == http.MethodHead:
+				res.StatusCode = http.StatusOK
+				res.Header.Set("Upload-Offset", "0")
+				res.Header.Set("Upload-Length", strconv.FormatInt(ref.SizeBytes, 10))
+			case r.Method == http.MethodPatch:
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return nil, err
+				}
+				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				res.StatusCode = http.StatusNoContent
+				res.Header.Set(verifiedHead, ref.SHA256)
+			default:
+				return nil, errors.New("unexpected method")
+			}
+			select {
+			case <-time.After(3 * time.Second):
+				return res, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+		want := []string{"HEAD " + blobsPath + ref.SHA256, "POST " + uploadsPath,
+			"HEAD " + uploadsPath + ref.SHA256, "PATCH " + uploadsPath + ref.SHA256}
+		if got != ref || err != nil || !slices.Equal(requested, want) {
+			t.Fatalf("got %v, %v with requests %v", got, err, requested)
+		}
+	})
+}
+
 func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
 	q := newQueueSide(t, OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
 		var reused []contract.FileRef
