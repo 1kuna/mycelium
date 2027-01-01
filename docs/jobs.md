@@ -121,11 +121,8 @@ needs:
 Read `MYCE_GPU_COUNT` in the command and use that many visible cards.
 Plan for an even partition, including memory duplicated per card. A job
 without sharding support still runs on a single card or unified GPU if
-its memory fits. On unified CUDA hosts, an ordinary job already seen over its
-combined booking can fail when available RAM reaches the host reserve, even
-while the driver is busy. The result reports the last measured use and the
-booking. Lower memory use or resubmit with enough combined host and device
-memory. XPU attempts receive SIGTERM.
+its memory fits. Memory stops require free RAM at or below the host
+reserve. XPU attempts receive SIGTERM.
 
 
 ### Advanced settings

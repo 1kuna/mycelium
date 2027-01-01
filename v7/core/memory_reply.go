@@ -98,7 +98,7 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 		switch {
 		case a.Cause.Operation == "stop":
 			kind = contract.StopCause(a.Cause.Code)
-		case a.Cause.Code == contract.CauseMemoryOverExpected || a.Cause.Code == contract.CauseUnifiedMemoryOverBooking || a.Cause.Code == "memory_killed":
+		case a.Cause.Code == contract.CauseMemoryOverExpected || a.Cause.Code == "memory_killed":
 			kind = contract.StopMemory
 		case a.Cause.Code == "wall_time_exceeded":
 			kind = "wall_time"

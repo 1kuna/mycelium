@@ -354,9 +354,9 @@ func (c *Cause) LaunchFaultCode() string {
 // peak (memory v2 R4). The job moves and retries at the raised E (R5).
 const CauseMemoryOverExpected = "memory_over_expected"
 
-// CauseUnifiedMemoryOverBooking is a stop of a CUDA job already observed over
-// its grant, while the separate host RAM check shows a shortage.
-const CauseUnifiedMemoryOverBooking = "unified_memory_over_booking"
+// CodeMemoryUnattributed identifies a planned stop during RAM pressure
+// without a measured overage for the selected attempt.
+const CodeMemoryUnattributed = "memory_unattributed"
 
 const CauseRAMProbeUnavailable = "ram_probe_unavailable"
 

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -81,6 +82,17 @@ func hostMemory() (contract.Pool, error) {
 	// to reclaim. Keep both readings from the same /proc snapshot.
 	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
 		ReclaimableBytes: avail - min(avail, m["MemFree"])}
+	// MemAvailable already discounts reclaimable file cache. Account for
+	// ordinary growth separately when the CUDA driver cannot explain a loss.
+	anon, a := m["AnonPages"]
+	shmem, b := m["Shmem"]
+	slab, c := m["SUnreclaim"]
+	tables, d := m["PageTables"]
+	stack, e := m["KernelStack"]
+	if a && b && c && d && e {
+		accounted := contract.AddBytes(contract.AddBytes(anon, shmem), contract.AddBytes(slab, contract.AddBytes(tables, stack)))
+		pool.HostAccounted = &accounted
+	}
 	if mayDrop() {
 		if clean, ok := cleanCache(m); ok {
 			pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(clean, time.Now()))
@@ -89,20 +101,6 @@ func hostMemory() (contract.Pool, error) {
 		pool.CacheAdvice = contract.CacheNeedsPermission
 	}
 	return pool, nil
-}
-
-// UnifiedRAM reads only procfs, independently of the driver's per-process
-// readings. Use the same available-memory counter as the general RAM guard.
-func (p *local) UnifiedRAM() (contract.Pool, error) {
-	info, err := meminfo()
-	if err != nil {
-		return contract.Pool{}, err
-	}
-	avail, ok := info["MemAvailable"]
-	if !ok {
-		return contract.Pool{}, errors.New("probe: /proc/meminfo has no MemAvailable")
-	}
-	return contract.Pool{Name: "ram", FreeBytes: avail, ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30))}, nil
 }
 
 func readCPU() (uint64, uint64, error) {
@@ -309,6 +307,52 @@ func normalizePCI(s string) string {
 		s = dom[len(dom)-4:] + ":" + rest
 	}
 	return s
+}
+
+// A slow driver must never hold up fresh host and process measurements.
+type memoryDevices struct {
+	mu      sync.Mutex
+	pending bool
+	last    memoryDevicesSample
+}
+
+type memoryDevicesSample struct {
+	at   time.Time
+	cuda runtime.CUDASnapshot
+	free map[string]uint64
+}
+
+func (p *local) memoryReadings(ctx context.Context, devs []contract.Device, attempts []contract.Process) ([]contract.AttemptReading, map[string]uint64, time.Time) {
+	if !slices.ContainsFunc(devs, contract.Device.UnifiedCUDA) {
+		readings := runtime.Readings(ctx, attempts)
+		free, err := deviceFree(ctx, devs)
+		if err != nil {
+			p.emit(contract.SignalInventory)
+		}
+		return readings, free, time.Time{}
+	}
+	d := &p.devices
+	d.mu.Lock()
+	last := d.last
+	if !d.pending {
+		d.pending = true
+		go func() {
+			at := time.Now()
+			cuda := runtime.ObserveCUDA(ctx, attempts)
+			free, err := deviceFree(ctx, devs)
+			if err != nil {
+				p.emit(contract.SignalInventory)
+			}
+			d.mu.Lock()
+			d.last, d.pending = memoryDevicesSample{at: at, cuda: cuda, free: free}, false
+			d.mu.Unlock()
+		}()
+	}
+	d.mu.Unlock()
+	if time.Since(last.at) > contract.DeviceMemoryFreshFor {
+		last = memoryDevicesSample{}
+	}
+	return last.cuda.HostReadings(attempts), last.free, last.at
 }
 
 func deviceFree(ctx context.Context, devs []contract.Device) (map[string]uint64, error) {

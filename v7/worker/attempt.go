@@ -90,6 +90,7 @@ type attempt struct {
 	coresAt, cpuAt  time.Time
 	cpu             float64
 	reading         contract.AttemptReading
+	deviceMemoryAt  time.Time // last paired CUDA memory observation
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
 	saveAdvancedAt  time.Time
@@ -1500,11 +1501,7 @@ func (w *worker) sharedCUDA(a *attempt) bool {
 }
 
 func (w *worker) sharedCUDALocked(a *attempt) bool {
-	return !a.launch.WholeDevices && w.usesUnifiedCUDALocked(a)
-}
-
-func (w *worker) usesUnifiedCUDALocked(a *attempt) bool {
-	return slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})
 }
@@ -1895,6 +1892,14 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.Outcome, stop.Cause
+		if stop.Cause != nil && stop.Cause.Code == contract.CauseMemoryOverExpected && stop.Memory != nil {
+			if bytes := stop.Memory.Pools["ram"].FootprintBytes; bytes != nil && *bytes > res.Peaks["ram"].Bytes {
+				if res.Peaks == nil {
+					res.Peaks = make(map[string]contract.PoolPeak, 1)
+				}
+				res.Peaks["ram"] = contract.PoolPeak{Bytes: *bytes, Expected: a.launch.Expected["ram"], OverE: true}
+			}
+		}
 		res.StopKind, res.MemoryAtStop = stop.Kind, stop.Memory
 		if stop.Kind == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()

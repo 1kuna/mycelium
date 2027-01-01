@@ -606,95 +606,6 @@ func TestSmallJobsStayWhereTheyCannotHelp(t *testing.T) {
 
 type failedMemory struct{ contract.Prober }
 
-type blockedCUDAReading struct {
-	*fakeProber
-	ram contract.Pool
-}
-
-func (p *blockedCUDAReading) UnifiedRAM() (contract.Pool, error) {
-	return p.ram, nil
-}
-
-func (*blockedCUDAReading) Memory(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
-	<-ctx.Done()
-	return contract.Sample{}, ctx.Err()
-}
-
-func TestUnifiedCUDAOverageDuringBlockedDriverReading(t *testing.T) {
-	// Values are available and immediately free GiB as the load progresses.
-	grab := [][2]uint64{{115, 100}, {38, 22}, {26, 22}, {3, 1}}
-	for _, tc := range []struct {
-		name, class string
-		source      contract.MemorySource
-		trace       [][2]uint64
-		resident    bool
-		stops       bool
-	}{
-		{name: "sudden grab", source: contract.MemoryDeclared, trace: grab, stops: true},
-		{name: "fills file cache", source: contract.MemoryDeclared, trace: [][2]uint64{{64, 9}, {64, 3}, {64, 2}}},
-		{name: "fast model levels off", source: contract.MemoryLearned, trace: [][2]uint64{{54, 52}, {22, 20}, {8, 7}, {8, 7}}},
-		{name: "production", class: "production", source: contract.MemoryDeclared, trace: grab},
-		{name: "interactive", class: "interactive", source: contract.MemoryDeclared, trace: grab},
-		{name: "resident", source: contract.MemoryDeclared, trace: grab, resident: true},
-		{name: "guessed", source: contract.MemoryGuess, trace: grab},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r := newRoomCase(t, []uint64{89 << 10, 12 << 10}, func(_ int, l *contract.Launch) {
-					l.Expected["ram"] = 29 * memoryGiB
-					l.RAMSource = tc.source
-					l.Env = map[string]string{"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.60"}
-				})
-				defer r.h.stop()
-				if got := r.h.runner.spec(1).Env["XLA_PYTHON_CLIENT_MEM_FRACTION"]; got != "0.60" {
-					t.Fatalf("command got memory fraction %q, want 0.60", got)
-				}
-				r.read(contract.MemoryPeriod)
-				synctest.Wait()
-				r.want("no pressure yet")
-				prober := &blockedCUDAReading{fakeProber: r.h.prober}
-				prober.hostGate = make(chan struct{}) // finish the initial memory read, then hold the full sample
-				select {
-				case <-r.h.w.sampleWake:
-				default:
-				}
-				r.h.w.cfg.Prober = prober
-				r.h.w.mu.Lock()
-				r.h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
-				for i := range r.uses {
-					r.h.w.attempts[roomRef(i)].launch.Devices = []string{"cuda:0"}
-				}
-				over := r.h.w.attempts[roomRef(0)]
-				if tc.class != "" {
-					over.launch.Class = tc.class
-				}
-				if tc.resident {
-					over.launch.Pipeline = &contract.PipelineLaunch{}
-				}
-				r.h.w.mu.Unlock()
-				go r.h.w.sampleLoop(r.h.ctx)
-				synctest.Wait()
-				for i, sample := range tc.trace {
-					prober.ram = contract.Pool{Name: "ram", FreeBytes: sample[0] * memoryGiB,
-						ReclaimableBytes: (sample[0] - sample[1]) * memoryGiB, ReserveBytes: 4 * memoryGiB}
-					r.h.clock.Advance(contract.MemoryPeriod)
-					synctest.Wait()
-					if tc.stops && i == len(tc.trace)-1 {
-						r.want("at the reserve with driver blocked", 0)
-						result, ok := r.h.api.result()
-						if !ok || result.Cause == nil || result.Cause.Code != contract.CauseUnifiedMemoryOverBooking ||
-							!strings.Contains(result.Cause.Reason, "89.00 GiB of a 29.00 GiB booking") {
-							t.Fatalf("overage result: %+v", result.Cause)
-						}
-					} else {
-						r.want("observe the trace without a stop")
-					}
-				}
-			})
-		})
-	}
-}
-
 func (failedMemory) Memory(context.Context, []contract.Process) (contract.Sample, error) {
 	return contract.Sample{}, errors.New("no reading")
 }
@@ -800,5 +711,145 @@ func TestMissingRAMAtCheckin(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// The driver stops reporting before any process has been measured above its
+// grant. The host-only reserve check still makes room in the usual order.
+func TestUnifiedGrabWithSilentDriver(t *testing.T) {
+	for _, scenario := range []string{"grab", "cpu already leaving", "old peak", "file cache", "host growth", "measured overage"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := makeHarness(t)
+			w, err := newWorker(h.config())
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			add := func(id, class, priority string, cuda bool, grant uint64) *attempt {
+				ref := contract.AttemptRef{Job: id, Attempt: 1}
+				dirs := contract.AttemptDirs{Root: t.TempDir()}
+				at := h.clock.Now()
+				a := &attempt{ref: ref, dirs: dirs, phase: contract.PhaseRunning, mainAt: &at, priority: priority,
+					launch: *start(ref).Launch, proc: newProc(ref, dirs, h.ev)}
+				a.launch.Class, a.launch.Expected["ram"] = class, grant*memoryGiB
+				if cuda {
+					a.launch.Devices = []string{"cuda:0"}
+					a.launch.Variant.Target.Platform = "cuda"
+				}
+				w.attempts[ref] = a
+				return a
+			}
+			first := add("first", "experiment", "low", true, 29)
+			second := add("second", "experiment", "normal", true, 29)
+			cpu := add("cpu", "experiment", "normal", false, 8)
+			service := add("service", "interactive", "low", true, 8)
+			w.sample.At = h.clock.Now()
+			base := w.sample.At
+
+			step := func(free, accounted, initialFoot, host uint64, silent bool) {
+				t.Helper()
+				now := h.clock.Now()
+				s := contract.Sample{At: now, DeviceAt: now,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, ReserveBytes: 4 * memoryGiB,
+						FreeBytes: free * memoryGiB, HostAccounted: new(accounted * memoryGiB)}}}
+				if scenario == "file cache" {
+					s.Pools[0].ReclaimableBytes = 110 * memoryGiB
+				}
+				for _, a := range []*attempt{first, second, cpu, service} {
+					r := ramReading(a.ref, initialFoot*memoryGiB)
+					r.HostRAM = new(host * memoryGiB)
+					if a == cpu {
+						r = ramReading(cpu.ref, 4*memoryGiB)
+						r.HostRAM = new(uint64(4 * memoryGiB))
+					} else if silent {
+						// Deliberately pass the old device result so this also
+						// tests rejecting a late snapshot before using its bytes.
+						s.DeviceAt = base
+					}
+					s.Attempts = append(s.Attempts, r)
+				}
+				w.mu.Lock()
+				w.applyLocked(s, 0)
+				w.mu.Unlock()
+			}
+			if scenario == "old peak" {
+				first.launch.Expected["ram"] = 12 * memoryGiB
+				step(9, 3, 18, 1, false)
+				h.clock.Advance(5 * time.Second)
+				step(3, 9, 18, 4, true)
+			} else {
+				step(115, 3, 2, 1, false)
+				for _, avail := range []uint64{38, 26, 3} {
+					h.clock.Advance(5 * time.Second)
+					switch scenario {
+					case "cpu already leaving":
+						cpu.stop = &stopReq{cause: contract.StopLeave, at: h.clock.Now()}
+					case "file cache":
+						avail = 115
+					}
+					accounted := uint64(6)
+					if scenario == "host growth" {
+						accounted = 118 - avail
+					}
+					if scenario == "measured overage" {
+						step(avail, accounted, 42, 4, false)
+					} else {
+						step(avail, accounted, 2, 4, true)
+					}
+					if avail > 4 && first.stop != nil {
+						t.Fatalf("stopped above the reserve at %d GiB", avail)
+					}
+				}
+			}
+			switch scenario {
+			case "grab":
+				if first.stop == nil {
+					t.Fatal("host reserve was breached with unexplained CUDA growth and nothing made room")
+				}
+				recovered, ok := stopBefore(first.dirs)
+				outcome, cause := recovered.outcome(map[string]contract.PoolPeak{"ram": {Bytes: 52 * memoryGiB, OverE: true}})
+				if !ok || outcome != contract.OutcomePlanned || cause.Code != string(contract.StopMemory) {
+					t.Fatalf("group stop blamed the job after recovery: %v, %+v", outcome, cause)
+				}
+			case "measured overage":
+				if first.stop == nil {
+					t.Fatal("fresh overage did not make room")
+				}
+				outcome, cause := first.stop.outcome(nil)
+				if outcome != contract.OutcomeJobFault || !strings.Contains(cause.Reason, "42.00 GiB over its expected 29.00 GiB") {
+					t.Fatalf("measured stop lacked a diagnostic: %v, %+v", outcome, cause)
+				}
+			default:
+				if first.stop != nil {
+					t.Fatalf("job stopped without a shortage it could explain: %+v", first.stop)
+				}
+			}
+			if second.stop != nil || service.stop != nil {
+				t.Fatalf("stopped a neighbor: second=%+v service=%+v", second.stop, service.stop)
+			}
+		})
+	}
+}
+
+func TestUnifiedCUDAHonorsExplicitFrameworkFraction(t *testing.T) {
+	h := makeHarness(t)
+	inv, err := h.prober.Inventory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv.Kind.Platforms = append(inv.Kind.Platforms, "cuda")
+	inv.Kind.MemoryLayout = "unified"
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true, MemoryBytes: 64 * memoryGiB}}
+	h.prober.inv = &inv
+	h.boot()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Target.Platform, l.Variant.Cards = "cuda", 1
+		l.Devices = []string{"cuda:0"}
+		l.Env = map[string]string{"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.60"}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if got := h.runner.spec(0).Env["XLA_PYTHON_CLIENT_MEM_FRACTION"]; got != "0.60" {
+		t.Fatalf("explicit framework memory fraction changed to %q", got)
 	}
 }

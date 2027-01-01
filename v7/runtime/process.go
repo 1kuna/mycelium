@@ -339,7 +339,7 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	if p.plan.readsCUDAProcesses() {
 		cuda = readComputeMemory(context.Background())
 	}
-	return p.reading(cuda)
+	return p.reading(cuda, false)
 }
 
 // Readings shares one device query across the real processes in a sample.
@@ -351,12 +351,17 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 			break
 		}
 	}
+	return readings(attempts, func(p *process) (computeMemory, bool) { return cuda, false })
+}
+
+func readings(attempts []contract.Process, device func(*process) (computeMemory, bool)) []contract.AttemptReading {
 	var readings []contract.AttemptReading
 	for _, attempt := range attempts {
 		var r contract.AttemptReading
 		var err error
 		if p, ok := attempt.(*process); ok {
-			r, err = p.reading(cuda)
+			cuda, pending := device(p)
+			r, err = p.reading(cuda, pending)
 		} else {
 			r, err = attempt.Reading()
 		}
@@ -379,7 +384,7 @@ type deviceUsage struct {
 	metered bool
 }
 
-func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
+func (p *process) reading(cuda computeMemory, pending bool) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
 	members := p.g.members
 	if g, ok := p.g.(*sessionGroup); ok && !p.plan.hasDevice("xpu") {
@@ -402,7 +407,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	foot := map[string]uint64{"ram": use.ram}
 	var dev, extra deviceUsage
 	var derr error
-	if perr == nil {
+	if perr == nil && !pending {
 		dev, derr = p.host.devices(p.plan, pids, cuda)
 		if derr == nil && len(pids) > own {
 			extra, derr = p.host.devices(p.plan, pids[own:], cuda)
@@ -432,6 +437,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use.waited = p.waited
 	complete := err == nil && perr == nil && derr == nil && !incomplete
 	p.clean = p.clean && complete
+	complete = complete && !pending
 	high := map[string]uint64{}
 	if complete {
 		for k, v := range foot {
@@ -440,7 +446,12 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		}
 	}
 	r := contract.AttemptReading{Containers: containers, ContainerUse: held, Incomplete: incomplete, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
-		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
+		DeviceMissing: pending, DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
+	if err == nil && !incomplete {
+		host := baseRAM // owned process memory, excluding persistent containers
+		r.HostRAM = &host
+	}
+	r.Incomplete = r.Incomplete || pending
 	if err == nil {
 		err = perr
 	}

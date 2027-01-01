@@ -2,12 +2,15 @@ package contract
 
 import "time"
 
+// DeviceMemoryFreshFor bounds the difference between an asynchronous device
+// reading and the host sample it is paired with.
+const DeviceMemoryFreshFor = 5 * MemoryPeriod
+
 // MemoryStopReading holds the sample behind a stop. At is the sample time,
 // which may precede the stop order. Pool names follow the grant.
 type MemoryStopReading struct {
-	At               time.Time           `json:"sample_at"`
-	Pools            map[string]StopPool `json:"pools"`
-	UnifiedEmergency bool                `json:"unified_emergency,omitempty"` // host-only check; CUDA footprint came from an earlier reading
+	At    time.Time           `json:"sample_at"`
+	Pools map[string]StopPool `json:"pools"`
 }
 
 type StopPool struct {

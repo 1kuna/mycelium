@@ -74,6 +74,11 @@ platform family.
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
+If a worker loses contact after reporting a peak above the grant, the next
+attempt uses at least the measured bytes for that exact recipe and memory
+layout, up to the largest compatible machine's capacity after reserve.
+A clean accepted run replaces that temporary floor with measured history.
+
 Checkout history gives ordinary CPU work a starting guess and follows the
 same admission safeguards as the RAM family median. It matches the project,
 invocation, inputs and execution family. A proven memory stop raises that
@@ -147,7 +152,11 @@ what to change.
 The worker does, on its own reading and without asking the queue. It acts once
 RAM is at the reserve and one of these is true: a job uses more than it counts
 for, the OS reports trouble, or what is left would be gone before a stop could
-help. Then, in this order:
+help. On Linux hosts with unified CUDA, free RAM and process memory still
+arrive if the driver stalls. If a recent complete sample shows that
+unexplained RAM loss exceeds what the unread CUDA attempts booked plus the
+current shortage, the worker may move one ordinary CUDA attempt for room.
+Only a measured overage is reported as the job's fault. Then, in this order:
 
 1. Environment builds give back what they hold.
 2. The least important jobs go, only as many as make up for the shortage. Among
@@ -181,20 +190,6 @@ says so, and what its owner can do. Clearly more room than it has tried there
 ends the wait and starts the count again. So does a run there that ends in any
 other way, unless it was stopped for more important work. Production and
 interactive work are not counted. Work with a deadline is, like any other.
-
-On Linux with unified CUDA, the worker also samples host RAM independently
-of the CUDA driver. At the reserve, it can stop an ordinary CUDA attempt last
-seen over its declared or exact learned booking. It fails that attempt with
-the observed use and booking, and gives an earlier kill the usual stop
-interval to drain before choosing another. Production, interactive and
-resident service jobs and guessed bookings use the general stop rule with
-paired readings. These host-only readings do not open space for new starts.
-
-At worker-contact expiry, a reported peak above the grant is a floor for
-future grants of the exact recipe on the same memory layout. The replacement
-can use that floor while the queue still awaits the earlier attempt's exit.
-The same floor applies after a unified CUDA emergency stop. It uses what was
-observed, without inferring an OOM or doubling the grant.
 
 The planner steps in earlier for one case only. When jobs of unknown size are
 together on their way to more RAM than there is, it puts back the ones that have

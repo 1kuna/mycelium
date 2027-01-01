@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -136,5 +137,68 @@ func TestDamagedMemoryTotalKeepsBothReserves(t *testing.T) {
 		if ram.CapacityBytes != 64<<30 || ram.AtAdmissionReserve() != test.worker || desktop.AtAdmissionReserve() != test.desktop {
 			t.Fatalf("%d GB available: %+v, interactive %+v", test.availableGB, ram, desktop)
 		}
+	}
+}
+
+func TestHostMemoryKeepsSamplingWithBlockedDriver(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TEST_DRIVER_STARTED", filepath.Join(dir, "started"))
+	// Simulate a driver that has started but cannot return a device reading.
+	const command = "#!/bin/sh\nprintf '.\\n' >> \"$TEST_DRIVER_STARTED\"\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte(command), 0700); err != nil {
+		t.Fatal(err)
+	}
+	meminfo := filepath.Join(dir, "meminfo")
+	old := procMeminfo
+	procMeminfo = meminfo
+	t.Cleanup(func() { procMeminfo = old })
+	write := func(available uint64) {
+		t.Helper()
+		const other = "MemTotal: 131072 kB\nMemFree: 8192 kB\nAnonPages: 4096 kB\nShmem: 0 kB\nSUnreclaim: 2048 kB\nPageTables: 1024 kB\nKernelStack: 1024 kB\n"
+		if err := os.WriteFile(meminfo, fmt.Appendf([]byte(other), "MemAvailable: %d kB\n", available), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The mixed host would ordinarily also block on discrete CUDA free memory.
+	p := &local{inv: &contract.Inventory{Devices: []contract.Device{
+		{ID: "unified", Platform: "cuda", Unified: true},
+		{ID: "discrete", Platform: "cuda"},
+	}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	read := func(available uint64) {
+		t.Helper()
+		s, err := p.Memory(ctx, nil)
+		if err != nil || ctx.Err() != nil || len(s.Pools) != 1 {
+			t.Fatalf("driver held the host reading: pools=%+v err=%v ctx=%v", s.Pools, err, ctx.Err())
+		}
+		ram := s.Pools[0]
+		if ram.FreeBytes != available<<10 || ram.HostAccounted == nil || *ram.HostAccounted != 8192<<10 {
+			t.Fatalf("got %+v, want fresh MemAvailable %d KiB", ram, available)
+		}
+	}
+
+	write(65536)
+	read(65536)
+	for ctx.Err() == nil {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	write(16384)
+	for range 3 {
+		read(16384)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "started")); err != nil || string(data) != ".\n" {
+		t.Fatalf("expected one in-flight driver call, got %q (%v)", data, err)
+	}
+	p.devices.mu.Lock()
+	pending := p.devices.pending
+	p.devices.mu.Unlock()
+	if !pending {
+		t.Fatal("the blocked call returned before cancellation")
 	}
 }

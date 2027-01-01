@@ -341,7 +341,8 @@ func (d Device) UnifiedCUDA() bool { return d.Unified && d.Platform == "cuda" }
 type Pool struct {
 	// Available RAM requiring reclaim on a unified CUDA host. Older
 	// samples omit this and retain their original admission behavior.
-	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
+	HostAccounted    *uint64 `json:"-"` // non-reclaimable host pages, when independently accounted
+	ReclaimableBytes uint64  `json:"reclaimable_bytes,omitempty"`
 	// The part of ReclaimableBytes that is file cache the worker can have
 	// dropped, all at once, for a shared CUDA launch that needs it.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
@@ -477,6 +478,7 @@ type Sample struct {
 	DiskAt         time.Time       `json:"disk_at,omitzero"`
 	DiskStale      bool            `json:"disk_stale,omitempty"`
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
+	DeviceAt       time.Time       `json:"-"`                  // age of the CUDA snapshot used with this host sample
 	LocalProcesses []ProcessMemory `json:"-"`
 	At             time.Time       `json:"at"`
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
@@ -625,14 +627,16 @@ type AttemptReading struct {
 	Containers    string            `json:"containers,omitempty"`
 	DeviceOverlap time.Duration     `json:"device_overlap,omitempty"` // shared time through this sample
 
-	Ref        AttemptRef        `json:"ref"`
-	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
-	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
-	CPUSeconds float64           `json:"cpu_seconds"`
-	Disk       *DiskUse          `json:"disk,omitempty"`   // nil where the host has no per-tree counter
-	Waited     time.Duration     `json:"waited,omitempty"` // it stood still, ready to run, because other work had the processors
-	Incomplete bool              `json:"-"`                // the current reading failed; local to the sampler
-	Clean      bool              `json:"clean"`            // every counter read for the whole run so far
+	Ref           AttemptRef        `json:"ref"`
+	Footprint     map[string]uint64 `json:"footprint"`  // pool name -> bytes
+	HighWater     map[string]uint64 `json:"high_water"` // pool name -> bytes
+	CPUSeconds    float64           `json:"cpu_seconds"`
+	Disk          *DiskUse          `json:"disk,omitempty"`   // nil where the host has no per-tree counter
+	Waited        time.Duration     `json:"waited,omitempty"` // it stood still, ready to run, because other work had the processors
+	HostRAM       *uint64           `json:"-"`                // releasable host-only memory even when the driver has no reading
+	DeviceMissing bool              `json:"-"`                // no current CUDA observation, independent of other read errors
+	Incomplete    bool              `json:"-"`                // the current reading failed; local to the sampler
+	Clean         bool              `json:"clean"`            // every counter read for the whole run so far
 
 	// Quiet is how long the running command has shown no sign of work: no
 	// disk or device activity, output, progress report or save, and under a
@@ -1243,6 +1247,7 @@ type Estimate struct {
 	CheckoutHost       bool          `json:"-"`                       // RAM was guessed from earlier source
 	HostSource         MemorySource  `json:"-"`
 	CardSource         MemorySource  `json:"-"`
+	LostHost, LostCard uint64        `json:"-"`         // temporary observed floor, capped across compatible routes
 	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
 	HostPast           uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
 	KindPast           uint64        `json:"-"`         // one of its kind ran out of memory here at this much, and KindHost is double it

@@ -272,7 +272,8 @@ type worker struct {
 	preparations map[string]*preparation // environments being built, by recipe key
 	buildStopped time.Time               // when one last gave its room back
 	ramYield     time.Time               // when a build last had to stop for RAM, until there is enough
-	jobsSpared   time.Time               // since when a job over its estimate has waited for builds to give RAM back
+	hostMemory   hostMemoryBaseline
+	jobsSpared   time.Time // since when a job over its estimate has waited for builds to give RAM back
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
@@ -618,9 +619,6 @@ func (w *worker) requestSample() {
 // MemoryPeriod, or sooner while RAM is going fast, supplies the high-water
 // marks and the readings for the immediate RAM stop.
 func (w *worker) sampleLoop(ctx context.Context) {
-	if ram, ok := w.cfg.Prober.(interface{ UnifiedRAM() (contract.Pool, error) }); ok {
-		go w.watchUnifiedRAM(ctx, ram.UnifiedRAM)
-	}
 	full, tick := true, false
 	var running chan struct{} // closes when the full sample in progress ends
 	var sampled time.Time     // when the last full sample finished
@@ -1886,6 +1884,13 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
+	if !s.DeviceAt.IsZero() && s.At.Sub(s.DeviceAt) > contract.DeviceMemoryFreshFor {
+		for i := range s.Attempts {
+			if a := w.attempts[s.Attempts[i].Ref]; a != nil && a.launch.Variant.Target.Platform == "cuda" {
+				s.Attempts[i].Incomplete, s.Attempts[i].DeviceMissing = true, true
+			}
+		}
+	}
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
@@ -1899,8 +1904,14 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 			incomplete := r.Incomplete
 			if incomplete {
 				r = a.reading
+				from := a.deviceMemoryAt
+				if started := a.mainStarted(); started != nil && started.After(from) {
+					from = *started
+				}
+				if !s.Attempts[i].DeviceMissing || !from.IsZero() && s.At.Sub(from) > contract.DeviceMemoryFreshFor {
+					r.Ref, r.Clean = a.ref, false
+				}
 				r.Containers = s.Attempts[i].Containers
-				r.Ref, r.Clean = a.ref, false
 			} else if a.reading.Ref == a.ref {
 				r.Clean = r.Clean && a.reading.Clean
 				for pool, peak := range a.reading.HighWater {
@@ -1917,6 +1928,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 				}
 			}
 			if !incomplete {
+				a.deviceMemoryAt = s.DeviceAt
 				r.Waited += a.waitedBefore
 				if now := s.At.Sub(a.rec.StartedAt); r.Waited-a.waitedKept > now/50 { // a crash forgets that much at most
 					a.waitedKept = r.Waited
@@ -1935,7 +1947,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 			if incomplete {
 				// The last good footprint is not paired with today's free
 				// reading. Keep its peak, but give no credit against the hold.
-				r.Footprint = nil
+				r.Ref, r.Footprint = a.ref, nil
 			}
 			s.Attempts[i] = r
 		}

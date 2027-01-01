@@ -34,6 +34,7 @@ type stopReq struct {
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve, or the wall time that ran out
+	unattributed bool   // the stop reading has no measured individual overage
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
 
 	// at is when it was asked to go, or last seen giving memory back: foot is
@@ -71,12 +72,12 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	switch {
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
-	case r.cause == contract.StopMemory && r.reading != nil && r.reading.UnifiedEmergency:
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
-			Code: contract.CauseUnifiedMemoryOverBooking, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
-	case r.cause == contract.StopMemory && (over || r.reason != ""):
+	case r.cause == contract.StopMemory && !r.unattributed && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
+	case r.cause == contract.StopMemory && r.unattributed:
+		return contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(r.cause),
+			DetailCode: contract.CodeMemoryUnattributed, Reason: "the worker made room during a RAM shortage"}
 	case r.cause == contract.StopSidecar:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "sidecar", Class: "job", Code: string(r.cause), Reason: r.reason}
 	case r.wall:
@@ -103,7 +104,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 			a.stop.kill, a.stop.at, a.stop.foot = true, w.clock.Now(), 0
 			if r.reason != "" && a.stop.cause != contract.StopCancel {
 				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
-				a.stop.reading = r.reading
+				a.stop.reading, a.stop.unattributed = r.reading, r.unattributed
 			}
 			a.stop.keep(a.dirs)
 			if a.proc != nil && !a.xpu {
@@ -129,7 +130,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 // keep leaves the next worker what this one asked of a running tree, which may
 // end between the two. Without it that end would look like the job's own.
 func (r *stopReq) keep(dirs contract.AttemptDirs) {
-	data, err := json.Marshal(stopping{r.cause, r.save, r.kill, r.grace, r.wall, r.reading, r.reason, r.ramAtReserve})
+	data, err := json.Marshal(stopping{r.cause, r.save, r.kill, r.grace, r.wall, r.reading, r.reason, r.ramAtReserve, r.unattributed})
 	if err == nil {
 		err = writeAtomic(stopFile(dirs), data)
 	}
@@ -158,7 +159,7 @@ func stopBefore(dirs contract.AttemptDirs) (r stopReq, ok bool) {
 		log.Printf("worker: %s: could not recover previous stop request: %v", dirs.Root, err)
 		return r, false
 	}
-	return stopReq{cause: s.Cause, save: *s.Save, kill: *s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
+	return stopReq{cause: s.Cause, save: *s.Save, kill: *s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve, unattributed: s.Unattributed}, true
 }
 
 func (a *attempt) previousStop() (stopReq, bool) {
@@ -197,6 +198,7 @@ type stopping struct {
 	Reading      *contract.MemoryStopReading
 	Reason       string
 	RAMAtReserve bool
+	Unattributed bool `json:",omitempty"`
 }
 
 // stopTreeLocked is the one way the worker ends a running tree, for a stop
@@ -595,30 +597,52 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			w.jobsSpared = time.Time{}
 		}
 	}()
-	i := slices.IndexFunc(s.Pools, contract.Pool.AtReserve)
+	i := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
 	if i < 0 {
+		return false
+	}
+	ram := s.Pools[i]
+	missing := w.unaccountedRAM(s, ram)
+	if !ram.AtReserve() {
 		return false
 	}
 	type use struct {
 		a          *attempt
 		foot       uint64
+		hostOnly   bool
 		over, past uint64 // its grant, and what it counts for
 		tier       int
+		unknown    bool
 	}
-	ram, short := s.Pools[i], s.Pools[i].ReserveBytes-s.Pools[i].FreeBytes
+	short := ram.ReserveBytes - ram.FreeBytes
 	soon := float64(ram.FreeBytes) <= w.ramFalls*yieldTime.Seconds()
 	warned := ram.Pressure || ram.OSWarning
 	now, leaving, freed := w.clock.Now(), back, uint64(0)
-	var lower, waitedOn []use
+	var lower, waitedOn, unknown []use
+	var unknownGrant uint64
+	var unknownLeaving bool
 	grew, ending := false, false
 	for _, r := range s.Attempts {
 		a := w.attempts[r.Ref]
-		if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil {
+		if a == nil || !a.live() {
 			continue
 		}
 		grant, ok := a.launch.Expected["ram"]
+		if a.mainStarted() == nil {
+			if r.DeviceMissing && w.usesUnifiedCUDA(a) {
+				unknownGrant = contract.AddBytes(unknownGrant, grant)
+			}
+			continue
+		}
 		u := use{a: a, foot: r.Releasable("ram"), tier: contract.JobTier(a.launch.Class, a.priority)}
+		if r.Incomplete {
+			if !r.DeviceMissing || r.HostRAM == nil {
+				continue
+			}
+			u.foot, u.hostOnly = *r.HostRAM, true
+		}
 		if a.goingLocked(u.foot, now) {
+			unknownLeaving = unknownLeaving || r.DeviceMissing && a.stop.unattributed
 			leaving = contract.AddBytes(leaving, u.foot)
 			continue
 		}
@@ -634,6 +658,19 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			counted = min(grant, n)
 		}
 		u.over, u.past = u.foot-min(u.foot, grant), u.foot-min(u.foot, counted)
+		// Host-only memory can itself prove overage, but a missing
+		// device reading cannot otherwise put an attempt in the stop line.
+		if r.DeviceMissing && u.over == 0 {
+			if !w.usesUnifiedCUDA(a) {
+				continue
+			}
+			if u.tier > contract.JobTier("interactive", "low") && !a.xpu {
+				u.unknown = true
+				unknown = append(unknown, u)
+			}
+			unknownGrant = contract.AddBytes(unknownGrant, grant)
+			continue
+		}
 		grew = grew || u.past > 0
 		if u.tier > contract.JobTier("interactive", "low") {
 			lower = append(lower, u)
@@ -641,7 +678,12 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			waitedOn = append(waitedOn, u)
 		}
 	}
-	if !warned && !soon && !grew || leaving > short {
+	// The group lost more unexplained memory than all its missing
+	// CUDA readings could fit within their grants. It can lend one
+	// attempt for room, in the usual order. Count just enough to prevent
+	// a second such stop from the same reading.
+	groupShort := !unknownLeaving && len(unknown) != 0 && missing > contract.AddBytes(unknownGrant, short)
+	if leaving > short || unknownLeaving || !warned && !soon && !grew && !groupShort {
 		return false
 	}
 	// Where all of it together gives less than half of what is missing, others
@@ -654,21 +696,22 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 	if !soon && rest < short/2 && len(waitedOn) == 0 {
 		lower = slices.DeleteFunc(lower, func(u use) bool { return u.past == 0 })
 	}
+	order := func(x, y use) int {
+		return cmp.Or(cmp.Compare(y.tier, x.tier), cmp.Compare(y.past, x.past),
+			cmp.Compare(savesFirst(x.a), savesFirst(y.a)), y.a.rec.StartedAt.Compare(x.a.rec.StartedAt), strings.Compare(x.a.ref.Job, y.a.ref.Job))
+	}
+	if groupShort {
+		best := slices.MinFunc(unknown, order)
+		best.foot = short + 1
+		lower = append(lower, best)
+	}
 	line := lower
 	// A killed job goes, however long it takes, so it is waited for before
 	// anyone waited on loses a run. Not once there is no time left.
 	if len(lower) == 0 && leaving == 0 && (soon || !ending) {
 		line = waitedOn
 	}
-	slices.SortFunc(line, func(x, y use) int {
-		saves := func(u use) int {
-			if u.a.launch.Resumable {
-				return 0
-			}
-			return 1
-		}
-		return cmp.Or(cmp.Compare(y.tier, x.tier), cmp.Compare(y.past, x.past), cmp.Compare(saves(x), saves(y)), y.a.rec.StartedAt.Compare(x.a.rec.StartedAt), strings.Compare(x.a.ref.Job, y.a.ref.Job))
-	})
+	slices.SortFunc(line, order)
 	n := 0
 	for ; n < len(line) && leaving+freed <= short; n++ {
 		freed += line[n].foot
@@ -682,11 +725,19 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			return false
 		}
 		stopped = true
-		stop := stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(u.a.ref)}
+		stop := stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, unattributed: u.over == 0, reading: s.MemoryAtStop(u.a.ref)}
 		why := fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
 			w.ramPoolName(), gib(u.foot), gib(u.foot-u.over), gib(ram.FreeBytes), gib(ram.ReserveBytes), ram.Pressure || ram.OSWarning)
-		if u.over > 0 {
-			stop.reason = why // its own fault, which it learns from
+		if u.unknown {
+			log.Printf("worker: %v: makes room during unexplained CUDA group memory growth of %s (free %s, reserve %s)",
+				u.a.ref, gib(missing), gib(ram.FreeBytes), gib(ram.ReserveBytes))
+		} else if u.over > 0 {
+			stop.reason = why + ". Reduce memory use or request more memory."
+			if u.hostOnly && stop.reading != nil {
+				pool := stop.reading.Pools["ram"]
+				pool.FootprintBytes = new(u.foot)
+				stop.reading.Pools["ram"] = pool
+			}
 		} else {
 			log.Printf("worker: %v: gives its memory to work that comes first: footprint %s of its %s (free %s, reserve %s, OS pressure %t)",
 				u.a.ref, gib(u.foot), gib(u.a.launch.Expected["ram"]), gib(ram.FreeBytes), gib(ram.ReserveBytes), ram.Pressure || ram.OSWarning)
@@ -695,6 +746,56 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 	}
 	return stopped
 }
+
+func (w *worker) usesUnifiedCUDA(a *attempt) bool {
+	return slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
+	})
+}
+
+func savesFirst(a *attempt) int {
+	if a.launch.Resumable {
+		return 0
+	}
+	return 1
+}
+
+type hostMemoryBaseline struct {
+	at, deviceAt          time.Time
+	free, accounted, jobs uint64
+}
+
+// unaccountedRAM compares the host with its last usable device reading or
+// an idle CUDA group. The residual is evidence about the group, never a
+// per-job measurement. MemAvailable already accounts for reclaimable cache.
+func (w *worker) unaccountedRAM(s contract.Sample, ram contract.Pool) uint64 {
+	if ram.HostAccounted == nil {
+		w.hostMemory = hostMemoryBaseline{}
+		return 0
+	}
+	var jobs uint64
+	paired := !s.MemoryStale
+	for _, r := range s.Attempts {
+		if r.HostRAM != nil {
+			jobs = contract.AddBytes(jobs, *r.HostRAM)
+		}
+		paired = paired && !r.Incomplete
+	}
+	base := w.hostMemory
+	lost := uint64(0)
+	// A long gap does not establish that this batch of work caused a loss.
+	if !base.at.IsZero() && s.At.Sub(base.at) <= 30*time.Second && s.At.After(base.at) {
+		drop := increase(base.free, ram.FreeBytes)
+		hostGrowth := max(increase(*ram.HostAccounted, base.accounted), increase(jobs, base.jobs))
+		lost = increase(drop, hostGrowth)
+	}
+	if paired && !ram.AtReserve() && (s.DeviceAt.IsZero() || s.DeviceAt.After(base.deviceAt)) {
+		w.hostMemory = hostMemoryBaseline{s.At, s.DeviceAt, ram.FreeBytes, *ram.HostAccounted, jobs}
+	}
+	return lost
+}
+
+func increase(now, before uint64) uint64 { return now - min(now, before) }
 
 func (w *worker) ramPoolName() string {
 	if slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified }) {

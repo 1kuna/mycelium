@@ -50,6 +50,7 @@ type local struct {
 	owner    pauses
 	here     bool
 	pressure pressureReading
+	devices  memoryDevices
 }
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
@@ -292,7 +293,8 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		inv = &i
 	}
-	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
+	readings, free, deviceAt := p.memoryReadings(ctx, inv.Devices, attempts)
+	s := contract.Sample{Attempts: readings, DeviceAt: deviceAt}
 	s.At = time.Now() // no later than the reading, which what ended before it must show in
 	if ram, err := hostMemory(); err == nil {
 		ram.Name = "ram"
@@ -302,6 +304,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		unifiedCUDA := slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA)
 		if !unifiedCUDA {
+			ram.HostAccounted = nil
 			ram.ReclaimableBytes, ram.ReleasableBytes, ram.CacheAdvice = 0, 0, ""
 		}
 		p.mu.Lock()
@@ -322,10 +325,6 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	}
 	// A missing reading is different from a measured zero. Omit the pool
 	// until the driver answers or a refreshed inventory marks its fault.
-	free, err := deviceFree(ctx, inv.Devices)
-	if err != nil {
-		p.emit(contract.SignalInventory)
-	}
 	for _, d := range inv.Devices {
 		if bytes, ok := free[d.ID]; ok && !d.Unified && d.Fault == "" {
 			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes})

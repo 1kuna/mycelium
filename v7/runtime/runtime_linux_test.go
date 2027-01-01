@@ -1439,7 +1439,7 @@ wait
 	}
 	failures := map[string]int{}
 	for range 100 {
-		r, err := p.reading(cuda)
+		r, err := p.reading(cuda, false)
 		switch {
 		case err != nil:
 			failures[err.Error()]++

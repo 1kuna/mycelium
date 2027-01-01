@@ -118,6 +118,36 @@ func (c computeMemory) omitsPID(pid int) bool {
 	return c.err == nil && c.byPID != nil && !seen
 }
 
+// CUDASnapshot shares one driver observation across a local probe's processes.
+type CUDASnapshot struct {
+	memory computeMemory
+	seen   map[*process]bool
+}
+
+func ObserveCUDA(ctx context.Context, attempts []contract.Process) CUDASnapshot {
+	s := CUDASnapshot{seen: make(map[*process]bool)}
+	for _, attempt := range attempts {
+		if p, ok := attempt.(*process); ok && p.plan.readsCUDAProcesses() {
+			s.seen[p] = true
+		}
+	}
+	if len(s.seen) > 0 {
+		s.memory = readComputeMemory(ctx)
+	}
+	return s
+}
+
+// HostReadings measures process memory now, even with no usable CUDA sample.
+// Only trees present when the driver was asked can use its answer.
+func (s CUDASnapshot) HostReadings(attempts []contract.Process) []contract.AttemptReading {
+	return readings(attempts, func(p *process) (computeMemory, bool) {
+		if !p.plan.readsCUDAProcesses() {
+			return computeMemory{}, false
+		}
+		return s.memory, !s.seen[p] || s.memory.err != nil
+	})
+}
+
 // readComputeMemory runs once per sample, including on unified CUDA hosts.
 func readComputeMemory(ctx context.Context) computeMemory {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a wedged driver must not hang the sampler
