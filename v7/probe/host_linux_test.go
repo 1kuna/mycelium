@@ -53,6 +53,71 @@ func TestNVIDIAQuerySkipsIncompleteRows(t *testing.T) {
 	}
 }
 
+func TestNVIDIADeviceVisibility(t *testing.T) {
+	const first, second = "0000:12:00.0", "0000:13:00.0"
+	gpus := []pciGPU{{addr: first}, {addr: second}}
+	const secondRow = "printf '%s\\n' '00000000:13:00.0, GPU-second, Device, 4096, 1.0'"
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	driverGPUs := filepath.Join(dir, "gpus")
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for addr, minor := range map[string]string{first: "7", second: "3"} {
+		path := filepath.Join(driverGPUs, addr)
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(path, "information"), "Device Minor: "+minor+"\n")
+	}
+	for _, tc := range []struct {
+		name, command, node string
+		native, unknown     bool
+		want                []contract.Device
+	}{
+		{name: "partial healthy", command: secondRow, node: "nvidia3",
+			want: []contract.Device{{Identity: second, Selector: "GPU-second"}}},
+		{name: "all hidden", command: "exit 1"},
+		{name: "all hidden with unknown minors", command: "exit 1", unknown: true},
+		{name: "partial driver failure", command: "exit 1", node: "nvidia3",
+			want: []contract.Device{{Identity: second, Fault: "driver_unavailable"}}},
+		{name: "partial missing row", command: "exit 0", node: "nvidia3",
+			want: []contract.Device{{Identity: second, Fault: "not_seen_by_driver"}}},
+		{name: "unknown assignment", command: "exit 1", node: "nvidia3", unknown: true,
+			want: []contract.Device{{Identity: first, Fault: "driver_unavailable"}, {Identity: second, Fault: "driver_unavailable"}}},
+		{name: "native keeps PCI selectors", command: secondRow, native: true,
+			want: []contract.Device{{Identity: first, Selector: "0", Fault: "not_seen_by_driver"}, {Identity: second, Selector: "1"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(filepath.Join(dir, "nvidia-smi"), "#!/bin/sh\n"+tc.command+"\n")
+			dev := t.TempDir()
+			if tc.node != "" {
+				write(filepath.Join(dev, tc.node), "")
+			}
+			if tc.native {
+				dev = ""
+			}
+			proc := driverGPUs
+			if tc.unknown {
+				proc += "-unavailable"
+			}
+			got := nvidiaDevices(t.Context(), gpus, dev, proc)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+			for i, want := range tc.want {
+				if g := got[i]; g.Identity != want.Identity || g.Fault != want.Fault ||
+					want.Selector != "" && g.Selector != want.Selector {
+					t.Errorf("device %d = %+v, want %+v", i, g, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUnrelatedMalformedMeminfoDoesNotRemoveHostMemory(t *testing.T) {
 	const reading = "MemTotal: 64000 kB\nMemAvailable: 32000 kB\nMemFree: 16000 kB\nCommitLimit: invalid kB\n"
 	m, err := readMeminfo(strings.NewReader(reading))
