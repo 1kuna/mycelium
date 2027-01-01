@@ -183,12 +183,12 @@ other way, unless it was stopped for more important work. Production and
 interactive work are not counted. Work with a deadline is, like any other.
 
 On Linux with unified CUDA, the worker also samples host RAM independently
-of the CUDA driver. If RAM is already at the reserve or the measured fall
-would reach it within one sample and one stop interval, the worker can stop a
-CUDA attempt last seen over its combined grant. It fails that attempt with the
-observed use and booking. It waits for an earlier kill to drain for the usual
-stop interval before choosing another. These readings do not open space for
-new starts.
+of the CUDA driver. At the reserve, it can stop an ordinary CUDA attempt last
+seen over its declared or exact learned booking. It fails that attempt with
+the observed use and booking, and gives an earlier kill the usual stop
+interval to drain before choosing another. Production, interactive and
+resident service jobs and guessed bookings use the general stop rule with
+paired readings. These host-only readings do not open space for new starts.
 
 At worker-contact expiry, a reported peak above the grant is a floor for
 future grants of the exact recipe on the same memory layout. The replacement

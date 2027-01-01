@@ -12,7 +12,6 @@ import (
 // watchUnifiedRAM keeps the stop path running while the driver is busy
 // allocating. Only the full measurement path asks CUDA which job owns memory.
 func (w *worker) watchUnifiedRAM(ctx context.Context, read func() (contract.Pool, error)) {
-	var prior ramMark
 	for {
 		select {
 		case <-ctx.Done():
@@ -23,42 +22,25 @@ func (w *worker) watchUnifiedRAM(ctx context.Context, read func() (contract.Pool
 		watch := slices.ContainsFunc(w.inventory.Devices, contract.Device.UnifiedCUDA) && !w.asleep
 		w.mu.Unlock()
 		if !watch {
-			prior = ramMark{}
 			continue
 		}
 		ram, err := read()
-		if err != nil {
-			prior = ramMark{}
+		if err != nil || !ram.AtReserve() {
 			continue
 		}
 		now := w.clock.Now()
 		w.mu.Lock()
-		w.stopUnifiedOverage(ram, prior, now)
+		w.stopUnifiedOverage(ram, now)
 		w.mu.Unlock()
-		prior = ramMark{unifiedFree(ram), now}
 	}
 }
 
-func unifiedFree(ram contract.Pool) uint64 {
-	return ram.FreeBytes - min(ram.FreeBytes, ram.ReclaimableBytes)
-}
-
-// A last known overage is enough to single out one attempt when immediately
-// free RAM is already low or would run out of headroom before a kill drains.
-// An old sample is never used to credit RAM to the scheduler.
-func (w *worker) stopUnifiedOverage(ram contract.Pool, prior ramMark, now time.Time) {
+// A last known overage can single out one ordinary attempt during a measured
+// shortage. The general policy still decides what can give way based on live,
+// paired measurements, including production, services and estimated bookings.
+func (w *worker) stopUnifiedOverage(ram contract.Pool, now time.Time) {
 	if w.asleep {
 		return
-	}
-	short := ram.AtReserve()
-	free := unifiedFree(ram)
-	if !short {
-		elapsed := now.Sub(prior.at)
-		headroom := free - min(free, ram.ReserveBytes)
-		if elapsed <= 0 || prior.free <= free ||
-			float64(headroom)*float64(elapsed) > float64(prior.free-free)*float64(yieldTime+contract.MemoryPeriod) {
-			return
-		}
 	}
 	var victim *attempt
 	var largest uint64
@@ -72,6 +54,10 @@ func (w *worker) stopUnifiedOverage(ram contract.Pool, prior ramMark, now time.T
 			}
 			continue
 		}
+		if a.launch.Pipeline != nil || contract.JobTier(a.launch.Class, a.priority) <= contract.JobTier("interactive", "low") ||
+			(a.launch.RAMSource != contract.MemoryDeclared && a.launch.RAMSource != contract.MemoryLearned) {
+			continue
+		}
 		booked, used := a.launch.Expected["ram"], a.reading.Releasable("ram")
 		if booked == 0 || used <= booked || a.mainStarted() == nil {
 			continue
@@ -83,9 +69,9 @@ func (w *worker) stopUnifiedOverage(ram contract.Pool, prior ramMark, now time.T
 	if victim == nil {
 		return
 	}
-	why := fmt.Sprintf("unified memory fell to %s immediately free (reserve %s). This attempt was last seen using %s of a %s booking. Lower the command's memory use or request that much combined host and device memory, then resubmit",
-		gib(free), gib(ram.ReserveBytes), gib(victim.reading.Releasable("ram")), gib(victim.launch.Expected["ram"]))
-	w.haltLocked(victim, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: short, reason: why,
+	why := fmt.Sprintf("unified memory fell to %s available (reserve %s). This attempt was last seen using %s of a %s booking. Lower the command's memory use or request that much combined host and device memory, then resubmit",
+		gib(ram.FreeBytes), gib(ram.ReserveBytes), gib(victim.reading.Releasable("ram")), gib(victim.launch.Expected["ram"]))
+	w.haltLocked(victim, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reason: why,
 		reading: &contract.MemoryStopReading{At: now, UnifiedEmergency: true, Pools: map[string]contract.StopPool{
 			"ram": {FreeBytes: ram.FreeBytes, ReserveBytes: ram.ReserveBytes},
 		}},

@@ -608,11 +608,11 @@ type failedMemory struct{ contract.Prober }
 
 type blockedCUDAReading struct {
 	*fakeProber
-	free uint64
+	ram contract.Pool
 }
 
 func (p *blockedCUDAReading) UnifiedRAM() (contract.Pool, error) {
-	return contract.Pool{Name: "ram", FreeBytes: p.free, ReserveBytes: 4 * memoryGiB}, nil
+	return p.ram, nil
 }
 
 func (*blockedCUDAReading) Memory(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
@@ -621,11 +621,28 @@ func (*blockedCUDAReading) Memory(ctx context.Context, _ []contract.Process) (co
 }
 
 func TestUnifiedCUDAOverageDuringBlockedDriverReading(t *testing.T) {
-	for _, next := range []uint64{22, 2} {
-		t.Run(fmt.Sprint(next), func(t *testing.T) {
+	// Values are available and immediately free GiB as the load progresses.
+	grab := [][2]uint64{{115, 100}, {38, 22}, {26, 22}, {3, 1}}
+	for _, tc := range []struct {
+		name, class string
+		source      contract.MemorySource
+		trace       [][2]uint64
+		resident    bool
+		stops       bool
+	}{
+		{name: "sudden grab", source: contract.MemoryDeclared, trace: grab, stops: true},
+		{name: "fills file cache", source: contract.MemoryDeclared, trace: [][2]uint64{{64, 9}, {64, 3}, {64, 2}}},
+		{name: "fast model levels off", source: contract.MemoryLearned, trace: [][2]uint64{{54, 52}, {22, 20}, {8, 7}, {8, 7}}},
+		{name: "production", class: "production", source: contract.MemoryDeclared, trace: grab},
+		{name: "interactive", class: "interactive", source: contract.MemoryDeclared, trace: grab},
+		{name: "resident", source: contract.MemoryDeclared, trace: grab, resident: true},
+		{name: "guessed", source: contract.MemoryGuess, trace: grab},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := newRoomCase(t, []uint64{89 << 10, 12 << 10}, func(_ int, l *contract.Launch) {
 					l.Expected["ram"] = 29 * memoryGiB
+					l.RAMSource = tc.source
 					l.Env = map[string]string{"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.60"}
 				})
 				defer r.h.stop()
@@ -633,8 +650,9 @@ func TestUnifiedCUDAOverageDuringBlockedDriverReading(t *testing.T) {
 					t.Fatalf("command got memory fraction %q, want 0.60", got)
 				}
 				r.read(contract.MemoryPeriod)
+				synctest.Wait()
 				r.want("no pressure yet")
-				prober := &blockedCUDAReading{fakeProber: r.h.prober, free: 26 * memoryGiB}
+				prober := &blockedCUDAReading{fakeProber: r.h.prober}
 				prober.hostGate = make(chan struct{}) // finish the initial memory read, then hold the full sample
 				select {
 				case <-r.h.w.sampleWake:
@@ -646,16 +664,32 @@ func TestUnifiedCUDAOverageDuringBlockedDriverReading(t *testing.T) {
 				for i := range r.uses {
 					r.h.w.attempts[roomRef(i)].launch.Devices = []string{"cuda:0"}
 				}
+				over := r.h.w.attempts[roomRef(0)]
+				if tc.class != "" {
+					over.launch.Class = tc.class
+				}
+				if tc.resident {
+					over.launch.Pipeline = &contract.PipelineLaunch{}
+				}
 				r.h.w.mu.Unlock()
 				go r.h.w.sampleLoop(r.h.ctx)
 				synctest.Wait()
-				r.h.clock.Advance(contract.MemoryPeriod)
-				synctest.Wait()
-				r.want("overage alone")
-				prober.free = next * memoryGiB
-				r.h.clock.Advance(contract.MemoryPeriod)
-				synctest.Wait()
-				r.want("host RAM falling with driver blocked", 0)
+				for i, sample := range tc.trace {
+					prober.ram = contract.Pool{Name: "ram", FreeBytes: sample[0] * memoryGiB,
+						ReclaimableBytes: (sample[0] - sample[1]) * memoryGiB, ReserveBytes: 4 * memoryGiB}
+					r.h.clock.Advance(contract.MemoryPeriod)
+					synctest.Wait()
+					if tc.stops && i == len(tc.trace)-1 {
+						r.want("at the reserve with driver blocked", 0)
+						result, ok := r.h.api.result()
+						if !ok || result.Cause == nil || result.Cause.Code != contract.CauseUnifiedMemoryOverBooking ||
+							!strings.Contains(result.Cause.Reason, "89.00 GiB of a 29.00 GiB booking") {
+							t.Fatalf("overage result: %+v", result.Cause)
+						}
+					} else {
+						r.want("observe the trace without a stop")
+					}
+				}
 			})
 		})
 	}

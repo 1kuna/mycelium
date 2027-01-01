@@ -355,7 +355,7 @@ func (c *Cause) LaunchFaultCode() string {
 const CauseMemoryOverExpected = "memory_over_expected"
 
 // CauseUnifiedMemoryOverBooking is a stop of a CUDA job already observed over
-// its grant, while the separate host RAM check shows an imminent shortage.
+// its grant, while the separate host RAM check shows a shortage.
 const CauseUnifiedMemoryOverBooking = "unified_memory_over_booking"
 
 const CauseRAMProbeUnavailable = "ram_probe_unavailable"

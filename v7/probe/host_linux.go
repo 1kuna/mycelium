@@ -91,8 +91,8 @@ func hostMemory() (contract.Pool, error) {
 	return pool, nil
 }
 
-// UnifiedRAM is the RAM a CUDA allocation can use immediately. It reads
-// only procfs, independently of the driver's per-process readings.
+// UnifiedRAM reads only procfs, independently of the driver's per-process
+// readings. Use the same available-memory counter as the general RAM guard.
 func (p *local) UnifiedRAM() (contract.Pool, error) {
 	info, err := meminfo()
 	if err != nil {
@@ -102,8 +102,7 @@ func (p *local) UnifiedRAM() (contract.Pool, error) {
 	if !ok {
 		return contract.Pool{}, errors.New("probe: /proc/meminfo has no MemAvailable")
 	}
-	return contract.Pool{Name: "ram", FreeBytes: avail, ReclaimableBytes: avail - min(avail, info["MemFree"]),
-		ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30))}, nil
+	return contract.Pool{Name: "ram", FreeBytes: avail, ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30))}, nil
 }
 
 func readCPU() (uint64, uint64, error) {

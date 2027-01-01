@@ -902,6 +902,7 @@ type Launch struct {
 	Cores            float64                  `json:"cores"`
 	Threads          int                      `json:"threads,omitempty"`    // what its command is told to run; 0: its cores
 	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
+	RAMSource        MemorySource             `json:"ram_source,omitempty"` // how the RAM booking was sized
 	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	RAMProbe         bool                     `json:"ram_probe,omitempty"`
