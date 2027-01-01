@@ -85,7 +85,8 @@ func TestMacQueueUninstallRefusesMountedState(t *testing.T) {
 		}
 		run("create", "-quiet", "-size", "32m", "-fs", "HFS+", "-volname", "QueueTest", image)
 		run("attach", "-quiet", "-nobrowse", "-mountpoint", target, image)
-		return sync.OnceFunc(func() { run("detach", "-quiet", target) })
+		// macOS can briefly hold a new volume open, which fails a plain detach.
+		return sync.OnceFunc(func() { run("detach", "-quiet", "-force", target) })
 	})
 }
 
