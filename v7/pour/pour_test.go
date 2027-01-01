@@ -124,6 +124,27 @@ func TestReservedOpeningWithoutDeparturesHasNoStartEstimate(t *testing.T) {
 	}
 }
 
+func TestReservedOpeningDoesNotForecastThroughRAMPressure(t *testing.T) {
+	w := newWorld(box("a", 8, 64, "linux"))
+	running := work("running", time.Hour, 1, 40, "linux")
+	running.v.Variants[0].FirstRunHost = 40 * gb
+	w.submit(running)
+	w.step(t, time.Minute)
+	waiting := work("waiting", time.Hour, 1, 40, "linux")
+	waiting.v.Variants[0].FirstRunHost = 40 * gb
+	w.submit(waiting)
+	snapshot := w.snapshot()
+	plan := New().Plan(snapshot)
+	if why := plan.Reasons[waiting.v.ID]; plan.Openings[waiting.v.ID] == nil || why.By == nil || why.Wait.Kind != "ram" {
+		t.Fatalf("expected a reservation and timed RAM release, got %+v; openings %+v", why, plan.Openings)
+	}
+	snapshot.Machines[0].Sample.Fill.Verdict = contract.FillLess
+	plan = New().Plan(snapshot)
+	if why := plan.Reasons[waiting.v.ID]; plan.Openings[waiting.v.ID] == nil || why.By != nil || why.Wait.Kind != "ram_pressure" {
+		t.Fatalf("expected a reservation with an untimed pressure hold, got %+v; openings %+v", why, plan.Openings)
+	}
+}
+
 func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
 	m.Allowance = 15 * time.Second

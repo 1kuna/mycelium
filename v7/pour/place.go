@@ -562,22 +562,30 @@ func (p *pass) besidesDisk(r *route) (choice, bool) {
 }
 
 func (p *pass) roomBesidesDisk(r *route, reading *roomReading) (choice, roomLimit) {
+	if limit := r.startGate(); limit != roomFits {
+		return choice{}, limit
+	}
+	return p.claimedRoom(r, nil, p.now, true, reading)
+}
+
+// startGate checks admission limits that a known departure cannot clear.
+func (r *route) startGate() roomLimit {
 	m := r.m
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] != "" {
-		return choice{}, roomReplicaDrain // it would still be draining when that work's room comes back
+		return roomReplicaDrain // it would still be draining when that work's room comes back
 	}
 	if b := m.breaks(r); b != nil && b.trying {
-		return choice{}, roomSetupRetry // this pass tries another there
+		return roomSetupRetry // this pass tries another there
 	}
 	switch {
 	case m.tight:
-		return choice{}, roomPressure
+		return roomPressure
 	case m.noServer(r):
-		return choice{}, roomGPUServer
+		return roomGPUServer
 	case m.setups <= 0:
-		return choice{}, roomSetupSlots
+		return roomSetupSlots
 	}
-	return p.claimedRoom(r, nil, p.now, true, reading)
+	return roomFits
 }
 
 // fits says whether r would have room once the work g marks is gone, beside

@@ -132,7 +132,7 @@ func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason
 // would make it fit. Only advertise an opening based on running work.
 func (p *pass) roomDeadline(opening *claim) *time.Time {
 	r, at := opening.r, opening.at
-	if !at.After(p.now) {
+	if !at.After(p.now) || r.startGate() != roomFits {
 		return nil
 	}
 	ends := func(h *hold) bool {
