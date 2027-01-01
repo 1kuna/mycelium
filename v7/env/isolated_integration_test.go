@@ -40,7 +40,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if os.Getenv("MYCE_TEST_REAL_UV") != "1" {
 		t.Skip("requires uv, build isolation, and public package downloads")
 	}
-	state := t.TempDir()
+	state := isolatedBuildTestDir(t)
 	cache := filepath.Join(state, "cache")
 	root := filepath.Join(cache, "environments")
 	run := runtime.New(runtime.Config{
@@ -49,6 +49,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
 	})
 	c := NewWithProjectWheels(root, files.NewSweeper(0), run, nil, nil).(*Cache)
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
@@ -106,6 +107,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			}
 			c.Release(built.Key)
 			if kind == "multi-platform" {
+				waitForTestBuildCleanup(t, c)
 				all := r
 				selectIsolatedRecipe(&all, "fixture")
 				if _, err := os.Stat(filepath.Join(c.project.root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
@@ -177,7 +179,7 @@ func nativeIsolatedSourceRecipe(t *testing.T, r contract.EnvironmentRecipe) cont
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
 	requireBuildVolume(t)
 	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	state := t.TempDir()
+	state := isolatedBuildTestDir(t)
 	root := filepath.Join(state, "cache", "environments")
 	bin := filepath.Join(root, "tools", "fixture")
 	if err := os.MkdirAll(bin, 0700); err != nil {
@@ -212,6 +214,7 @@ esac
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	sweep := files.NewSweeper(0)
 	c := NewWithProjectWheels(root, sweep, run, nil, nil).(*Cache)
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	c.public.fixedStaging = 96 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
@@ -614,7 +617,8 @@ func TestIsolatedWheelInstallHoldsRoomUntilLateExit(t *testing.T) {
 func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
-	c := newCacheAt(t.TempDir(), nil, &stepRunner{}, nil)
+	c := newCacheAt(isolatedBuildTestDir(t), nil, &stepRunner{}, nil)
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	c.fixedStaging = 96 << 20
 	r := sourceLockFixture(t, "registry")
 	r.Key = isolatedImageKey(r, "fixture")
@@ -654,7 +658,8 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 				}
 				return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 			}}
-			c := newCacheAt(t.TempDir(), nil, runner, nil)
+			c := newCacheAt(isolatedBuildTestDir(t), nil, runner, nil)
+			t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 			c.fixedStaging = 96 << 20
 			r := sourceLockFixture(t, "registry")
 			r.Key = isolatedImageKey(r, "fixture")
@@ -676,6 +681,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 			if ctx.Err() == nil || err != context.Canceled {
 				t.Errorf("publication did not return cancellation: %v (context: %v)", err, ctx.Err())
 			}
+			waitForTestBuildCleanup(t, c)
 			if _, err := os.Stat(filepath.Join(c.root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("publication left its staging directory: %v", err)
 			}
@@ -727,8 +733,9 @@ func TestIsolatedBuildGrowsItsCopyReservation(t *testing.T) {
 		}
 		return os.Truncate(payload, payloadBytes)
 	}}
-	root := t.TempDir()
+	root := isolatedBuildTestDir(t)
 	c := newCacheAt(root, nil, runner, contract.SystemClock{})
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	r := sourceLockFixture(t, "registry")
 	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 6442450944"),
 		sourceLockWheel("win_arm64", ", size = 2147483648"))
@@ -745,6 +752,7 @@ func TestIsolatedBuildGrowsItsCopyReservation(t *testing.T) {
 	if err != nil || p.Size() != payloadBytes {
 		t.Fatalf("published payload: %v, %v", p, err)
 	}
+	waitForTestBuildCleanup(t, c)
 	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("build left its stage: %v", err)
 	}
@@ -832,7 +840,8 @@ func TestIsolatedBuildGrowsUnderRunningInstaller(t *testing.T) {
 				}
 				return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 			}
-			c := newCacheAt(t.TempDir(), files.NewSweeper(tc.lent), runner, contract.SystemClock{})
+			c := newCacheAt(isolatedBuildTestDir(t), files.NewSweeper(tc.lent), runner, contract.SystemClock{})
+			t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 			var output bytes.Buffer
 			act, _, err := c.acquirePublic(t.Context(), contract.EnvRequest{Recipe: r}, &output)
 			if steps != 1 {
@@ -877,7 +886,7 @@ func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
 	first := r.IsolatedStagingBytes(0)
 	for _, class := range []string{"experiment", "production"} {
 		t.Run(class, func(t *testing.T) {
-			root := t.TempDir()
+			root := isolatedBuildTestDir(t)
 			input := &cachedInput{}
 			input.entries.Store(&[]contract.CacheEntry{{Key: "input", Bytes: 2 << 30, Volume: root}})
 			sweep := files.NewSweeper(2*first + 2<<30 + 64<<20)
@@ -898,6 +907,7 @@ func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
 				return nil
 			}}
 			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
+			t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
 			if tries != 1 || !IsInstallerExit(err) {
 				t.Fatalf("first installer ran %d times and returned %v, want its injected failure", tries, err)
@@ -921,7 +931,7 @@ func TestIsolatedBuildsGrowWithinOneReservation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	const lent = 3 << 30
-	root := t.TempDir()
+	root := isolatedBuildTestDir(t)
 	used := func() (sum uint64) {
 		images, _ := filepath.Glob(filepath.Join(root, publicBuilds, "*", buildVolumeBacking))
 		for _, image := range images {
@@ -950,6 +960,7 @@ func TestIsolatedBuildsGrowWithinOneReservation(t *testing.T) {
 		return nil
 	}}
 	c := newCacheAt(root, files.NewSweeper(lent), runner, contract.SystemClock{})
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
@@ -974,13 +985,14 @@ func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
 	r := sourceLockFixture(t, "registry")
 	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 894758000"))
 	r = nativeIsolatedSourceRecipe(t, r)
-	root := t.TempDir()
+	root := isolatedBuildTestDir(t)
 	const lent = 1536 << 20
 	cache := func() *Cache {
 		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(narrowLoanScratch), contract.SystemClock{})
 	}
 	req := contract.EnvRequest{Recipe: r}
 	c := cache()
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	act, err := c.preparePublic(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -990,6 +1002,7 @@ func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
 	if err != nil || sizes[r.Key] == 0 || sizes[stagingRetryPrefix+r.Key] != 0 {
 		t.Fatalf("successful publication did not replace provisional sizing: %v, %v", sizes, err)
 	}
+	waitForTestBuildCleanup(t, c)
 	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retry left a stage: %v", err)
 	}
@@ -1008,20 +1021,24 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	if all.Key != r.Key || all.IsolatedStagingBytes(0) != 1172<<20 || r.IsolatedStagingBytes(0) != 513<<20 {
 		t.Fatalf("expected the same image at 1172 MiB all-platform and 513 MiB native")
 	}
-	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
+	baseline := newCacheAt(isolatedBuildTestDir(t), files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
+	t.Cleanup(func() { waitForTestBuildCleanup(t, baseline) })
 	act, err := baseline.preparePublic(t.Context(), contract.EnvRequest{Recipe: all})
 	if err != nil {
 		t.Fatalf("the all-platform build must fit the reservation: %v", err)
 	}
 	baseline.Release(act.Key)
-	root := t.TempDir()
+	waitForTestBuildCleanup(t, baseline)
+	root := isolatedBuildTestDir(t)
 	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	req := contract.EnvRequest{Recipe: r}
 	act, err = c.preparePublic(t.Context(), req)
 	if err != nil || act.Key != r.Key {
 		t.Fatalf("the native build did not grow to its all-platform budget: %v", err)
 	}
 	c.Release(act.Key)
+	waitForTestBuildCleanup(t, c)
 	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("build left its stage: %v", err)
 	}
@@ -1030,9 +1047,10 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
-	root := t.TempDir()
+	root := isolatedBuildTestDir(t)
 	sweep := files.NewSweeper(0)
 	c := newCacheAt(root, sweep, &stepRunner{}, contract.SystemClock{})
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 	// The installer writes no packages. Use a small real volume so the
 	// reservation and both competing writes fit above the disk floor.
 	const staging = 256 << 20
@@ -1074,8 +1092,61 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	if fitsErr != nil {
 		t.Fatalf("competing admission with room for the pending copy was refused: %v", fitsErr)
 	}
+	waitForTestBuildCleanup(t, c)
 	if err := files.CheckHeadroom(t.Context(), sweep, root, competing); err != nil {
 		t.Fatalf("canceled build did not release the headroom: %v", err)
+	}
+}
+
+func isolatedBuildTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "myce-isolated-build-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := localfs.CheckRemoveMounts(dir); err != nil {
+			t.Error(err)
+			return
+		}
+		err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.Name() == buildVolumeBacking {
+				return fmt.Errorf("test cleanup still owns a build image at %q", path)
+			}
+			return nil
+		})
+		if err == nil {
+			err = os.RemoveAll(dir)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func waitForTestBuildCleanup(t *testing.T, c *Cache) {
+	t.Helper()
+	deadline := time.Now().Add(45 * time.Second)
+	for _, cache := range []*Cache{c, c.public, c.project} {
+		if cache == nil {
+			continue
+		}
+		for {
+			cache.mu.Lock()
+			pending := len(cache.leftovers)
+			cache.mu.Unlock()
+			if pending == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d build stages have not finished cleanup", pending)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
 

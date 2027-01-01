@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -109,64 +110,72 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 	return file, nil
 }
 
-// Find the expected mount's source, or an empty source for a listed image
-// that has no mounts. An omitted image provides neither proof.
-func buildImageMountSource(ctx context.Context, image, mount string) (string, error) {
+type diskImageEntry struct {
+	Path     string `json:"image-path"`
+	Entities []struct {
+		Device string `json:"dev-entry"`
+		Mount  string `json:"mount-point"`
+	} `json:"system-entities"`
+}
+
+func buildImageInventory(ctx context.Context) ([]diskImageEntry, error) {
 	plist, err := diskImageCommand(ctx, hdiutil, "info", "-plist").Output()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	cmd := diskImageCommand(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
 	cmd.Stdin = bytes.NewReader(plist)
 	data, err := cmd.Output()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var inventory struct {
-		Images []struct {
-			Path     string `json:"image-path"`
-			Entities []struct {
-				Device string `json:"dev-entry"`
-				Mount  string `json:"mount-point"`
-			} `json:"system-entities"`
-		} `json:"images"`
+		Images []diskImageEntry `json:"images"`
 	}
 	if err := json.Unmarshal(data, &inventory); err != nil {
-		return "", err
+		return nil, err
 	}
-	var source string
+	return inventory.Images, nil
+}
+
+func buildImageMountSources(ctx context.Context, image, mount string) ([]string, error) {
+	entries, err := buildImageInventory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return imageMountSources(entries, image, mount)
+}
+
+// Find the expected mount's sources, or an empty list for a listed image
+// that has no mounts. An omitted image provides neither proof.
+func imageMountSources(entries []diskImageEntry, image, mount string) ([]string, error) {
+	var sources []string
 	found := false
-	for _, entry := range inventory.Images {
+	for _, entry := range entries {
 		if !sameBuildVolumePath(entry.Path, image) {
 			continue
 		}
-		if found {
-			return "", errors.New("build image has multiple attachments")
-		}
 		found = true
 		if len(entry.Entities) == 0 {
-			return "", errors.New("build image inventory has no device entries")
+			return nil, errors.New("build image inventory has no device entries")
 		}
 		for _, entity := range entry.Entities {
 			if entity.Mount == "" {
 				continue
 			}
 			if !sameBuildVolumePath(entity.Mount, mount) {
-				return "", fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
+				return nil, fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
 			}
 			if entity.Device == "" {
-				return "", errors.New("build image mount has no device")
+				return nil, errors.New("build image mount has no device")
 			}
-			if source != "" && entity.Device != source {
-				return "", errors.New("build image has conflicting mount sources")
-			}
-			source = entity.Device
+			sources = append(sources, entity.Device)
 		}
 	}
 	if !found {
-		return "", errors.New("backing image missing from inventory")
+		return nil, errors.New("backing image missing from inventory")
 	}
-	return source, nil
+	return sources, nil
 }
 
 // hdiutil can report a path alias such as /var for /private/var.
@@ -182,13 +191,13 @@ func sameBuildVolumePath(reported, resolved string) bool {
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {
-	return detachBuildVolumeWithTimeout(ctx, work, diskImageTimeout, buildImageMountSource)
+	return detachBuildVolumeWithTimeout(ctx, work, diskImageTimeout, buildImageMountSources)
 }
 
-func detachBuildVolumeWithTimeout(ctx context.Context, work string, timeout time.Duration, findSource func(context.Context, string, string) (string, error)) error {
+func detachBuildVolumeWithTimeout(ctx context.Context, work string, timeout time.Duration, findSources func(context.Context, string, string) ([]string, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	err := detachBuildVolumeByMount(ctx, work, findSource)
+	err := detachBuildVolumeByMount(ctx, work, findSources)
 	if deadlineErr := ctx.Err(); deadlineErr != nil {
 		// Preserve the stage. A timed-out command may still have changed the device.
 		return buildVolumeError("detach backing file", deadlineErr)
@@ -196,7 +205,7 @@ func detachBuildVolumeWithTimeout(ctx context.Context, work string, timeout time
 	return err
 }
 
-func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(context.Context, string, string) (string, error)) error {
+func detachBuildVolumeByMount(ctx context.Context, work string, findSources func(context.Context, string, string) ([]string, error)) error {
 	stage, err := filepath.EvalSymlinks(filepath.Dir(work))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -213,18 +222,18 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 	if !locked {
 		return buildVolumeError("has no confirmed mount of its backing image", syscall.EBUSY)
 	}
-	source, err := findSource(ctx, image, mount)
+	sources, err := findSources(ctx, image, mount)
 	if err != nil {
 		return errors.Join(buildVolumeError("find build image mount", err), syscall.EBUSY)
 	}
-	if !mounted && source == "" {
+	if !mounted && len(sources) == 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := remountBuildImage(ctx, image, mount); err != nil {
 			return err
 		}
-		source, err = findSource(ctx, image, mount)
+		sources, err = findSources(ctx, image, mount)
 		if err != nil {
 			return errors.Join(buildVolumeError("find remounted build image", err), syscall.EBUSY)
 		}
@@ -236,7 +245,7 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 		}
 		return buildVolumeError("verify build image mount", err)
 	}
-	if source == "" || source != unix.ByteSliceToString(st.Mntfromname[:]) || mount != unix.ByteSliceToString(st.Mntonname[:]) {
+	if !slices.Contains(sources, unix.ByteSliceToString(st.Mntfromname[:])) || mount != unix.ByteSliceToString(st.Mntonname[:]) {
 		return buildVolumeError("has no confirmed mount of its backing image", syscall.EBUSY)
 	}
 

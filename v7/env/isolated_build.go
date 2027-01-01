@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -565,6 +566,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// is sealed first, so it can't write unreserved space.
 	defer func() { release() }()
 	var mounted *buildVolume // nil while the build writes to the worker's own disk
+	var usedVolume bool
+	// Attempt-owned caches are removed with the attempt. Their cleanup has
+	// no shared cache recovery to fence a detached-but-still-open image.
+	backgroundEject := runtime.GOOS == "darwin" && !req.AttemptOnly && c.measurements == nil
 	finished := freeOnceCanceled(ctx, stage)
 	defer func() {
 		var pending *BuildCleanupPending
@@ -595,8 +600,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return // unfinished: its installer may be waiting on the volume
 		}
 		defer finished()
-		// A fresh, bounded detach can finish cleanup after cancellation
-		// interrupted the publication detach.
+		if backgroundEject && usedVolume {
+			free := release
+			release = func() {}
+			c.clearBuildStageLater(context.WithoutCancel(ctx), stage, func(ctx context.Context) error {
+				return removeBuildStage(ctx, stage)
+			}, free)
+			return
+		}
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
 			if ctx.Err() != nil {
 				log.Printf("worker: isolated environment %s: staging cleanup deferred: %.1024q", short(r.Key), cleanup.Error())
@@ -727,6 +738,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 		var err error
+		usedVolume = true
 		if mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.Share); err != nil {
 			if errors.Is(err, syscall.ENOSPC) {
 				return err
@@ -745,6 +757,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err := errors.Join(os.RemoveAll(volume), os.RemoveAll(backing)); err != nil {
 			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 		}
+		usedVolume = false
 		release()
 		return reserve()
 	}
@@ -999,11 +1012,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.copyBuildPublication(ctx, req.Share, publish, image, relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
-	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
-		if canceled := ctx.Err(); canceled != nil {
-			return marker{}, canceled
+	if backgroundEject && hold != nil {
+		// RecoverBuilds can charge a stage whose worker exited after publishing.
+		if err := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600); err != nil {
+			return marker{}, err
 		}
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+	}
+	// The verified copy lives on the worker's disk. The old build volume
+	// cannot change it and can be cleared after publication on macOS.
+	if !backgroundEject {
+		if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
+			if canceled := ctx.Err(); canceled != nil {
+				return marker{}, canceled
+			}
+			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+		}
 	}
 	if err := c.publishImageTree(ctx, publish, m, logs); err != nil {
 		return marker{}, err
