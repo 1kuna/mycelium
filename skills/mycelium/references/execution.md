@@ -9,3 +9,5 @@ Use `myce status ID --history` to identify every attempt, and `myce status ID --
 ## Long jobs that can resume
 
 If the program already saves its progress and starts again from it, add `--resumable` (an individual saved entry uses `advanced: {resumable: true, checkpoint: local_files}`). It must load the last save before working, save into `MYCE_CHECKPOINT_DIR`, and save and exit on SIGTERM. Test a restore first. [How to write saves](https://github.com/1kuna/mycelium/blob/main/docs/files.md#resumable-jobs)
+
+For Python jobs, `checkpoint.due()` spaces periodic saves using their size, save time and interruption rate. Save explicitly on a stop and at completion.
