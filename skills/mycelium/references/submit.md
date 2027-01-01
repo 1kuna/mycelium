@@ -16,7 +16,7 @@ Boot and test an iOS simulator in the same job. [Simulator tests](https://github
 
 ## What comes back
 
-New and changed files return to the same places, even after the command fails. Name a large result with `--output PATH`. If you changed a file meanwhile, yours stays and the message says where the other copy is. Mycelium keeps results for 72 hours unless your fleet changed that.
+New and changed files return to the same places, even after failure. Keep a result with `--output PATH` and download it with `--out DIR`. If you edited a file meanwhile, yours stays and the message points to the returned copy. Results stay for 72 hours by default.
 
 ## Several jobs
 
