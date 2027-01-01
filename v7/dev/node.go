@@ -139,6 +139,8 @@ func (n *QueueNode) open() error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.Queue.FileReused(ctx, ref)
+	}), files.OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
+		return n.Queue.ReuseFiles(ctx, refs, present)
 	}))
 	if err != nil {
 		return err

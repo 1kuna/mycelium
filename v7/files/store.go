@@ -44,6 +44,7 @@ type Store struct {
 	liveFile   func(string) bool
 	needLocal  func(string) bool
 	refused    func(stage, remedy string, bytes uint64)
+	reuseFiles func(context.Context, []contract.FileRef, func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error)
 	reused     func(context.Context, contract.FileRef) (bool, error)
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
@@ -103,6 +104,11 @@ func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption 
 // stored, and refuses as retryable bytes retention is removing.
 func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOption {
 	return func(st *Store) { st.reused = fn }
+}
+
+// OnReuseFiles renews retention in one decision for a batch of existing files.
+func OnReuseFiles(fn func(context.Context, []contract.FileRef, func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error)) StoreOption {
+	return func(s *Store) { s.reuseFiles = fn }
 }
 
 // OpenStore opens (creating) the store at root. floor is the free space the

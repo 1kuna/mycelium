@@ -431,6 +431,10 @@ cat verified/r.txt
 	if setup := finished.WorkerSetup; setup == nil || setup.StagingSeconds+setup.PreparationSeconds <= 0 {
 		t.Fatalf("missing worker timing in finished status: %+v", setup)
 	}
+	if timing := finished.ResultTiming; timing == nil || timing.CommandSeconds <= 0 || timing.UploadSeconds <= 0 ||
+		timing.WorkerFinishSeconds < 0 || timing.QueueFinishSeconds < 0 {
+		t.Fatalf("missing or invalid result timing in finished status: %+v", timing)
+	}
 }
 
 // The command returns while both members are still holding a shared lock.

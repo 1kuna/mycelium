@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -94,5 +95,57 @@ func TestFileFencePruning(t *testing.T) {
 	sweep()
 	if n := len(e.q.fence); n != 0 {
 		t.Fatalf("no checks remain, but %d digest fences were kept", n)
+	}
+}
+
+func TestBatchReuseRenewsOnlyStoredFilesAcrossRestart(t *testing.T) {
+	e := newEnv(t)
+	files := []contract.FileRef{ref(1), ref(2), ref(3)}
+	for _, r := range files[:2] {
+		e.blobs.add(r)
+		must(t, e.q.FileStored(e.ctx, r))
+	}
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	reused, err := e.q.ReuseFiles(e.ctx, files, e.blobs.Stat)
+	must(t, err)
+	if !slices.Equal(reused, files[:2]) {
+		t.Fatalf("confirmed %v, want %v", reused, files[:2])
+	}
+	e.reopen()
+	dropped, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
+	must(t, err)
+	if len(dropped) != 0 {
+		t.Fatalf("sweep after restart condemned %v", dropped)
+	}
+}
+
+func TestBatchReuseChecksTheFenceAfterLookingUpBytes(t *testing.T) {
+	e := newEnv(t)
+	older, recent := ref(1), ref(2)
+	e.blobs.add(older, recent)
+	must(t, e.q.FileStored(e.ctx, older))
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	must(t, e.q.FileStored(e.ctx, recent))
+	recentBefore, _, err := e.q.FileLastUse(recent.SHA256)
+	must(t, err)
+	e.clock.Advance(time.Second)
+	reused, err := e.q.ReuseFiles(e.ctx, []contract.FileRef{older, recent}, func(ctx context.Context, r contract.FileRef) (bool, error) {
+		if r == recent {
+			// Condemnation can run here because lookup owns no decision turn.
+			got, err := e.q.CondemnFiles(ctx, e.clock.Now())
+			must(t, err)
+			if !slices.Equal(got, []contract.FileRef{older}) {
+				t.Fatalf("condemned %v", got)
+			}
+		}
+		return e.blobs.Stat(ctx, r)
+	})
+	if len(reused) != 0 || code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("acknowledged batch crossing a sweep: %v, %v", reused, err)
+	}
+	recentAfter, _, err := e.q.FileLastUse(recent.SHA256)
+	must(t, err)
+	if !recentAfter.Equal(recentBefore) {
+		t.Fatal("a refused batch advanced retention for another file")
 	}
 }
