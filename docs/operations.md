@@ -1601,7 +1601,12 @@ pending. Binary convergence continues independently.
 
 After the queue and every expected worker reach the release, the deploy
 script runs `myce skill install` with the signed CLI it just built. It uses
-the release account's default agent folders, including `CODEX_HOME`.
+the release account's default agent folders. Codex uses the shared
+`~/.agents/skills` folder, even with a custom `CODEX_HOME`. After a
+successful shared install, unedited managed copies in `~/.codex/skills` and
+`$CODEX_HOME/skills` move to backups. An edited or unmanaged copy or one
+with extra files stays in place, with a reason in the installer output.
+Passing a folder to `myce skill install DIR` acts on that folder alone.
 A warning and `skill_refresh: failed` in the receipt mean the release still
 succeeded. The installer tries every default folder, and reports any that
 need attention. The installer stages the complete new bundle before moving

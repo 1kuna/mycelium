@@ -61,6 +61,113 @@ func TestSkillStatusAndDryRunDoNotWrite(t *testing.T) {
 	}
 }
 
+func TestSkillDefaultCodexMigration(t *testing.T) {
+	for _, mode := range []string{"untouched", "edited", "extra", "explicit", "custom", "shared blocked"} {
+		t.Run(mode, func(t *testing.T) {
+			home := useSkillTestHome(t)
+			t.Setenv("CODEX_HOME", "")
+			legacy := filepath.Join(home, ".codex", "skills", "mycelium")
+			shared := filepath.Join(home, ".agents", "skills", "mycelium")
+			if err := writeSkill(legacy, bundled()); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			install := func(args ...string) error {
+				out.Reset()
+				return skill(t.Context(), stdio{out: &out, err: io.Discard}, append([]string{"install"}, args...))
+			}
+			expected := string(bundled()["SKILL.md"])
+			switch mode {
+			case "edited":
+				expected = "local edit"
+				writeTestSkillFile(t, legacy, "SKILL.md", expected)
+			case "extra":
+				writeTestSkillFile(t, legacy, "notes.md", "personal notes")
+			case "explicit":
+				dir := filepath.Join(home, "manual", "mycelium")
+				if err := install(dir); err != nil {
+					t.Fatal(err)
+				}
+				checkSkillFile(t, legacy, "SKILL.md", expected)
+				checkSkillFile(t, dir, "SKILL.md", expected)
+				if err := install(); err != nil {
+					t.Fatal(err)
+				}
+				checkSkillFile(t, dir, "SKILL.md", expected)
+				return
+			case "custom":
+				custom := filepath.Join(home, "custom")
+				customSkill := filepath.Join(custom, "skills", "mycelium")
+				t.Setenv("CODEX_HOME", custom)
+				if err := writeSkill(customSkill, bundled()); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeSkill(shared, map[string][]byte{"SKILL.md": []byte("outdated shared copy")}); err != nil {
+					t.Fatal(err)
+				}
+				writeTestSkillFile(t, custom, "config.toml", "# custom settings")
+				if err := install(); err != nil {
+					t.Fatal(err)
+				}
+				checkSkillFile(t, shared, "SKILL.md", expected)
+				checkSkillFile(t, custom, "config.toml", "# custom settings")
+				for _, dir := range []string{legacy, customSkill} {
+					if _, err := os.Stat(dir); !os.IsNotExist(err) {
+						t.Fatalf("legacy copy in %s still active: %v", dir, err)
+					}
+					saved := skillBackups(t, dir, "retired-")
+					if len(saved) != 1 {
+						t.Fatalf("retired copies of %s: %v", dir, saved)
+					}
+					checkSkillFile(t, saved[0], "SKILL.md", expected)
+				}
+				return
+			case "shared blocked":
+				if err := os.MkdirAll(shared, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := install(); err == nil {
+					t.Fatal("installed over an unmanaged shared copy")
+				}
+				checkSkillFile(t, legacy, "SKILL.md", expected)
+				return
+			}
+			if err := install("--dry-run"); err != nil {
+				t.Fatal(err)
+			}
+			checkSkillFile(t, legacy, "SKILL.md", expected)
+			if _, err := os.Stat(shared); !os.IsNotExist(err) {
+				t.Fatalf("dry run created the shared copy: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".local")); !os.IsNotExist(err) {
+				t.Fatalf("dry run created backup state: %v", err)
+			}
+			if err := install(); err != nil {
+				t.Fatal(err)
+			}
+			checkSkillFile(t, shared, "SKILL.md", string(bundled()["SKILL.md"]))
+			if mode != "untouched" {
+				checkSkillFile(t, legacy, "SKILL.md", expected)
+				if mode == "extra" {
+					checkSkillFile(t, legacy, "notes.md", "personal notes")
+				}
+				if !strings.Contains(out.String(), "kept legacy Codex skill because") {
+					t.Fatalf("missing reason for leaving the legacy copy: %q", out.String())
+				}
+				return
+			}
+			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+				t.Fatalf("legacy copy still active: %v", err)
+			}
+			saved := skillBackups(t, legacy, "retired-")
+			if len(saved) != 1 {
+				t.Fatalf("retired backups: %v", saved)
+			}
+			checkSkillFile(t, saved[0], "SKILL.md", expected)
+		})
+	}
+}
+
 func TestSkillRefreshBacksUpWholeFolder(t *testing.T) {
 	useSkillTestHome(t)
 	dir := filepath.Join(t.TempDir(), "skills", "mycelium")
