@@ -43,7 +43,11 @@ Design constraints, chosen by agents unless [DECISIONS](../DECISIONS.md) quotes 
    native commands. No Docker.
 7. **Queue durability.** One plain SQLite database with one writer decides. The
    [failover design](../design-queue-failover.md) keeps full copies of it on
-   other machines. Payload files stay outside that log.
+   other machines. Payload files stay outside that log. Standbys share the
+   joining identity, and the running queue grants the copy key using fleet
+   API credentials and a reported current member ID. Retiring a standby
+   requires replacing the fleet token, joining identity and copy key.
+   [Rotation procedure](../operations.md#run-the-queue-on-more-than-one-machine)
 8. **No timers in waits.** The one exception is a start that failed on a
    machine: that route backs off (§4.4) and the job can start elsewhere. A
    waiting job has one `contract.Reason`; Mycelium-owned reasons carry `By`

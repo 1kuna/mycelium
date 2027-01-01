@@ -1908,32 +1908,37 @@ what was deleted. The home's own files in `standby/` are the same. Its key is
 `queue.key` beside the database at the queue's home, and `queue.key.ID` in the
 NAS folder of the queue's files. The database names the ID of the key it needs,
 so a damaged or wrong file at home is replaced from the NAS, and the one there is
-never overwritten by another. The other members get it from the queue while they
-belong to it, and have it in memory only. Without a NAS, keep a copy of that file
-somewhere safe: if the home's disk is lost, only the running members have it.
+never overwritten by another. Standbys keep the key in memory only. The running
+queue grants the key based on fleet API credentials and a claimed current
+member ID. A home that cannot run the queue uses the shared joining identity,
+the caller's address and the members' voter lists. Without a NAS, keep a copy of
+the key file somewhere safe. If the home's disk is lost, only the running
+members have the key.
 
 With the setting off, the queue's database is a plain file. Its backup always
 is: restoring one needs no key.
 
-**When a machine that held a copy is lost or sold,** the files on its disk can't
-be read without that key. It does keep the fleet token and the queue's joining
-identity, which it needed to become the queue. To make those useless:
+**Retiring a machine that held a copy requires replacing the fleet token,
+joining identity and database key.** Schedule the rotation as maintenance.
 
-1. Set a [`queue` rule](scheduling.md) that leaves the machine out, and run
-   `myce detach NAME`.
-2. Replace the fleet token: run `myce install queue` at the queue's home with
-   `MYCE_TOKEN` set to a new one, and give that to every client that used the old one.
-3. If someone else may have the machine, replace the joining identity too: stop
-   the queue, delete `joining/identity.json` at its home, install the queue again and
-   attach every machine again. Until then, someone with the old one who can also
-   redirect your network's traffic can pose as the queue.
-4. If the machine may have been taken over while it ran, replace the key: turn
-   `standbys` off, delete `queue.key` at the home, and turn it on again.
+1. Exclude the machine with a [`queue` rule](scheduling.md#machine-and-queue-restrictions), revoke
+   its worker credential with `myce detach NAME`, and keep its old queue service
+   off or isolated from the fleet.
+2. While the survivors still use the old credentials, remove `standbys` at home
+   and restart it. Wait until home serves from the plain database and the
+   survivors have given up their old copies. Drain and uninstall workers that
+   need to reattach while they can still contact the old joining address.
+3. Stop home. Set aside the old `queue.key` securely if you need to read historical
+   backups, then remove `queue.key` and `joining/identity.json` from the active
+   queue folder. Run `myce install queue` with a fresh `MYCE_TOKEN`. Give
+   token-based clients the new token and reattach workers using the new joining
+   identity.
+4. Turn `standbys` back on. Home makes a new database key and the eligible
+   survivors get new copies. Check that the old token is rejected, that old
+   joining pins fail, and that the expected members hold copies.
 
-A machine that leaves gets nothing new. It deletes its copy when the queue tells
-it to. One that's cut off keeps the copy as it was then, and while its process
-still runs, the key. Removing a machine doesn't change the key, so it opens later
-copies too. Step 4 changes it.
+A retired machine may still read an old copy with a key it kept. Rotation
+protects copies made with the new key.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it
