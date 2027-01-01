@@ -443,12 +443,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	bareCommand := !strings.ContainsAny(command[0], "/\\")
 	var inferredTools []string
+	var requiresXcode bool
 	// A caller-supplied PATH can point inside the job and supersede the
 	// worker's inventory. Only infer native tools under the normal PATH.
 	// Fan-out children inherit the parent hints. A piece may reach a
 	// different command, so do not infer hints for the whole batch.
 	if !o.NoToolHints && len(commands) == 1 && e.Run.Env["PATH"] == "" && len(cmd.References) == 0 && !cmd.Qualify {
-		inferredTools = names.hostTools(tree, commands[0])
+		inferredTools, requiresXcode = names.hostTools(tree, commands[0])
 	}
 	if bareCommand || len(e.Needs.Tools) != 0 || len(inferredTools) != 0 {
 		locked := e.Environment
@@ -493,7 +494,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				kind == "pixi.lock" && pixiInstalls(locked.Files[kind], tool, e.Targets) {
 				continue
 			}
-			if !slices.Contains(e.Needs.Tools, tool) {
+			if requiresXcode && tool == "xcodebuild" && e.Run.Env["DEVELOPER_DIR"] == "" {
+				requireTool(&e.Spec, tool)
+			} else if !slices.Contains(e.Needs.Tools, tool) {
 				e.ToolHints = append(e.ToolHints, tool)
 			}
 		}
