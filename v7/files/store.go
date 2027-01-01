@@ -811,14 +811,22 @@ func (s *Store) clearUpload(sha string) {
 	}
 }
 
+type uploadKind uint8
+
+const (
+	uploadOrdinary uploadKind = iota
+	uploadInput
+	uploadResult
+)
+
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef, result bool) (uploadState, error) {
+func (s *Store) createUpload(ref contract.FileRef, kind uploadKind) (uploadState, error) {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return uploadState{}, errUploadConflict
 		}
-		if st.Result && !result {
+		if st.Result && s.result != nil && kind == uploadInput {
 			return uploadState{}, staleResultUpload
 		}
 		if st.Size != 0 {
@@ -833,7 +841,7 @@ func (s *Store) createUpload(ref contract.FileRef, result bool) (uploadState, er
 	} else if !missing(err) {
 		return uploadState{}, err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), !result)
+	release, err := s.reserve(uint64(ref.SizeBytes), kind == uploadInput)
 	if err != nil {
 		return uploadState{}, err
 	}
@@ -845,7 +853,7 @@ func (s *Store) createUpload(ref contract.FileRef, result bool) (uploadState, er
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return uploadState{}, err
 	}
-	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes, Result: result}
+	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes, Result: kind == uploadResult}
 	return st, s.writeUpload(st)
 }
 

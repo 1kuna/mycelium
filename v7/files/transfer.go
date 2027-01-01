@@ -431,9 +431,9 @@ func apiError(res *http.Response) error {
 
 // ---- Put ------------------------------------------------------------------
 
-// Upload is the foreground form of Put. It returns a capacity refusal so
-// the caller can report the space the queue needs, and keeps to myce quiet. Worker transfers can
-// keep waiting for space while they hold completed work.
+// Upload is the foreground form of Put. It returns a capacity refusal for
+// a new input so the caller can report the space the queue needs. A transfer
+// that already holds a reservation waits for space to resume.
 // say gets a line for the person waiting when the queue holds the upload up,
 // and slowed gets one when myce quiet does.
 func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, say, slowed func(string)) (contract.FileRef, error) {
@@ -475,7 +475,9 @@ func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef,
 			return err
 		}
 		var api *contract.APIError
-		if !waitForCapacity && errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
+		// A new input refusal belongs to the submitter. A PATCH has an
+		// existing reservation, so keep trying from the verified offset.
+		if !waitForCapacity && offset < 0 && errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
 			return err
 		}
 		if offset > accepted {
@@ -511,6 +513,8 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	if owner, ok := ctx.Value(resultOwner{}).(resultOwner); ok {
 		claim, _ := json.Marshal(owner)
 		headers[resultUpload] = string(claim)
+	} else if t.gentle {
+		headers[inputUploadHeader] = "1"
 	}
 	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, headers)
 	if err != nil {
@@ -554,6 +558,8 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	}
 	if claim := headers[resultUpload]; claim != "" {
 		tus[resultUpload] = claim
+	} else if headers[inputUploadHeader] == "1" {
+		tus[inputUploadHeader] = "1"
 	}
 	tus["Upload-Offset"] = strconv.FormatInt(offset, 10)
 	tus["Content-Type"] = tusContent

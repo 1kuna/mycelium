@@ -126,6 +126,8 @@ func (n *QueueNode) open() error {
 		return n.Queue.NeedsLocalFile(sha)
 	}), files.RequireLocalUpload(func(sha string) bool {
 		return n.Queue.CheckpointNeedsUpload(sha)
+	}), files.AllowResultUpload(func(ref contract.AttemptRef, owner contract.WorkerSession) bool {
+		return n.Queue.ResultUploadAllowed(ref, owner)
 	}), files.OnStored(func(ref contract.FileRef) error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {

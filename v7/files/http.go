@@ -20,14 +20,15 @@ import (
 
 // Wire names of the file routes (contract.RouteUploads and friends).
 const (
-	uploadsPath  = "/api/files/uploads/"
-	blobsPath    = "/api/files/blobs/"
-	tusVersion   = "1.0.0"
-	tusContent   = "application/offset+octet-stream"
-	verifiedHead = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
-	resultUpload = "X-Myce-Result-Upload"
-	joinUpload   = "X-Myce-Join-Upload" // wait for a live writer before reading a competing body
-	jsonLimit    = 8 * mib
+	uploadsPath       = "/api/files/uploads/"
+	blobsPath         = "/api/files/blobs/"
+	tusVersion        = "1.0.0"
+	tusContent        = "application/offset+octet-stream"
+	verifiedHead      = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
+	resultUpload      = "X-Myce-Result-Upload"
+	inputUploadHeader = "X-Myce-Input-Upload"
+	joinUpload        = "X-Myce-Join-Upload" // wait for a live writer before reading a competing body
+	jsonLimit         = 8 * mib
 )
 
 type resultOwner struct {
@@ -41,14 +42,22 @@ func ForResult(ctx context.Context, ref contract.AttemptRef, session contract.Wo
 }
 
 var staleResultUpload = &contract.APIError{
-	Status: http.StatusConflict, Code: "request_stale", Message: "resuming a result upload requires a current exited attempt",
+	Status: http.StatusConflict, Code: contract.CodeRequestStale, Message: "resuming a result upload requires a current exited attempt",
 }
 
-func (s *Store) canUploadResult(r *http.Request) bool {
-	claim := r.Header.Get(resultUpload)
-	var owner resultOwner
-	return claim != "" && s.result != nil && json.Unmarshal([]byte(claim), &owner) == nil &&
-		s.result(owner.AttemptRef, owner.WorkerSession)
+func (s *Store) uploadKind(r *http.Request) uploadKind {
+	if claim := r.Header.Get(resultUpload); claim != "" {
+		var owner resultOwner
+		if s.result != nil && json.Unmarshal([]byte(claim), &owner) == nil &&
+			s.result(owner.AttemptRef, owner.WorkerSession) {
+			return uploadResult
+		}
+		return uploadInput
+	}
+	if r.Header.Get(inputUploadHeader) == "1" {
+		return uploadInput
+	}
+	return uploadOrdinary
 }
 
 // Handler serves every /api/files/ route: tus uploads, blob reads, the
@@ -508,7 +517,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	st, err := s.createUpload(ref, s.canUploadResult(r))
+	st, err := s.createUpload(ref, s.uploadKind(r))
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -545,9 +554,10 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		uploadReadFailure(w, err)
 		return
 	}
-	// Result sessions remain content-addressed. Only a current exited
-	// attempt can continue a reservation made with result headroom.
-	if st.Result && !s.canUploadResult(r) {
+	// A result session's digest and reserved size survive a worker or
+	// queue upgrade. An older sender can finish that reservation, while
+	// a sender using the newer headers must present a current result claim.
+	if st.Result && s.result != nil && s.uploadKind(r) == uploadInput {
 		writeFailure(w, staleResultUpload)
 		return
 	}

@@ -1598,6 +1598,14 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 	return a
 }
 
+// ResultUploadAllowed checks the committed ownership and exit phase.
+func (q *Queue) ResultUploadAllowed(ref contract.AttemptRef, owner contract.WorkerSession) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	a := q.current(ref, owner.Machine, owner.Session)
+	return a != nil && a.Phase == contract.PhaseExited
+}
+
 // publicationFence distinguishes a suspended original from a settled one.
 // An overdue settlement must commit before returning stale to the worker.
 func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session string) error {

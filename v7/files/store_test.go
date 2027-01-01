@@ -548,7 +548,7 @@ func rawRequest(t *testing.T, q *queueSide, method, path string, body []byte, he
 func create(t *testing.T, q *queueSide, ref contract.FileRef) *http.Response {
 	return rawRequest(t, q, http.MethodPost, uploadsPath, nil, map[string]string{
 		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10),
-		"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)) + ",purpose " + base64.StdEncoding.EncodeToString([]byte("job-input")),
+		"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)), inputUploadHeader: "1",
 	})
 }
 
@@ -884,6 +884,94 @@ func TestInputAdmissionLeavesRoomForResults(t *testing.T) {
 	readBlob(t, q.store, got, string(data))
 }
 
+func TestAdmittedInputWaitsForTheHardFloor(t *testing.T) {
+	q := newQueueSide(t)
+	var free atomic.Uint64
+	const total = 512 * gib
+	floor := Floor(total)
+	free.Store(floor + mib)
+	q.store.disk = func(string) (uint64, uint64, error) { return free.Load(), total, nil }
+	data := []byte("input admitted before pressure")
+	ref := refOf(data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	headers := map[string]string{"Tus-Resumable": tusVersion, "Content-Type": tusContent, "Upload-Offset": "0"}
+	path := uploadsPath + ref.SHA256
+	if res := rawRequest(t, q, http.MethodPatch, path, data[:5], headers); res.StatusCode != http.StatusNoContent {
+		t.Fatal(res.Status)
+	}
+	free.Store(floor - 1)
+	refused := make(chan struct{})
+	var signal sync.Once
+	hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+		res, err := q.srv.Client().Transport.RoundTrip(r)
+		if err == nil && r.Method == http.MethodPatch && res.StatusCode == http.StatusInsufficientStorage {
+			signal.Do(func() { close(refused) })
+		}
+		return res, err
+	})}
+	file := filepath.Join(t.TempDir(), "input")
+	writeFile(t, file, data)
+	f, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := Upload(ctx, q.srv.URL, "secret-token", hc, f, nil, nil)
+		done <- err
+	}()
+	select {
+	case <-refused:
+	case err := <-done:
+		t.Fatalf("upload returned before space recovered: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	res := rawRequest(t, q, http.MethodHead, path, nil, map[string]string{"Tus-Resumable": tusVersion})
+	if got := res.Header.Get("Upload-Offset"); got != "5" {
+		t.Fatalf("offset during pressure = %q, want 5", got)
+	}
+	free.Store(floor + mib)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, q.store, ref, string(data))
+}
+
+func TestUploadAdmissionWithMixedVersions(t *testing.T) {
+	const total = 512 * gib
+	claim := ForResult(t.Context(), contract.AttemptRef{Job: "job", Attempt: 1},
+		contract.WorkerSession{Machine: "worker", Session: "current"})
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		opts []StoreOption
+	}{
+		{"legacy sender", t.Context(), []StoreOption{AllowResultUpload(func(contract.AttemptRef, contract.WorkerSession) bool { return false })}},
+		{"legacy receiver", claim, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newQueueSide(t, tc.opts...)
+			q.store.disk = func(string) (uint64, uint64, error) { return cleanLine(total) - mib, total, nil }
+			data := []byte("completed across versions")
+			path := filepath.Join(t.TempDir(), "result")
+			writeFile(t, path, data)
+			ctx, cancel := context.WithTimeout(tc.ctx, 4*time.Second)
+			defer cancel()
+			ref, err := putPath(ctx, q.t, path)
+			if err != nil || ref != refOf(data) {
+				t.Fatalf("result upload: %v, %v", ref, err)
+			}
+			readBlob(t, q.store, ref, string(data))
+		})
+	}
+}
+
 func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	var extra uint64
 	q := newQueueSide(t)
@@ -958,7 +1046,7 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	}
 	const body = "accepted after the index commit"
 	ref := refOf([]byte(body))
-	st, err := store.createUpload(ref, false)
+	st, err := store.createUpload(ref, uploadOrdinary)
 	if err != nil {
 		t.Fatal(err)
 	}

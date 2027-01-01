@@ -32,7 +32,7 @@ import (
 
 func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 	modes := []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue", "publish retry",
-		"restart after 1s save", "restart after 40ms save", "unavailable after 40ms save"}
+		"restart after 1s save", "restart after 40ms save", "unavailable after 40ms save", "result headroom"}
 	legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
 	if legacy != "" {
 		modes = append(modes, "legacy worker")
@@ -61,7 +61,11 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			coldRoot := t.TempDir()
 			share, offline := filepath.Join(coldRoot, "share"), filepath.Join(coldRoot, "offline")
 			must(os.Mkdir(share, 0700))
-			const total, partSize = 200 << 30, 12 << 10
+			const partSize = 12 << 10
+			total := uint64(200 << 30)
+			if mode == "result headroom" {
+				total = 512 << 30
+			}
 			floor := files.Floor(total)
 			previous, payload := "previous", strings.Repeat("x", partSize)
 			fileRef := func(data string) contract.FileRef {
@@ -92,7 +96,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			}
 			files.WithDiskUsage(func(string) (uint64, uint64, error) { return free.Load(), total, nil })(n.store)
 			cold := n.store.WithColdTier(share, "", 1, n.Queue, coldClock, nil)
-			if mode != "local offline" {
+			if mode != "local offline" && mode != "result headroom" {
 				must(n.Blobs.Put(ctx, strings.NewReader(payload), ref))
 				coldCtx, stopCold := context.WithCancel(ctx)
 				coldDone := make(chan struct{})
@@ -331,6 +335,23 @@ while true; do sleep 1; done
 			if mode == "local offline" {
 				must(os.Rename(share, offline))
 			}
+			var output contract.Job
+			if mode == "result headroom" {
+				free.Store(floor + 8<<20)
+				path := filepath.Join(t.TempDir(), "input")
+				must(os.WriteFile(path, []byte("new input"), 0600))
+				_, err := c.PutPath(ctx, path)
+				var api *contract.APIError
+				if !errors.As(err, &api) || api.Status != http.StatusInsufficientStorage {
+					t.Fatalf("new input below the cleanup target: %v", err)
+				}
+				output, err = c.Submit(ctx, contract.Spec{
+					Name: "output below cleanup target", Project: "test",
+					Run:     contract.RunSpec{Command: []string{"sh", "-c", "printf finished > result"}},
+					Outputs: map[string]string{"result": "result"},
+				}, "")
+				must(err)
+			}
 			var finishCopies func()
 			if mode == "second copy" {
 				n.store.RequireSecondCopies()
@@ -388,6 +409,19 @@ while true; do sleep 1; done
 			})
 			if job.Progress != want || mode != "capacity" && attempts.Load() == 0 {
 				t.Fatalf("paused with generation %d after %d final publications, want %d", job.Progress, attempts.Load(), want)
+			}
+			if mode == "result headroom" {
+				wait("the finished result", func() bool {
+					output, err = c.Job(ctx, output.ID, "")
+					must(err)
+					return output.State.Terminal()
+				})
+				result := output.OutputRefs["result"]
+				if output.State != contract.StateSucceeded || !result.SameBytes(fileRef("finished")) {
+					t.Fatalf("finished output: %s, %v, %v", output.State, result, output.ExecutionCause)
+				}
+				must(c.Get(ctx, result, filepath.Join(t.TempDir(), "result")))
+				must(c.Get(ctx, ref, filepath.Join(t.TempDir(), "final-save")))
 			}
 			if mode == "publish retry" && attempts.Load() < 2 {
 				t.Fatal("the final checkpoint was accepted without retrying publication")
