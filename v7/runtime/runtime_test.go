@@ -1976,9 +1976,13 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		cooperative bool
+		eof         bool
+		termFirst   bool
 	}{
 		{name: "ordinary"},
 		{name: "intel", cooperative: true},
+		{name: "intel EOF", cooperative: true, eof: true},
+		{name: "intel EOF after TERM", cooperative: true, eof: true, termFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1992,9 +1996,10 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 			}
 			p := plan{Members: []member{
 				{Name: "early", Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
-					`while [ ! -f fail ]; do sleep .02; done; exit 1`}},
+					`trap 'echo TERM >> sidecar-term' TERM; touch sidecar-ready
+while [ ! -f fail ] && [ ! -f finish ]; do sleep .02; done; exit 1`}},
 				{Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
-					`trap 'touch term' TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`}},
+					`trap 'echo TERM >> term' TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`}},
 			}}
 			// Exercise the launcher's real Intel policy without opening a card.
 			if tc.cooperative {
@@ -2037,16 +2042,37 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 				<-ended
 			})
 			waitFor(t, "main installs its TERM trap", func() bool { return hasFile("ready") })
+			waitFor(t, "sidecar installs its TERM trap", func() bool { return hasFile("sidecar-ready") })
 			failedAt := time.Now()
-			if err := makeFile("fail"); err != nil {
-				t.Fatal(err)
+			if tc.eof {
+				awaitSignals := func() {
+					waitFor(t, "both groups receive TERM", func() bool { return hasFile("term") && hasFile("sidecar-term") })
+				}
+				if tc.termFirst {
+					if _, err := io.WriteString(input, "term\n"); err != nil {
+						t.Fatal(err)
+					}
+					awaitSignals()
+				}
+				if err := input.Close(); err != nil {
+					t.Fatal(err)
+				}
+				awaitSignals()
+			} else {
+				if err := makeFile("fail"); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "sidecar failure sends TERM", func() bool { return hasFile("term") })
 			}
-			waitFor(t, "sidecar failure sends TERM", func() bool { return hasFile("term") })
 			if tc.cooperative {
+				hold := sidecarGrace + 500*time.Millisecond
+				if tc.eof {
+					hold = 250 * time.Millisecond
+				}
 				select {
 				case <-ended:
 					t.Fatal("Intel launcher ended while its main command was still running")
-				case <-time.After(sidecarGrace + 500*time.Millisecond):
+				case <-time.After(hold):
 				}
 				if err := makeFile("finish"); err != nil {
 					t.Fatal(err)
@@ -2064,6 +2090,17 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 			dec := json.NewDecoder(result)
 			if err := errors.Join(dec.Decode(&started), dec.Decode(&exit)); err != nil {
 				t.Fatal(err)
+			}
+			if tc.eof {
+				if started.Started == nil || exit.Detail != "supervisor_gone" || exit.Code != 125 || exit.Signaled {
+					t.Fatalf("unexpected supervisor EOF status: %+v", exit)
+				}
+				for _, name := range []string{"term", "sidecar-term"} {
+					if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != "TERM\n" {
+						t.Errorf("%s = %q, %v; want one TERM", name, got, err)
+					}
+				}
+				return
 			}
 			if started.Started == nil || exit.Fault != faultSidecar || !strings.Contains(exit.Cause, "sidecar early exited") {
 				t.Fatalf("sidecar failure lost: %+v", exit)
