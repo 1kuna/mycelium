@@ -127,13 +127,10 @@ func buildImageMountSource(ctx context.Context, image, mount string) (string, er
 	if err := json.Unmarshal(data, &inventory); err != nil {
 		return "", err
 	}
-	// hdiutil can report either the original path or a /private alias.
-	resolvedImage := filepath.Join(filepath.Dir(mount), filepath.Base(image))
-	originalMount := filepath.Join(filepath.Dir(image), filepath.Base(mount))
 	var source string
 	found := false
 	for _, entry := range inventory.Images {
-		if entry.Path != image && entry.Path != resolvedImage {
+		if !sameBuildVolumePath(entry.Path, image) {
 			continue
 		}
 		if found {
@@ -147,7 +144,7 @@ func buildImageMountSource(ctx context.Context, image, mount string) (string, er
 			if entity.Mount == "" {
 				continue
 			}
-			if entity.Mount != mount && entity.Mount != originalMount {
+			if !sameBuildVolumePath(entity.Mount, mount) {
 				return "", fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
 			}
 			if entity.Device == "" {
@@ -165,31 +162,56 @@ func buildImageMountSource(ctx context.Context, image, mount string) (string, er
 	return source, nil
 }
 
+// hdiutil can report a path alias such as /var for /private/var.
+func sameBuildVolumePath(reported, resolved string) bool {
+	if reported == resolved {
+		return true
+	}
+	if filepath.Base(reported) != filepath.Base(resolved) {
+		return false
+	}
+	path, err := filepath.EvalSymlinks(reported)
+	return err == nil && path == resolved
+}
+
 func unmountBuildVolume(ctx context.Context, work string) error {
 	return detachBuildVolumeByMount(ctx, work, buildImageMountSource)
 }
 
 func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(context.Context, string, string) (string, error)) error {
-	stage := filepath.Dir(work)
+	stage, err := filepath.EvalSymlinks(filepath.Dir(work))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	mount := filepath.Join(stage, filepath.Base(work))
 	image := filepath.Join(stage, buildVolumeBacking)
-	mounted, locked, err := macBuildVolumeState(stage, work, image)
+	mounted, locked, err := macBuildVolumeState(stage, mount, image)
 	if err != nil || !mounted && !locked {
 		return err
 	}
 	if !locked {
 		return buildVolumeError("has no confirmed mount of its backing image", syscall.EBUSY)
 	}
-	resolved, err := filepath.EvalSymlinks(stage)
-	if err != nil {
-		return err
-	}
-	mount := filepath.Join(resolved, filepath.Base(work))
 	source, err := findSource(ctx, image, mount)
 	if err != nil {
 		return errors.Join(buildVolumeError("find build image mount", err), syscall.EBUSY)
 	}
 	if !mounted && source == "" {
-		return remountBuildImage(ctx, filepath.Join(resolved, buildVolumeBacking), mount)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Once we start remounting, finish checking and ejecting in this attempt.
+		ctx = context.WithoutCancel(ctx)
+		if err := remountBuildImage(ctx, image, mount); err != nil {
+			return err
+		}
+		source, err = findSource(ctx, image, mount)
+		if err != nil {
+			return errors.Join(buildVolumeError("find remounted build image", err), syscall.EBUSY)
+		}
 	}
 	var st unix.Statfs_t
 	if err := unix.Statfs(mount, &st); err != nil {
@@ -204,7 +226,7 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 
 	// Eject by private mount point and verify both states afterward.
 	detachErr := runHdiutil(ctx, "detach", mount)
-	mounted, locked, err = macBuildVolumeState(stage, work, image)
+	mounted, locked, err = macBuildVolumeState(stage, mount, image)
 	if err != nil {
 		if detachErr != nil {
 			return fmt.Errorf("%w (detach backing file: %v)", err, detachErr)
@@ -221,8 +243,7 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 }
 
 // A normal eject can unmount the filesystem and still leave the image
-// attached. Mount that writable image by backing path, then have the next
-// attempt verify the mount in the same way as any other eject.
+// attached. Mount that writable image by its backing path.
 func remountBuildImage(ctx context.Context, image, mount string) error {
 	if err := os.Mkdir(mount, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return buildVolumeError("restore stage mount directory", err)
@@ -244,7 +265,7 @@ func remountBuildImage(ctx context.Context, image, mount string) error {
 	if err := runHdiutil(ctx, "attach", "-readwrite", "-nobrowse", "-owners", "on", "-mountpoint", mount, image); err != nil {
 		return errors.Join(buildVolumeError("remount backing image", err), syscall.EBUSY)
 	}
-	return buildVolumeError("recheck remounted image before detach", syscall.EBUSY)
+	return nil
 }
 
 func macBuildVolumeState(stage, work, image string) (mounted, locked bool, err error) {

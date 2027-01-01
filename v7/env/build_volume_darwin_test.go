@@ -133,9 +133,31 @@ func TestBuildStageRecoversImageWithoutMountedVolume(t *testing.T) {
 	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || !locked {
 		t.Fatalf("expected an attached-only image: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
-	if err := detachBuildVolume(t.Context(), stage, unmountBuildVolume); err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = detachBuildVolumeByMount(ctx, v.work, func(context.Context, string, string) (string, error) {
+		cancel()
+		return "", nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation before remount returned %v", err)
 	}
+	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || !locked {
+		t.Fatalf("canceled detach changed the image: mounted=%t locked=%t err=%v", mounted, locked, err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		err := retryBuildVolumeDetach(0, func() error {
+			attempts++
+			if attempts < 5 {
+				return syscall.EBUSY
+			}
+			return unmountBuildVolume(t.Context(), v.work)
+		}, func() (bool, error) { return true, nil })
+		if err != nil || attempts != 5 {
+			t.Fatalf("detach on the last attempt: attempts=%d err=%v", attempts, err)
+		}
+	})
 	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || locked {
 		t.Fatalf("expected the image to be detached: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
@@ -201,7 +223,13 @@ func TestDetachStoppedMacBuildVolumes(t *testing.T) {
 		if err := DetachStoppedMacBuildVolumes(t.Context(), state); !errors.Is(err, syscall.EBUSY) {
 			t.Fatalf("uninstall must retain a relocated image: %v", err)
 		}
+		if err := removeBuildStage(t.Context(), ownedStage); !errors.Is(err, syscall.EBUSY) {
+			t.Fatalf("cleanup must retain a relocated image: %v", err)
+		}
 	})
+	if _, err := os.Stat(owned.image); err != nil {
+		t.Fatalf("failed cleanup removed the backing file: %v", err)
+	}
 	if mounted, locked, err := macBuildVolumeState(ownedStage, relocated, owned.image); err != nil || !mounted || !locked {
 		t.Fatalf("relocated image was disturbed: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
