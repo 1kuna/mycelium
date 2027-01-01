@@ -480,7 +480,7 @@ func TestSuiteTools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "", "")
+		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "", "", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +503,7 @@ func TestSuiteTools(t *testing.T) {
 	}
 	sent := t.TempDir()
 	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
-	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", "", "", false); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
 		t.Fatalf("sent scripts: %+v, %v", s, err)
 	}
 	// go.mod decides, even where this machine has an older Go. With no way to
@@ -522,7 +522,7 @@ func TestSuiteTools(t *testing.T) {
 	writeFiles(t, mod, map[string]string{"go.mod": "module x\n\ngo 1.99.0\n"})
 	if tree, _, err := worktree(ctx, mod, source{}, false); err != nil {
 		t.Fatal(err)
-	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
+	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", "", "", false); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
 		t.Fatalf("impossible version: %v", err)
 	}
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
@@ -601,7 +601,7 @@ func TestSuiteTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ command, supplied string }{{"uv run a.py", "uv 0.9"}, {"ffmpeg -version", ""}} {
-		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "")
+		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "", false)
 		if err != nil || strings.Join(s.supplied, ",") != tc.supplied || s.note != "" {
 			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
@@ -705,6 +705,50 @@ func TestSuiteTools(t *testing.T) {
 			}
 			if !slices.Equal(sub.Spec.Needs.Tools, want) || !slices.Equal(d.Notes, notes) || len(d.Inferred.Supplied) != 0 {
 				t.Fatalf("supplied %v, host tools %v, notes %v", d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes)
+			}
+		})
+	}
+}
+
+func TestPortableCommandScopesNestedPixiLock(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"ci/pixi.toml": "[workspace]\nplatforms = ['linux-64']\n",
+		"ci/pixi.lock": "version: 6\n",
+		"ci/test.sh":   "echo ok\n",
+		"test.sh":      "echo ok\n",
+	})
+	t.Chdir(root)
+	for _, tc := range []struct {
+		name, script, lock, system string
+		wantLock                   string
+	}{
+		{name: "root script", script: "./test.sh"},
+		{name: "bare command"},
+		{name: "scoped script", script: "ci/test.sh", wantLock: "ci/pixi.lock"},
+		{name: "explicit lock", lock: "ci/pixi.lock", wantLock: "ci/pixi.lock"},
+		{name: "explicit system", system: "linux", wantLock: "ci/pixi.lock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := []string{"sh", "-c", "true"}
+			if tc.script != "" {
+				command = []string{"sh", tc.script}
+			}
+			sub, _, err := Portable(t.Context(), PortableOptions{
+				Command: command, Lock: tc.lock, OS: tc.system, Project: "p", Resolve: true,
+			}, contract.Overrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := sub.Spec
+			if spec.Environment.LockFile != tc.wantLock {
+				t.Fatalf("lock = %q, want %q", spec.Environment.LockFile, tc.wantLock)
+			}
+			if tc.wantLock == "" && len(spec.Targets) != 0 {
+				t.Fatalf("unscoped lock constrained targets: %+v", spec.Targets)
+			}
+			if tc.wantLock != "" && (!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}) ||
+				tc.system == "" && !spec.HasPlacementReason("targets")) {
+				t.Fatalf("scoped lock targets: %+v, reasons: %v", spec.Targets, spec.RequirementReasons)
 			}
 		})
 	}

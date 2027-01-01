@@ -117,7 +117,7 @@ func asksGit(ctx context.Context, root, tree string) bool {
 
 // toolLock is the project's own declaration of its tools: pixi.lock in the
 // root, or else the only one below the directory of the script that runs.
-func toolLock(files, command []string) string {
+func toolLock(files, command []string, allowUnscoped bool) string {
 	if slices.Contains(files, "pixi.lock") {
 		return "pixi.lock"
 	}
@@ -127,6 +127,9 @@ func toolLock(files, command []string) string {
 			dir = path.Dir(name) + "/"
 			break
 		}
+	}
+	if dir == "" && !allowUnscoped {
+		return ""
 	}
 	var locks []string
 	for _, name := range files {
@@ -456,7 +459,7 @@ func lockedTool(e contract.Environment, tool string, on []contract.ExecutionTarg
 	}
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string, declared ...string) (suite, error) {
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string, preserveScope bool, declared ...string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
@@ -499,7 +502,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		return s, nil
 	}
 	if s.lock == "" {
-		if s.lock = toolLock(files, command); s.lock == "" {
+		if s.lock = toolLock(files, command, preserveScope || system != ""); s.lock == "" {
 			if slices.ContainsFunc(declared, func(tool string) bool { return packages[tool] != "" }) {
 				withDeclared := maps.Clone(tools)
 				for _, tool := range declared {

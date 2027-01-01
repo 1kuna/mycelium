@@ -3,6 +3,8 @@ entries:
         advanced:
             keep_on_failure:
                 - gate-failures.txt
+            requirement_reasons:
+                target: The full Linux gate includes Linux-native tests and verifies Linux piece receipts.
         checks:
             result:
                 - grep
@@ -62,6 +64,8 @@ entries:
         advanced:
             keep_on_failure:
                 - gate-failures.txt
+            requirement_reasons:
+                target: The full macOS gate includes Darwin-native tests.
         checks:
             result:
                 - grep
@@ -95,6 +99,8 @@ entries:
         advanced:
             keep_on_failure:
                 - gate-failures.txt
+            requirement_reasons:
+                target: The quick Linux gate takes a test selection built for Linux.
         checks:
             result:
                 - grep
@@ -154,20 +160,12 @@ entries:
                 - scripts/go-test-profile.sh
             env:
                 GOMAXPROCS: "2"
-        targets:
-            - arch: amd64
-              os: linux
-              platform: cpu
-            - arch: arm64
-              os: linux
-              platform: cpu
-            - arch: arm64
-              os: darwin
-              platform: cpu
     mycelium-core-linux:
         advanced:
             keep_on_failure:
                 - gate-failures.txt
+            requirement_reasons:
+                target: The Linux release shards include Linux-native tests.
         checks:
             result:
                 - grep
@@ -213,6 +211,8 @@ entries:
         advanced:
             keep_on_failure:
                 - gate-failures.txt
+            requirement_reasons:
+                target: The macOS release shards include Darwin-native tests.
         checks:
             result:
                 - grep
