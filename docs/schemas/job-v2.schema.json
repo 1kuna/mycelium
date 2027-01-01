@@ -3176,6 +3176,11 @@
           "$ref": "#/$defs/VerifiedCheckpoint",
           "x-contract": "diagnostic"
         },
+        "last_wait_reason": {
+          "description": "Last recorded placement wait code before the current attempt's command started. Omitted when no wait was recorded.",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "launch_capacity_wait": {
           "additionalProperties": {
             "$ref": "#/$defs/LaunchCapacityWait"

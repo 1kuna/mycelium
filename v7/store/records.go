@@ -292,6 +292,7 @@ type Attempt struct {
 	Class         string                           `json:"class"`
 	Resumable     bool                             `json:"resumable,omitempty"`
 
+	LastWaitReason    string                       `json:"last_wait_reason,omitempty"` // placement reason before this grant
 	GrantedAt         time.Time                    `json:"granted_at"`
 	ForecastStart     time.Time                    `json:"forecast_start,omitzero"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`

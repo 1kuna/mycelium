@@ -600,6 +600,7 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 		out.DeviceExclusive = &whole
 	}
 	if cur.StartedAt != nil {
+		out.LastWaitReason = cur.LastWaitReason
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
 	}
 	if cur.EndedAt == nil {

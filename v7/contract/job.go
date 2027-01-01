@@ -146,6 +146,7 @@ type Job struct {
 	// other attempt shared them while it held them (contract.SharesDevice);
 	// false when it could share them. Absent when no attempt record is known.
 	DeviceExclusive *bool      `json:"device_exclusive,omitempty"`
+	LastWaitReason  string     `json:"last_wait_reason,omitempty"` // placement reason before the current command start
 	AssignedAt      *time.Time `json:"assigned_at,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	WorkerStartedAt *time.Time `json:"worker_started_at,omitempty"`
