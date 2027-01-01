@@ -2747,6 +2747,10 @@ func TestPortableNativeVariants(t *testing.T) {
 		return *request.Spec
 	}
 	base := resolve()
+	gpu := resolve("--gpu", "--lock", "none")
+	if want := []string{"cuda", "metal", "xpu"}; !slices.Equal(gpu.Needs.Platform.Required, want) {
+		t.Fatalf("GPU platforms = %v, want %v", gpu.Needs.Platform.Required, want)
+	}
 	t.Run("native builds honor the requested system", func(t *testing.T) {
 		spec := resolve("--os", "linux/amd64")
 		variants, err := env.Variants(spec, nil)

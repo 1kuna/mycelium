@@ -11,8 +11,31 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 )
+
+func TestOptionalGPUPreservesOptionAndCommandValues(t *testing.T) {
+	for _, tc := range []struct {
+		args       []string
+		gpu, value string
+		payload    []string
+	}{
+		{[]string{"--gpu", "--", "echo", "--gpu"}, author.InferGPU, "", []string{"echo", "--gpu"}},
+		{[]string{"--gpu", "--wait", "--", "echo"}, author.InferGPU, "", []string{"echo"}},
+		{[]string{"--gpu", "cuda", "--wait", "--", "echo"}, "cuda", "", []string{"echo"}},
+		{[]string{"--gpu=xpu", "--", "echo"}, "xpu", "", []string{"echo"}},
+		{[]string{"--value", "--gpu", "--", "echo"}, "", "--gpu", []string{"echo"}},
+	} {
+		f := flag.NewFlagSet("run", flag.ContinueOnError)
+		gpu := f.String("gpu", "", "")
+		value := f.String("value", "", "")
+		f.Bool("wait", false, "")
+		if err := f.Parse(optionalGPU(f, tc.args)); err != nil || *gpu != tc.gpu || *value != tc.value || !slices.Equal(f.Args(), tc.payload) {
+			t.Errorf("%q: gpu = %q, value = %q, argv = %q, err = %v", tc.args, *gpu, *value, f.Args(), err)
+		}
+	}
+}
 
 func TestOptionHintsRespectArgumentBoundaries(t *testing.T) {
 	for _, tc := range []struct {

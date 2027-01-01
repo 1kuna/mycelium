@@ -80,7 +80,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 		return nil
 	})
 	platform := f.String("platform", "", "require one supported entry platform for this run")
-	gpu := f.String("gpu", "", "cuda, xpu or metal (default: CPU only)")
+	gpu := f.String("gpu", "", "request a GPU, optionally name cuda, xpu or metal")
 	cpu := f.Int("cpu", 0, "runtime thread hint")
 	project := f.String("project", "default", "job project (saved entries use their declared project)")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
@@ -132,7 +132,7 @@ Options:`)
 	}
 	f.Usage = func() {}
 	f.SetOutput(io.Discard)
-	if err := parseOptions(f, args); err != nil {
+	if err := parseOptions(f, optionalGPU(f, args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			usage(*helpAll)
 			return err
@@ -341,8 +341,10 @@ Options:`)
 		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
 	case isSet(f, "cpu") && *cpu <= 0:
 		return errors.New("cpu must be positive")
-	case *gpu != "" && !slices.Contains([]string{"cuda", "xpu", "metal"}, *gpu):
+	case *gpu != "" && *gpu != author.InferGPU && !slices.Contains([]string{"cuda", "xpu", "metal"}, *gpu):
 		return errors.New("gpu must be cuda, xpu or metal")
+	case *gpu == author.InferGPU && !*portable:
+		return fail(exitUsage, "--gpu found no project setup to inspect. Use --gpu cuda, --gpu xpu or --gpu metal")
 	}
 	if *deadline != "" {
 		if _, err := time.Parse(time.RFC3339, *deadline); err != nil {
@@ -847,6 +849,8 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	}
 	var progress waitProgress
 	retries := retryNotes{client: c, job: id}
+	var streamed logSummary
+	attempt := -1
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if err := retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State)); err != nil {
@@ -866,6 +870,11 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 			if err := retries.show(ctx, s.err, l.Attempt); err != nil {
 				return err
 			}
+			if l.Attempt != attempt {
+				attempt = l.Attempt
+				streamed = logSummary{limit: outcomeBytes, failed: true}
+			}
+			streamed.add(l.Text)
 			_, err := fmt.Fprint(s.out, l.Text)
 			return err
 		})
@@ -895,8 +904,15 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 		}
 		return err
 	}
+	streamedLog := ""
+	if !summary && last.State == contract.StateFailed {
+		if streamed.line.Len() > 0 {
+			streamed.endLine()
+		}
+		streamedLog, _, _ = streamed.finish()
+	}
 	if author.JobReturns(id) {
-		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
+		return returned(ctx, s, c, id, last, summary, out, logsOff, limit, streamedLog)
 	}
 	if out == "" && last.State == contract.StateSucceeded {
 		showResultFiles(s.err, id, last.ResultFiles)
@@ -920,7 +936,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
-		return attachedFailure(ctx, c, j, 0, false, false)
+		return attachedFailure(ctx, c, j, 0, false, false, streamedLog)
 	}
 	if out == "" {
 		_, err := fmt.Fprintln(s.err, waitLine(last))
@@ -946,10 +962,10 @@ func printSummary(ctx context.Context, s stdio, c *client.Client, j contract.Job
 		head, detail, note := commandOutcome(ctx, c, j, limit)
 		return printOutcome(s, head, detail, note)
 	}
-	return attachedFailure(ctx, c, j, limit, true, false)
+	return attachedFailure(ctx, c, j, limit, true, false, "")
 }
 
-func attachedFailure(ctx context.Context, c *client.Client, j contract.Job, limit int, summary, filesReturned bool) error {
+func attachedFailure(ctx context.Context, c *client.Client, j contract.Job, limit int, summary, filesReturned bool, streamedLog string) error {
 	if filesReturned {
 		j = afterFileReturn(j)
 	}
@@ -963,6 +979,7 @@ func attachedFailure(ctx context.Context, c *client.Client, j contract.Job, limi
 		return fail(commandExit(j), "%s", clauses("\n", pieces, detail, head))
 	}
 	head, detail := failedCommandOutcome(ctx, c, j, limit, true)
+	detail = clauses("\n", detail, gpuFailureHint(j, streamedLog))
 	return fail(commandExit(j), "%s", clauses("\n", detail, head))
 }
 
@@ -980,7 +997,7 @@ func printOutcome(s stdio, head, detail, note string) error {
 
 // returned ends an attached project command: its answer, and the files it
 // wrote, whether it passed or not.
-func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string, logsOff bool, limit int) error {
+func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string, logsOff bool, limit int, streamedLog string) error {
 	j, err := c.Job(ctx, last.ID, "")
 	if err != nil {
 		return fail(exitInfra, "%s\n%s", waitLine(last), err)
@@ -1027,7 +1044,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		_, err := fmt.Fprintln(s.err, waitLine(last))
 		return err
 	}
-	return attachedFailure(ctx, c, j, 0, false, true)
+	return attachedFailure(ctx, c, j, 0, false, true, streamedLog)
 }
 
 // trialOutcomes prints what each trial said under its name.
