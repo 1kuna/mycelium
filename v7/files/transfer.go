@@ -35,6 +35,11 @@ import (
 const (
 	recoveryPeriod = time.Second
 	maxRetransmit  = 60 * time.Second
+
+	// A stored-blob HEAD can wait for a durable queue decision. Use the
+	// control client's initial four-period response window, not the floor
+	// for streams that can report progress.
+	blobHeadWindow = 4 * recoveryPeriod
 )
 
 type transfer struct {
@@ -152,8 +157,8 @@ type pace struct {
 	failures  int
 }
 
-func (p *pace) window() time.Duration {
-	w := max(recoveryPeriod, 4*p.service)
+func (p *pace) window(floor time.Duration) time.Duration {
+	w := max(floor, 4*p.service)
 	b := w
 	for i := 0; i < p.abandoned && b < maxRetransmit; i++ {
 		b *= 2
@@ -222,7 +227,11 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 }
 
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
-	window := p.window()
+	floor := recoveryPeriod
+	if method == http.MethodHead && src.peer == nil && strings.HasPrefix(path, blobsPath) {
+		floor = blobHeadWindow
+	}
+	window := p.window(floor)
 	ctx, cancel, timer := progressTimer(ctx, window)
 	tick := func() { timer.Reset(window) }
 	stop := func() {

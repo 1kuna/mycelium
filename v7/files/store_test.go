@@ -72,6 +72,59 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, err
 }
 
+func TestUploadBlobHeadWaitsForDecisionAndRecoversFromLostConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		first    func(*http.Request) error
+		requests int
+		elapsed  time.Duration
+	}{
+		{"slow decision", func(r *http.Request) error {
+			select {
+			case <-time.After(2 * time.Second):
+				return nil
+			case <-r.Context().Done():
+				return r.Context().Err()
+			}
+		}, 1, 2 * time.Second},
+		{"cut connection", func(*http.Request) error { return io.ErrUnexpectedEOF }, 2, time.Second},
+		{"silent connection", func(r *http.Request) error {
+			<-r.Context().Done()
+			return r.Context().Err()
+		}, 2, 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte("already stored")
+			ref := refOf(data)
+			path := filepath.Join(t.TempDir(), "file")
+			writeFile(t, path, data)
+			synctest.Test(t, func(t *testing.T) {
+				requests := 0
+				hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+					requests++
+					if r.Method != http.MethodHead || r.URL.Path != blobsPath+ref.SHA256 {
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					}
+					if requests == 1 {
+						if err := tc.first(r); err != nil {
+							return nil, err
+						}
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, ContentLength: ref.SizeBytes,
+						Header: http.Header{"Etag": {strconv.Quote(ref.SHA256)}}}, nil
+				})}
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				defer cancel()
+				start := time.Now()
+				got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+				if got != ref || err != nil || requests != tc.requests || time.Since(start) != tc.elapsed {
+					t.Fatalf("got %v, %v in %s with %d requests", got, err, time.Since(start), requests)
+				}
+			})
+		})
+	}
+}
+
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
 	// The retry may land on an older queue that doesn't advertise joining.
