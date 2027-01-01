@@ -1014,10 +1014,10 @@ func (q *Queue) checkRequiredTools(s contract.Spec, variants []contract.Variant)
 		return nil
 	}
 	if len(missing) == 1 && missing["xcodebuild"] {
-		return apiErr(400, contract.CodeNoQualifiedTarget, "Install or select full Xcode on a compatible worker because none reports a working xcodebuild")
+		return apiErr(400, contract.CodeNoQualifiedTarget, "No compatible computer reports full Xcode; retry when one is available or ask whoever runs the computers")
 	}
-	return apiErr(400, contract.CodeNoQualifiedTarget, "Install "+strings.Join(slices.Sorted(maps.Keys(missing)), ", ")+
-		" on a compatible worker or supply the required tools in the job environment")
+	return apiErr(400, contract.CodeNoQualifiedTarget, "No compatible computer reports the required tools: "+strings.Join(slices.Sorted(maps.Keys(missing)), ", ")+
+		"; add them to the project lock or send them with the job, or ask whoever runs the computers to install them")
 }
 
 // checkLoadable refuses a model that no registered machine can hold. Its

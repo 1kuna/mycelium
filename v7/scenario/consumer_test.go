@@ -224,8 +224,15 @@ func TestSubmitRefusesConfirmedMissingTools(t *testing.T) {
 			}
 			j, err := f.c.Submit(f.ctx, s, "")
 			if j.ID != "" || code(err) != contract.CodeNoQualifiedTarget ||
-				!strings.Contains(err.Error(), tool) || !strings.Contains(err.Error(), "Install") {
+				!strings.Contains(err.Error(), "No compatible computer") || !strings.Contains(err.Error(), "ask whoever runs the computers") {
 				t.Fatalf("expected a refusal and a fix for %s, got job %q, error %v", tool, j.ID, err)
+			}
+			message := err.Error()
+			if tool == "xcodebuild" && !strings.Contains(message, "full Xcode; retry when one is available") {
+				t.Fatalf("missing Xcode recovery advice: %v", err)
+			}
+			if tool != "xcodebuild" && (!strings.Contains(message, tool) || !strings.Contains(message, "add them to the project lock or send them with the job")) {
+				t.Fatalf("missing tool recovery advice: %v", err)
 			}
 			t.Logf("submit returned %s without a job ID", err)
 			production := keyed(class(s, "production"), "production-tool")
