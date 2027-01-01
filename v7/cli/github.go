@@ -123,18 +123,16 @@ func (g *githubReport) prepare(ctx context.Context, declared, adapter string, da
 }
 
 func reservedGitHubName(ctx context.Context, name, declared, root, adapter string, data []byte, commit string) bool {
-	if name != declared {
-		reserved, err := author.GitHubStatusReserved(data, name)
-		if err != nil || reserved {
-			return true
+	const defaultAdapter = ".mycelium/adapter.yaml"
+	if adapter == defaultAdapter {
+		if name == declared {
+			return false
 		}
+		reserved, err := author.GitHubStatusReserved(data, name)
+		return reserved || err != nil
 	}
 	// The checkout's default adapter also reserves its names for inline
 	// commands and for runs using another adapter file.
-	const defaultAdapter = ".mycelium/adapter.yaml"
-	if adapter == defaultAdapter {
-		return false
-	}
 	if name == declared {
 		return true
 	}
@@ -163,6 +161,12 @@ func statusGit(ctx context.Context, args ...string) *exec.Cmd {
 func (g *githubReport) verify(ctx context.Context, sub contract.Submission) *githubReport {
 	if g == nil || g.commit == "" {
 		return nil
+	}
+	for name := range sub.Spec.Files {
+		if strings.HasPrefix(name, contract.PiecePrefix) {
+			g.skip("per-piece inputs can replace checkout files")
+			return nil
+		}
 	}
 	check, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

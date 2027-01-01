@@ -32,6 +32,8 @@ func TestGitHubStatus(t *testing.T) {
 		{"reused", "success", ""},
 		{"dirty", "", "must be clean"},
 		{"archive", "", "frozen files do not match"},
+		{"piece-input", "", "per-piece inputs can replace checkout files"},
+		{"automatic-piece-input", "", ""},
 		{"ignored-adapter", "", "adapter must match"},
 		{"replacement", "", "frozen files do not match"},
 		{"local-attributes", "", "frozen files do not match"},
@@ -52,6 +54,7 @@ func TestGitHubStatus(t *testing.T) {
 		{"declared-other-entry", "", "reserved for its saved entry"},
 		{"declared-command", "", "reserved for its saved entry"},
 		{"alternate-declared", "", "reserved for its saved entry"},
+		{"alternate-other-entry", "success", ""},
 		{"duplicate-status", "", ""},
 		{"invalid-name", "", "short, public suite name"},
 		{"credential", "", "short, public suite name"},
@@ -183,8 +186,14 @@ fi
 				write("job.yaml", "edit")
 			case "no-opt-in":
 				args = args[:1]
-			case "alternate-declared":
-				write(".mycelium/alternate.yaml", "project: example\nentries:\n  report:\n    github_status: unit\n    run: {command: [echo, report]}\n")
+			case "alternate-declared", "alternate-other-entry":
+				recipe := "project: example\nentries:\n  report:\n    run: {command: [echo, report]}\n"
+				if tc.name == "alternate-other-entry" {
+					recipe += "  other:\n    github_status: unit\n    run: {command: [echo, other]}\n"
+				} else {
+					recipe += "    github_status: unit\n"
+				}
+				write(".mycelium/alternate.yaml", recipe)
 				commitProject(t, ".")
 				args = append(args, "--adapter", ".mycelium/alternate.yaml")
 			case "invalid-name":
@@ -193,10 +202,11 @@ fi
 				args[2] = token
 			}
 			automatic := strings.HasPrefix(tc.name, "automatic")
-			if automatic || strings.HasPrefix(tc.name, "declared-") || tc.name == "duplicate-status" {
-				if automatic {
-					args = args[:1]
-				}
+			pieceInput := strings.HasSuffix(tc.name, "piece-input")
+			if automatic {
+				args = args[:1]
+			}
+			if automatic && !pieceInput || strings.HasPrefix(tc.name, "declared-") || tc.name == "duplicate-status" {
 				other := ""
 				if tc.name == "duplicate-status" {
 					other = "    github_status: unit\n"
@@ -207,11 +217,28 @@ fi
 					write("untracked", "edit")
 				}
 			}
+			if pieceInput {
+				if err := os.MkdirAll(".myce-pieces/a", 0755); err != nil {
+					t.Fatal(err)
+				}
+				write(".gitattributes", ".myce-pieces/a/check.sh export-ignore\n")
+				write(".myce-pieces/a/check.sh", "exit 0\n")
+				write("check.sh", "exit 17\n")
+				recipe := "project: example\nentries:\n  report:\n    run: {command: [sh, check.sh]}\n    pieces: [{key: a, inputs: {check.sh: .myce-pieces/a/check.sh}}]\n"
+				if automatic {
+					recipe += "    github_status: unit\n"
+				}
+				write(".mycelium/adapter.yaml", recipe)
+				commitProject(t, ".")
+			}
 			sha := git("rev-parse", "HEAD")
 			t.Setenv("TEST_SHA", sha)
 			f, queue := newFake(t)
 			f.finish = func(j *contract.Job) {
 				j.State = contract.StateSucceeded
+				if pieceInput && j.Spec.Files[contract.PiecePrefix+"a/check.sh"].SHA256 == "" {
+					t.Error("the per-piece input did not reach the queue")
+				}
 				switch tc.name {
 				case "pass":
 					if err := exec.Command("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "next", "--allow-empty").Run(); err != nil {
