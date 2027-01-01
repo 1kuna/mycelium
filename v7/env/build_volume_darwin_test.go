@@ -2,12 +2,50 @@ package env
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 )
+
+func TestBuildVolumeRetriesDetachThatLeavesVolumeMounted(t *testing.T) {
+	stage, err := os.MkdirTemp("", "myce-detach-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithoutCancel(t.Context())
+	t.Cleanup(func() {
+		if err := removeBuildStage(ctx, stage); err != nil {
+			t.Error(err)
+		}
+	})
+	work := filepath.Join(stage, "work")
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	v := buildVolume{image: filepath.Join(stage, buildVolumeBacking), work: work}
+	if err := v.create(t.Context(), probeBytes); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		err := detachBuildVolume(t.Context(), stage, func(ctx context.Context, path string) error {
+			calls++
+			if calls == 1 {
+				// Simulate a snapshot that omits the mounted image.
+				return detachListedBuildDevices(ctx, v.image, nil)
+			}
+			return unmountBuildVolume(ctx, path)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 
 func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 	stage := t.TempDir()
@@ -40,6 +78,9 @@ func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 	}
 	if mounted, err := mountedBuildVolume(stage, work); err != nil || mounted {
 		t.Fatalf("expected a plain directory, got mounted=%t, %v", mounted, err)
+	}
+	if err := detachListedBuildDevices(ctx, image, nil); !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("attached backing file without a mount must report busy: %v", err)
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
