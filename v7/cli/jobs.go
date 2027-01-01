@@ -1458,7 +1458,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {
+	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source, sub.Receipt != ""); err != nil {
 		return err
 	}
 	job, err := c.Submit(ctx, sub.Spec, *target)
