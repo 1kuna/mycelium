@@ -75,6 +75,7 @@ type exitRecord struct {
 	Cause    string        `json:"cause,omitempty"`
 	Fault    string        `json:"fault,omitempty"`
 	Started  *time.Time    `json:"started,omitempty"` // when main began, if it did
+	MainAt   time.Time     `json:"main_at,omitzero"`  // when main ended, if observed
 	At       time.Time     `json:"at"`
 }
 
@@ -759,7 +760,7 @@ func (p *process) recordedExit(liveRecord []byte) contract.Exit {
 			}
 			p.mu.Unlock()
 		}
-		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, DiskFull: rec.DiskFull, Cause: rec.cause(), At: rec.At}
+		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, DiskFull: rec.DiskFull, Cause: rec.cause(), At: rec.At, MainAt: rec.MainAt}
 	}
 	return contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}
 }

@@ -1374,8 +1374,12 @@ func TestSidecarReadiness(t *testing.T) {
 	if e.Code != 0 || !strings.Contains(logs.String(), "ok main-ok") {
 		t.Fatalf("exit %+v, output %q", e, logs.String())
 	}
-	if at, ok := p.Started(); !ok || at.Before(before.Add(delay)) {
+	at, ok := p.Started()
+	if !ok || at.Before(before.Add(delay)) {
 		t.Fatalf("command start %v (recorded %v), sidecar ready after %v", at, ok, before.Add(delay))
+	}
+	if e.MainAt.IsZero() || e.MainAt.Before(at) || e.MainAt.After(e.At) {
+		t.Fatalf("command exit %v falls outside start %v and supervisor exit %v", e.MainAt, at, e.At)
 	}
 }
 
@@ -1391,6 +1395,9 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 			e := waitExitOf(t, start(t, New(Config{}), s))
 			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || !strings.HasPrefix(e.Cause.Reason, "sidecar bad ") {
 				t.Fatalf("exit %+v cause %+v", e, e.Cause)
+			}
+			if !e.MainAt.IsZero() {
+				t.Fatalf("reported a command exit when its sidecar failed before start: %v", e.MainAt)
 			}
 		})
 	}
