@@ -678,6 +678,9 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 }
 
 func submissionNotice(out io.Writer, job contract.Job, submitted contract.Spec, freshKey string) {
+	if p := job.Portability; !job.State.Terminal() && p != nil && len(p.MissingTools) != 0 {
+		fmt.Fprintf(out, "No eligible worker yet. Otherwise matching workers report missing required tools on PATH (%s). The job will wait for a compatible worker.\n", strings.Join(p.MissingTools, ", "))
+	}
 	if gpu := submitted.Needs.GPU; gpu != nil && len(gpu.Devices) == 1 && submitted.RequirementReasons["device"] == "" {
 		device := cmpOr(gpu.Devices[0], "DEVICE_ID")
 		fmt.Fprintf(out, "Ignored needs.gpu.devices. Mycelium chooses the GPU. If this job requires that device, remove the list and use advanced: {pin: {device: %q, reason: %q}}.\n",

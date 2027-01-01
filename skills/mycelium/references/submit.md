@@ -63,9 +63,9 @@ finished command with the same files returns its saved result. Add a new
   needs its indirect dependencies too.
   Node commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
-  uses the worker's own tools, for a command that needs none of the project's
-  packages. Without `--lock`, tools like `uv run` can create a lockfile and send
-  it back as a new file.
+  skips the project's locks. For non-production runs, Mycelium can still
+  supply tools declared with `--needs`. Without `--lock`, tools
+  like `uv run` can create a lockfile and send it back as a new file.
 - **Tools.** A `pixi.lock` in the root, or the only one in the script's folder,
   supplies its tools. Otherwise Mycelium supplies the tools the command names,
   itself or in the shell scripts it runs, such as ffmpeg, Node, Go or uv.
@@ -158,10 +158,10 @@ completion notification to the replacement.
 
 ## Environments
 
-Without an environment an entry uses the worker's installed tools. List them in
-`needs.tools` so it goes only to machines that have them. Mycelium supplies
-`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them. For exact
-versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
+Mycelium supplies launchers such as `uv` and `npm` named by an entry without an
+environment. For non-production entries it also tries to supply packages for
+`needs.tools`. Tools it cannot supply still have to be on the worker's PATH.
+For exact versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
 other lock with `--lock`, such as `myce init --lock requirements.txt -- COMMAND`.
 
 An entry finds `lock_file` from the project root, the folder holding

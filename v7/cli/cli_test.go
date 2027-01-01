@@ -1498,6 +1498,15 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}
 }
 
+func TestSubmissionNoticePrintsConfirmedMissingTools(t *testing.T) {
+	var out strings.Builder
+	job := contract.Job{State: contract.StateQueued, Portability: &contract.JobPortability{MissingTools: []string{"zip"}}}
+	submissionNotice(&out, job, contract.Spec{}, "")
+	if !strings.Contains(out.String(), "report missing required tools on PATH (zip)") {
+		t.Fatalf("submission notice: %q", out.String())
+	}
+}
+
 func TestStatusPrintsWorkerBinaryAndService(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprint(w, `{"host_states":{"worker-a/xpu:1":"off: maintenance"},"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: local unit differs from generated unit"}]}`)

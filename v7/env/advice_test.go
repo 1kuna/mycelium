@@ -409,6 +409,31 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 	check(true, "eligible")
 }
 
+func TestJobPortabilityReportsConfirmedMissingTools(t *testing.T) {
+	v := fleet()
+	s := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "true"}},
+		Needs: contract.ResourceNeeds{Tools: []string{"zip"}}}
+	v.Machines[0].Inventory.ToolsAsked = []string{"zip"}
+	missing := func() []string {
+		r := JobPortability(contract.Job{Spec: s}, nil, nil, v)
+		if r != nil {
+			return r.MissingTools
+		}
+		return nil
+	}
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("an unchecked worker may have zip: %v", got)
+	}
+	v.Machines[1].Inventory.ToolsAsked = []string{"zip"}
+	if got := missing(); !slices.Equal(got, []string{"zip"}) {
+		t.Fatalf("both workers confirmed the tool is missing: %v", got)
+	}
+	s.Class = "production"
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("production submission changed: %v", got)
+	}
+}
+
 func TestResolveToolHintsStayEligible(t *testing.T) {
 	view := fleet()
 	view.ToolChecks = map[string][]string{}
