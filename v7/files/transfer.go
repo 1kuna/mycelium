@@ -152,9 +152,10 @@ func newTransfer(base, token string, hc *http.Client) *transfer {
 // pace is one Put or Get's evidence: answered service time, abandonments,
 // and consecutive failures with no progress between them.
 type pace struct {
-	service   time.Duration
-	abandoned int
-	failures  int
+	service       time.Duration
+	abandoned     int
+	failures      int
+	headAbandoned int
 }
 
 func (p *pace) window(floor time.Duration) time.Duration {
@@ -589,10 +590,15 @@ func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (b
 	if ctx.Value(localUploadKey{}) == true {
 		headers = map[string]string{localBlobHeader: "1"}
 	}
-	res, done, err := t.do(ctx, p, http.MethodHead, blobsPath+ref.SHA256, nil, 0, headers)
+	// A blob lookup can wait for a durable decision. Neither that wait
+	// nor its timeouts measure progress on the upload body.
+	head := pace{abandoned: p.headAbandoned}
+	res, done, err := t.do(ctx, &head, http.MethodHead, blobsPath+ref.SHA256, nil, 0, headers)
 	if err != nil {
+		p.headAbandoned = head.abandoned
 		return false, err
 	}
+	p.headAbandoned = 0
 	defer done()
 	switch res.StatusCode {
 	case http.StatusOK:

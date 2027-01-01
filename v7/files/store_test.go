@@ -125,6 +125,53 @@ func TestUploadBlobHeadWaitsForDecisionAndRecoversFromLostConnection(t *testing.
 	}
 }
 
+func TestSlowBlobMissDoesNotDelayStalledUploadRecovery(t *testing.T) {
+	data := []byte("new file")
+	ref := refOf(data)
+	path := filepath.Join(t.TempDir(), "file")
+	writeFile(t, path, data)
+	synctest.Test(t, func(t *testing.T) {
+		heads, patches := 0, 0
+		hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+			switch r.Method {
+			case http.MethodHead:
+				heads++
+				if heads == 1 {
+					time.Sleep(3 * time.Second)
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			case http.MethodPost:
+				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Header: http.Header{
+					"Upload-Offset": {"0"}, "Upload-Length": {strconv.FormatInt(ref.SizeBytes, 10)},
+				}}, nil
+			case http.MethodPatch:
+				patches++
+				if patches == 1 {
+					start := time.Now()
+					<-r.Context().Done()
+					if elapsed := time.Since(start); elapsed != time.Second {
+						t.Errorf("silent PATCH canceled after %s, want 1s", elapsed)
+					}
+					return nil, r.Context().Err()
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody,
+					Header: http.Header{http.CanonicalHeaderKey(verifiedHead): {ref.SHA256}}}, nil
+			}
+			return nil, errors.New("unexpected method")
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		start := time.Now()
+		got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+		if got != ref || err != nil || heads != 2 || patches != 2 || time.Since(start) != 5*time.Second {
+			t.Fatalf("got %v, %v in %s with %d HEADs and %d PATCHes", got, err, time.Since(start), heads, patches)
+		}
+	})
+}
+
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
 	// The retry may land on an older queue that doesn't advertise joining.
