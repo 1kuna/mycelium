@@ -59,6 +59,7 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 
 func run(ctx context.Context, s stdio, args []string) (err error) {
 	f, a := newFlags(s, "run")
+	helpAll := f.Bool("help-all", false, "show all run options")
 	portable := f.Bool("portable", false, "send the checkout, keep declared outputs, and return a JSON receipt by default; --portable=false runs in an empty directory")
 	resumable := f.Bool("resumable", false, "save and restore local file checkpoints on restart")
 	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
@@ -79,7 +80,8 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 		return nil
 	})
 	platform := f.String("platform", "", "require one supported entry platform for this run")
-	gpu := f.String("gpu", "", "request a GPU, optionally name cuda, xpu or metal")
+	const gpuHelp = "Request a GPU. Name the backend if the setup doesn't show it."
+	gpu := f.String("gpu", "", gpuHelp+" The optional `[BACKEND]` is cuda, xpu or metal.")
 	cpu := f.Int("cpu", 0, "runtime thread hint")
 	project := f.String("project", "default", "job project (saved entries use their declared project)")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
@@ -108,27 +110,39 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 		inputArgs = append(inputArgs, v)
 		return nil
 	})
-	f.Usage = func() {
+	usage := func(full bool) {
 		fmt.Fprintln(s.err, `Usage: myce run [options] -- COMMAND [ARGS...]
        myce run --summary --entry NAME [--out DIR]
 
-In a checkout, leave out --portable to wait and bring back changed files.
-Use --resolve to check placement.
-Use --priority low --preemptible for work that can restart.
+In a checkout, Mycelium sends your files, waits and brings back changed files.
 
 Options:`)
-		f.PrintDefaults()
+		if full {
+			f.SetOutput(s.err)
+			f.PrintDefaults()
+			return
+		}
+		fmt.Fprintln(s.err, `  --entry NAME                 Run a saved job.
+  --input PATH                 Send a file or folder the checkout doesn't include.
+  --output NAME --out DIR      Keep an output and download it into DIR.
+  --gpu [cuda|xpu|metal]       `+gpuHelp+`
+  --resolve                    Check placement without submitting.
+  --wait                       Stream logs and return the command's exit code.
+  --id-only                    Submit and print the job ID.
+  --help-all                   Show every option.`)
 	}
-	usage := f.Usage
 	f.Usage = func() {}
 	f.SetOutput(io.Discard)
 	if err := parseOptions(f, optionalGPU(f, args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			f.SetOutput(s.err)
-			usage()
+			usage(*helpAll)
 			return err
 		}
 		return fail(exitUsage, "%s. See myce run --help.", strings.TrimSuffix(err.Error(), "."))
+	}
+	if *helpAll {
+		usage(true)
+		return nil
 	}
 	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	defer func() {
