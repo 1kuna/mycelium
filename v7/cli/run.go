@@ -812,7 +812,11 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 			if !state.Terminal() {
 				state = accepted.State
 			}
-			github.finish(ctx, state)
+			if s.after != nil {
+				*s.after = func() { github.finish(ctx, state) }
+			} else {
+				github.finish(ctx, state)
+			}
 		}()
 	}
 	var progress waitProgress

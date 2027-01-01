@@ -7,9 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/v7/localfs"
 )
 
 func TestSkillHelpAndFlagScope(t *testing.T) {
@@ -450,6 +453,50 @@ func TestSkillRefreshThroughLinkedParent(t *testing.T) {
 		t.Fatal("silently installed over a symlinked skill folder")
 	}
 	checkSkillFile(t, dir, "SKILL.md", "second")
+}
+
+func TestSkillRefreshAcrossFilesystems(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses the Linux shared-memory filesystem")
+	}
+	home := useSkillTestHome(t)
+	other, err := os.MkdirTemp("/dev/shm", "myce-skill-")
+	if err != nil {
+		t.Skipf("second filesystem unavailable: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(other) })
+	from, err := localfs.Device(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := localfs.Device(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if from == to {
+		t.Skip("test home is already on the shared-memory filesystem")
+	}
+	target := filepath.Join(other, "skills")
+	if err := os.Mkdir(target, 0755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, "skills")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(link, "mycelium")
+	for _, text := range []string{"first", "second"} {
+		if err := installSkill(t.Context(), io.Discard, dir, map[string][]byte{"SKILL.md": []byte(text)}, false, false, os.Rename); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkSkillFile(t, dir, "SKILL.md", "second")
+	backups := skillBackups(t, dir, "auto-")
+	if len(backups) != 1 || !strings.HasPrefix(backups[0], other+string(filepath.Separator)) ||
+		strings.HasPrefix(backups[0], target+string(filepath.Separator)) {
+		t.Fatalf("expected one backup outside the skill search folder on the second filesystem: %v", backups)
+	}
+	checkSkillFile(t, backups[0], "SKILL.md", "first")
 }
 
 func TestSkillRefreshMigratesOnlyVerifiedSiblingBackups(t *testing.T) {

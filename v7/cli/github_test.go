@@ -3,6 +3,7 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"io"
 	"net/url"
 	"os"
@@ -55,7 +56,10 @@ func TestGitHubStatus(t *testing.T) {
 		{"declared-command", "", "reserved for its saved entry"},
 		{"alternate-declared", "", "reserved for its saved entry"},
 		{"alternate-other-entry", "success", ""},
-		{"duplicate-status", "", ""},
+		{"duplicate-status", "", "saved suite name must be unique"},
+		{"automatic-duplicate-status", "", "saved suite name must be unique"},
+		{"duplicate-status-detached", "", ""},
+		{"duplicate-status-unrelated", "success", ""},
 		{"invalid-name", "", "short, public suite name"},
 		{"credential", "", "short, public suite name"},
 		{"command", "success", ""},
@@ -84,6 +88,9 @@ func TestGitHubStatus(t *testing.T) {
 			t.Setenv("CASE", tc.name)
 			write(filepath.Join(dir, "gh"), `#!/bin/sh
 echo private-diagnostic >&2
+if [ "$CASE" = fail ] && ! grep -q 'failed with exit code 17' "$TEST_STDERR"; then
+  exit 1
+fi
 if [ "$4" = "--method" ]; then
   echo "$*" >> "$POSTS"
   case "$CASE" in *outage) exit 1;; esac
@@ -186,6 +193,10 @@ fi
 				write("job.yaml", "edit")
 			case "no-opt-in":
 				args = args[:1]
+			case "duplicate-status-detached":
+				args = args[:1]
+			case "duplicate-status-unrelated":
+				args[2] = "standalone"
 			case "alternate-declared", "alternate-other-entry":
 				recipe := "project: example\nentries:\n  report:\n    run: {command: [echo, report]}\n"
 				if tc.name == "alternate-other-entry" {
@@ -202,16 +213,21 @@ fi
 				args[2] = token
 			}
 			automatic := strings.HasPrefix(tc.name, "automatic")
+			duplicate := strings.Contains(tc.name, "duplicate-status")
 			pieceInput := strings.HasSuffix(tc.name, "piece-input")
 			if automatic {
 				args = args[:1]
 			}
-			if automatic && !pieceInput || strings.HasPrefix(tc.name, "declared-") || tc.name == "duplicate-status" {
+			if automatic && !pieceInput || strings.HasPrefix(tc.name, "declared-") || duplicate {
 				other := ""
-				if tc.name == "duplicate-status" {
+				if duplicate {
 					other = "    github_status: unit\n"
 				}
-				write(".mycelium/adapter.yaml", "project: example\nentries:\n  report:\n    github_status: unit\n    inputs: {job.yaml: job.yaml}\n    run: {command: [echo, report]}\n  other:\n"+other+"    run: {command: [echo, other]}\n")
+				recipe := "project: example\nentries:\n  report:\n    github_status: unit\n    inputs: {job.yaml: job.yaml}\n    run: {command: [echo, report]}\n  other:\n" + other + "    run: {command: [echo, other]}\n"
+				if tc.name == "duplicate-status-unrelated" {
+					recipe += "  standalone:\n    run: {command: [echo, standalone]}\n"
+				}
+				write(".mycelium/adapter.yaml", recipe)
 				commitProject(t, ".")
 				if tc.name == "automatic-dirty" {
 					write("untracked", "edit")
@@ -253,8 +269,10 @@ fi
 			switch tc.name {
 			case "command", "declared-command":
 				args = append(args, "--portable", "--wait", "--", "echo", "ok")
-			case "detached":
+			case "detached", "duplicate-status-detached":
 				args = append(args, "--detach", "--entry", "report")
+			case "duplicate-status-unrelated":
+				args = append(args, "--summary", "--entry", "standalone")
 			case "declared-other-entry":
 				args = append(args, "--summary", "--entry", "other")
 			default:
@@ -268,18 +286,34 @@ fi
 					t.Fatalf("first run exited %d: %s", code, diag)
 				}
 			}
-			out, diag, code := runCLI(t, queue, "", args...)
+			var out, diag string
+			var code int
+			if tc.name == "fail" {
+				t.Setenv(contract.EnvQueue, queue)
+				t.Setenv(contract.EnvToken, token)
+				t.Setenv("MYCE_NOTIFY", "")
+				stderr, err := os.CreateTemp(dir, "stderr-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stderr.Close()
+				t.Setenv("TEST_STDERR", stderr.Name())
+				var stdout bytes.Buffer
+				code = Main(args, strings.NewReader(""), &stdout, stderr)
+				data, err := os.ReadFile(stderr.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, diag = stdout.String(), string(data)
+			} else {
+				out, diag, code = runCLI(t, queue, "", args...)
+			}
 			wantCode := 0
 			switch tc.name {
 			case "fail":
 				wantCode = 17
 			case "cancel":
 				wantCode = 1
-			case "duplicate-status":
-				wantCode = exitUsage
-				if !strings.Contains(diag, "different GitHub status names") {
-					t.Fatalf("diagnostic: %s", diag)
-				}
 			}
 			if code != wantCode {
 				t.Fatalf("exit %d, want %d: %s %s", code, wantCode, out, diag)
@@ -321,12 +355,36 @@ fi
 			got, _ := os.ReadFile(log)
 			want := ""
 			if tc.status != "" {
-				want = "api --hostname github.com --method POST --silent repos/example/demo/statuses/" + sha + " -f state=" + tc.status + " -f context=mycelium/unit\n"
+				suite := "unit"
+				if tc.name == "duplicate-status-unrelated" {
+					suite = "standalone"
+				}
+				want = "api --hostname github.com --method POST --silent repos/example/demo/statuses/" + sha + " -f state=" + tc.status + " -f context=mycelium/" + suite + "\n"
 			}
 			if string(got) != want {
 				t.Fatalf("posts %q, want %q: %s", got, want, diag)
 			}
 		})
+	}
+}
+
+func TestGitHubStatusHonorsCallerCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake gh is a shell script")
+	}
+	dir := t.TempDir()
+	gh := filepath.Join(dir, "gh")
+	invoked := filepath.Join(dir, "invoked")
+	t.Setenv("INVOKED", invoked)
+	if err := os.WriteFile(gh, []byte("#!/bin/sh\ntouch \"$INVOKED\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	g := githubReport{gh: gh}
+	g.finish(ctx, contract.StateSucceeded)
+	if _, err := os.Stat(invoked); !os.IsNotExist(err) {
+		t.Fatalf("gh ran after cancellation: %v", err)
 	}
 }
 

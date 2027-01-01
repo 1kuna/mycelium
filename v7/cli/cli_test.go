@@ -430,7 +430,7 @@ func TestConcurrentReceipts(t *testing.T) {
 	defer srv.Close()
 	run := func(key string) string {
 		var out, stderr bytes.Buffer
-		s := stdio{strings.NewReader(""), &out, &stderr}
+		s := stdio{in: strings.NewReader(""), out: &out, err: &stderr}
 		_, a := newFlags(s, "run")
 		a.queue, a.token, a.joining = srv.URL, token, ""
 		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
@@ -759,7 +759,7 @@ func TestExtensionCheckReplaysAfterLostReply(t *testing.T) {
 	var out, diagnostic bytes.Buffer
 	t.Setenv(contract.EnvQueue, srv.URL)
 	t.Setenv(contract.EnvToken, token)
-	firstErr := extension(firstCtx, stdio{strings.NewReader(""), &out, &diagnostic}, args)
+	firstErr := extension(firstCtx, stdio{in: strings.NewReader(""), out: &out, err: &diagnostic}, args)
 	if !errors.Is(firstErr, context.Canceled) || !dropped.Load() {
 		t.Fatalf("first check returned %v: %s %s", firstErr, out.String(), diagnostic.String())
 	}
