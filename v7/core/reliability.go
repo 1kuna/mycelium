@@ -13,15 +13,21 @@ import (
 
 // endedAttempt is the part of a retained attempt that says how it ended.
 type endedAttempt struct {
-	Ref       contract.AttemptRef   `json:"ref"`
-	Machine   string                `json:"machine"`
-	GrantedAt time.Time             `json:"granted_at"`
-	StartedAt *time.Time            `json:"started_at"`
-	EndedAt   *time.Time            `json:"ended_at"`
-	Phase     contract.AttemptPhase `json:"phase"`
-	Stop      *store.StopOrder      `json:"stop"`
-	Outcome   contract.Outcome      `json:"outcome"`
-	Cause     *contract.Cause       `json:"cause"`
+	WorkerStartedAt *time.Time               `json:"worker_started_at"`
+	Timing          *contract.ResultTiming   `json:"result_timing"`
+	CPU             *contract.CPUUse         `json:"cpu"`
+	Target          contract.ExecutionTarget `json:"target"`
+	Class           string                   `json:"class"`
+	PipelineParent  string                   `json:"pipeline_parent"`
+	Ref             contract.AttemptRef      `json:"ref"`
+	Machine         string                   `json:"machine"`
+	GrantedAt       time.Time                `json:"granted_at"`
+	StartedAt       *time.Time               `json:"started_at"`
+	EndedAt         *time.Time               `json:"ended_at"`
+	Phase           contract.AttemptPhase    `json:"phase"`
+	Stop            *store.StopOrder         `json:"stop"`
+	Outcome         contract.Outcome         `json:"outcome"`
+	Cause           *contract.Cause          `json:"cause"`
 }
 
 // fault names why the attempt failed its job through no doing of the job or
@@ -74,22 +80,31 @@ func (q *Queue) HostHistory(ctx context.Context, machine string) ([]contract.Hos
 // reliability reads retained attempts, so any period in the retention window
 // can be measured again, including one from before a deploy.
 func (q *Queue) reliability(from, through time.Time) (contract.Reliability, error) {
-	attempts := map[string][]endedAttempt{}
-	add := func(a endedAttempt) { attempts[a.Ref.Job] = append(attempts[a.Ref.Job], a) }
-	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Attempts, "", nil, func(_ string, data []byte) error {
-			var a endedAttempt
-			if err := json.Unmarshal(data, &a); err != nil {
-				return err
-			}
-			add(a)
-			return nil
-		})
+	var attempts map[string][]endedAttempt
+	err := q.read(func(tx *store.Tx) (err error) {
+		attempts, err = readEndedAttempts(context.Background(), tx)
+		return err
 	})
 	if err != nil {
 		return contract.Reliability{}, err
 	}
 	return tallyReliability(attempts, from, through), nil
+}
+
+func readEndedAttempts(ctx context.Context, tx *store.Tx) (map[string][]endedAttempt, error) {
+	attempts := map[string][]endedAttempt{}
+	err := tx.Scan(store.Attempts, "", nil, func(_ string, data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var a endedAttempt
+		if err := json.Unmarshal(data, &a); err != nil {
+			return err
+		}
+		attempts[a.Ref.Job] = append(attempts[a.Ref.Job], a)
+		return nil
+	})
+	return attempts, err
 }
 
 func tallyReliability(attempts map[string][]endedAttempt, from, through time.Time) contract.Reliability {
