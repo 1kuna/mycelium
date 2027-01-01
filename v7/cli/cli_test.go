@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"mycelium/v7/author"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
@@ -73,7 +74,7 @@ func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	}
 }
 
-func TestWaitFetchesDistinctOutputNames(t *testing.T) {
+func TestResultFetchesDistinctOutputNames(t *testing.T) {
 	var data bytes.Buffer
 	archive := tar.NewWriter(&data)
 	names := []string{"Out.txt", "out.txt", "other.txt"}
@@ -114,19 +115,37 @@ func TestWaitFetchesDistinctOutputNames(t *testing.T) {
 			if err := os.Remove(probe); err != nil {
 				t.Fatal(err)
 			}
-			_, diagnostic, code := runCLI(t, url, "", "wait", j.ID, "--out", dir)
+			args := []string{"result", j.ID, "--out", dir}
+			relative := ""
+			if failed {
+				args = append(args, "--attempt", "2")
+				relative = "kept"
+			}
+			_, diagnostic, code := runCLI(t, url, "", args...)
 			wantNames := names
 			switch {
 			case probeErr == nil:
 				if code == 0 || !strings.Contains(diagnostic, "name one file on this filesystem") {
-					t.Fatalf("wait exit %d: %s", code, diagnostic)
+					t.Fatalf("result exit %d: %s", code, diagnostic)
 				}
 				wantNames = names[:1]
-			case !errors.Is(probeErr, os.ErrNotExist) || failed != (code != 0):
-				t.Fatalf("filesystem probe: %v; wait exit %d: %s", probeErr, code, diagnostic)
+				c, err := client.New(client.Config{Queue: url, Token: token})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = bringBack(t.Context(), c, j.ID, []ran{{job: j}}, t.TempDir(), true)
+				command := "myce result " + j.ID
+				if failed {
+					command += " --attempt 2"
+				}
+				if !errors.Is(err, author.ErrReturnedPathCollision) || !strings.Contains(err.Error(), command+" --out DIR") {
+					t.Fatalf("recovery command: %v", err)
+				}
+			case !errors.Is(probeErr, os.ErrNotExist) || code != 0:
+				t.Fatalf("filesystem probe: %v; result exit %d: %s", probeErr, code, diagnostic)
 			}
 			for _, name := range wantNames {
-				value, err := os.ReadFile(filepath.Join(dir, name))
+				value, err := os.ReadFile(filepath.Join(dir, relative, name))
 				if err != nil || string(value) != name {
 					t.Fatalf("%s: %q, %v", name, value, err)
 				}

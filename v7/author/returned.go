@@ -80,6 +80,15 @@ func returnFiles(command, keep, makes, outputs []string) []string {
 	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), len(outputs), collect, prune.String(), ExtraMiB<<20, ShortListLength, declared.String(), returnSizes), "myce-files"}, command...)
 }
 
+// ReturnedArchiveCollision identifies the piece whose result archive collided.
+type ReturnedArchiveCollision struct {
+	Piece string
+	Err   error
+}
+
+func (e *ReturnedArchiveCollision) Error() string { return e.Err.Error() }
+func (e *ReturnedArchiveCollision) Unwrap() error { return e.Err }
+
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
 
 // File times move in steps of a few milliseconds, so the command starts only
@@ -364,6 +373,9 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 	writers := map[string][]string{} // name -> trials
 	for _, key := range slices.Sorted(maps.Keys(archives)) {
 		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
+		if errors.Is(err, ErrReturnedPathCollision) {
+			return l, &ReturnedArchiveCollision{Piece: key, Err: err}
+		}
 		if err != nil {
 			return l, err
 		}

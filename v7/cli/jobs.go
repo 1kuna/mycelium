@@ -587,12 +587,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
-		destination := *outDir
-		if destination == "" && !sources[id].Returns || destination != "" && slices.Contains(succeeded, id) {
+		if *outDir != "" || !sources[id].Returns {
 			continue
-		}
-		if destination != "" && f.NArg() > 1 {
-			destination = filepath.Join(destination, id)
 		}
 		retrieving = true
 		if ctx.Err() != nil {
@@ -603,7 +599,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if err == nil {
 			var jobs []ran
 			if jobs, err = runs(ctx, c, j); err == nil {
-				note, err = bringBack(ctx, c, id, jobs, destination, false)
+				note, err = bringBack(ctx, c, id, jobs, "", false)
 			}
 		}
 		if err != nil {
@@ -763,7 +759,7 @@ func resultRecovery(id string, err error) string {
 	next := "retry myce result " + id + " --out DIR"
 	var result *resultError
 	if errors.Is(err, author.ErrReturnedPathCollision) {
-		next = "use myce wait " + id + " --out DIR on a filesystem that distinguishes both names"
+		next = "use myce result " + id + " --out DIR on a filesystem that distinguishes both names"
 	} else if errors.As(err, &result) && result.code == contract.CodeResultExpired {
 		next = "look for an earlier download or rerun the job with a new key"
 	}
