@@ -214,9 +214,8 @@ status_until() {
 until myce status "$holder" --json | grep -q '"started_at"'; do sleep 0.1; done
 sed -e 's/holder/waiter/' -e 's/"8"/"3"/' job.yaml > waiter.yaml
 job=$(myce submit waiter.yaml)
-until myce status "$job" --json | grep -q '"reason":"waiting_for_room"'; do sleep 0.1; done
 printf 'Before: '
-myce status "$job" 2>/dev/null
+status_until "$job" 'waiting_for_room'
 printf 'Started: '
 status_until "$job" 'Last wait: waiting for room'
 myce wait "$job" --timeout 20s >/dev/null
