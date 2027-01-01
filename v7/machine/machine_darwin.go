@@ -912,8 +912,12 @@ func (m *mac) restart(ctx context.Context) error {
 // keeps running, with Seatbelt instead of separate job accounts.
 func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	// Idle alone isn't enough: a job could start before the helper is gone.
-	if st, err := m.lending(ctx, "status"); err != nil || st.Off == "" || !st.Quiescent {
+	st, err := m.lending(ctx, "status")
+	if err != nil || st.Off == "" || !st.Quiescent {
 		return errors.Join(errors.New("turn this Mac off for new work first: myce host off --wait --reason \"Ending dedication\" "+m.Host), err)
+	}
+	if len(st.DiskCleanup) > 0 {
+		return errors.New("finish pending disk cleanup before ending dedication and removing its cleanup helper")
 	}
 	// First, so a check can't put back what follows. Reload after stopping
 	// because the last check may have just saved the undo value.
