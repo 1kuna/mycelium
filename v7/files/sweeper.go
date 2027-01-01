@@ -588,12 +588,26 @@ func PublishWithStagingHold(hold contract.DiskReservation, budget, written, publ
 	}
 	s.stored = contract.AddBytes(s.stored, published)
 	s.published++
+	h.keepStagingLocked(budget, written)
+	return nil
+}
+
+// KeepStagingHold gives up the publication allowance while an abandoned
+// stage still owns its backing file. The hold is private until cleanup.
+func KeepStagingHold(hold contract.DiskReservation, budget, written uint64) {
+	if h, ok := hold.(*heldDiskReservation); ok {
+		h.sweep.spaceMu.Lock()
+		defer h.sweep.spaceMu.Unlock()
+		h.keepStagingLocked(budget, written)
+	}
+}
+
+func (h *heldDiskReservation) keepStagingLocked(budget, written uint64) {
 	h.reservation.receipt.Content = ""
 	h.reservation.receipt.Owner = contract.AttemptRef{}
 	h.reservation.receipt.Peak = max(budget, written)
 	h.reservation.writes = nil
 	h.settleLocked(written)
-	return nil
 }
 
 // Carve turns pending bytes of a hold into a reservation of their own, for the
