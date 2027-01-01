@@ -1544,6 +1544,18 @@ func TestStatusPrintsWheelImageWithdrawal(t *testing.T) {
 	}
 }
 
+func TestStatusPrintsStartupResourceWarning(t *testing.T) {
+	const warning = "Worker process's visible cgroup limits at startup: 8 GiB RAM, 2 CPU cores."
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"hyphas":[{"id":"worker-a","cgroup_warning":%q}]}`, warning)
+	}))
+	defer srv.Close()
+	out, stderr, code := runCLI(t, srv.URL, "", "status")
+	if code != 0 || !strings.Contains(out, "worker-a "+warning) {
+		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
 // A wrong token is refused, and the refusal never echoes the token used.
 func TestUnauthenticated(t *testing.T) {
 	_, url := newFake(t)

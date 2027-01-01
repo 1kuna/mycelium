@@ -25,6 +25,35 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestCgroupResourceLimits(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	worker := filepath.Join(parent, "worker")
+	if err := os.MkdirAll(worker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(group, file, value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(group, file), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(wantRAM uint64, wantCPU float64) {
+		t.Helper()
+		if ram, cpu := cgroupResourceLimits(root, worker, 32<<30, 16); ram != wantRAM || cpu != wantCPU {
+			t.Fatalf("limits = %d bytes, %g cores, want %d bytes, %g cores", ram, cpu, wantRAM, wantCPU)
+		}
+	}
+	write(worker, "memory.max", "max\n")
+	write(worker, "cpu.max", "max 100000\n")
+	check(32<<30, 16)
+	write(parent, "memory.max", "8589934592\n")
+	write(parent, "cpu.max", "200000 100000\n")
+	check(8<<30, 2)
+	write(worker, "cpu.max", "150000 100000\n")
+	check(8<<30, 1.5)
+}
+
 func TestLaunchCheckCancelsWaitingForSystemctl(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nexec /bin/sleep 4\n"), 0o700); err != nil {
