@@ -34,7 +34,6 @@ type route struct {
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
 	short     bool     // programs there that aren't ours have part of that room now
-	lostShort bool     // its last lost attempt used more RAM than this opening can supply
 	stated    [2]int64 // that size: RAM, and memory on each card
 	leastCard int64    // it cannot work with less on each card
 	width     int
@@ -120,9 +119,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	p.takes(r)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
 	r.block = p.blocked(r, lane, pending)
-	if r.block == nil && r.est.LostHost > 0 {
-		r.sizeLostHost(lane.GuestRAM)
-	}
 	if r.missing != nil {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
@@ -408,35 +404,6 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return why
 	}
 	return r.j.v.FailedCheck(v)
-}
-
-// sizeLostHost books a lost attempt's peak only into a real opening.
-// Services and work with no forecast end keep their claims on the pools.
-func (r *route) sizeLostHost(guestRAM uint64) {
-	floor := clamp(contract.AddBytes(r.est.LostHost, guestRAM))
-	r.lostShort = r.ram < floor
-	if !r.lostShort || r.est.HostSource == contract.MemoryHardLimit || r.est.HostSource == contract.MemoryDoubled {
-		return
-	}
-	m := r.m
-	ending := func(h *hold) bool { return h.leaves || !h.end.IsZero() && (h.j != nil || !h.serves()) }
-	limit := m.freeFor(r, "ram", ending)
-	if r.guest != "" {
-		limit = min(limit, m.freeFor(r, r.guest, ending))
-	}
-	host := min(floor, limit)
-	if host <= r.ram {
-		return
-	}
-	trial := *r
-	trial.ram, trial.stated[0] = host, max(host, r.stated[0])
-	// A share of unified CUDA also needs immediately available RAM. Reuse
-	// admission's checks so a higher quote cannot lose the only opening.
-	if _, fits := m.fit(&trial, ending); fits {
-		trial.est.HostSource, trial.est.CheckoutHost, trial.unsized[0] = contract.MemoryLearned, false, false
-		trial.lostShort = host < floor
-		*r = trial
-	}
 }
 
 // leastMemory is what the job's author says it cannot work below: RAM, and

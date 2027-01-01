@@ -802,6 +802,7 @@ func retainedJobFiles(j *store.Job, inputs contract.FileManifest) []contract.Fil
 // finish moves a job to a terminal state and keeps its files for retention.
 func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
 	j.Opening = nil
+	j.LostOverRAM = false
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
 	inputs := j.OwnInputs

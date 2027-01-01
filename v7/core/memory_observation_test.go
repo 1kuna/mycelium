@@ -12,84 +12,6 @@ import (
 	"mycelium/v7/store"
 )
 
-func TestLostAttemptBooksObservedOverageBeforeReplacement(t *testing.T) {
-	const gib = 1 << 30
-	for _, tc := range []struct {
-		peak, want uint64
-		restart    bool
-	}{
-		{peak: 6, want: 8},
-		{peak: 19, want: 19},
-		{peak: 40, want: 30, restart: true},
-	} {
-		peak := tc.peak
-		e := newEnv(t)
-		e.cfg.Variants = func(s contract.Spec, extension *contract.Extension) ([]contract.Variant, error) {
-			variants, err := cpuVariants(s, extension)
-			variants[0].FirstRunHost = uint64(s.Needs.MemoryGB * gib)
-			return variants, err
-		}
-		r := newRig(t, e)
-		s := spec("allocate", "fixture")
-		s.Needs.MemoryGB = 8
-		e.submit(s)
-		originalHost := inventory
-		originalHost.RAMBytes = 64 * gib
-		e.checkinInventory(e.clock.Now(), "original", "one", originalHost)
-		e.tick()
-		d := find(e.checkinInventory(e.clock.Now(), "original", "one", originalHost), contract.ActStart)
-		if d == nil {
-			t.Fatal("missing original grant")
-		}
-		original := d.Ref
-		e.q.mu.Lock()
-		booking := e.q.attempts[store.AttemptID(original)].Expected["ram"]
-		e.q.mu.Unlock()
-		if booking != 8*gib {
-			t.Fatalf("initial grant: %d bytes, want 8 GiB", booking)
-		}
-		_, err := e.q.Checkin(e.ctx, contract.Checkin{
-			Machine: "original", Session: "one", Attempts: []contract.AttemptReport{running(original)},
-			Sample: contract.Sample{At: e.clock.Now(), Attempts: []contract.AttemptReading{
-				{Ref: original, HighWater: map[string]uint64{"ram": peak * gib}},
-			}},
-		})
-		must(t, err)
-		e.clock.Advance(machineLossGrace)
-		if tc.restart {
-			e.tick()
-			if got := e.lastObs().MemoryFloor; got != peak*gib {
-				t.Fatalf("before restart: recorded %d bytes, want %d GiB", got, peak)
-			}
-			r.restart(t)
-		}
-		e.checkin("replacement", "two")
-		e.tick()
-		next := find(e.checkin("replacement", "two"), contract.ActStart)
-		if next == nil || next.Ref.Attempt != original.Attempt+1 {
-			t.Fatalf("peak %d GiB: missing replacement: %+v", peak, next)
-		}
-		if got, want := next.Launch.Expected["ram"], tc.want*gib; got != want {
-			t.Fatalf("replacement booked %d GiB for a %d GiB peak, want %d GiB", got/gib, peak, want/gib)
-		}
-		if tc.restart {
-			e.checkin("replacement", "two", running(next.Ref))
-			code := 0
-			must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: next.Ref, Machine: "replacement", Session: "two",
-				Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute,
-				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 9 * gib, Clean: true}}}))
-			r.restart(t)
-			e.submit(s)
-			e.checkin("replacement", "two")
-			e.tick()
-			repeat := find(e.checkin("replacement", "two"), contract.ActStart)
-			if repeat == nil || repeat.Launch.Expected["ram"] != 9*gib {
-				t.Fatalf("clean run did not replace lost peak: %+v", repeat)
-			}
-		}
-	}
-}
-
 func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
@@ -196,38 +118,5 @@ func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {
 	j.Spec.Environment.Files["env.lock"] = []byte("v2")
 	if memoryWork(j) == key {
 		t.Fatal("changed lock bytes reused the retained memory key")
-	}
-}
-
-func TestLostMemoryFloorTracksExactRecipeAndLayout(t *testing.T) {
-	const gib = 1 << 30
-	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 1, FirstRunHost: 8 * gib}
-	m := contract.MachineView{Inventory: contract.Inventory{
-		Kind:     contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "unified"},
-		RAMBytes: 64 * gib,
-	}}
-	kind := m.Inventory.KindFor(v.Target)
-	o := contract.Observation{At: time.Now(), MemoryWork: "recipe", Variant: contract.VariantKeyOn(v, kind), Platform: kind}
-	lost := o
-	lost.MemoryFloor = 100 * gib
-	e := learn.Build(nil, []contract.Observation{lost}, lost.At)
-	same := contract.EstimateInput{MemoryWork: "recipe"}
-	if got := e.Estimate(same, v, m).LostHost; got != 100*gib {
-		t.Fatalf("same recipe and layout: floor %d, want 100 GiB", got)
-	}
-	if got := e.Estimate(contract.EstimateInput{MemoryWork: "other"}, v, m).LostHost; got != 0 {
-		t.Fatalf("different recipe got floor %d", got)
-	}
-	other := m
-	other.Inventory.Kind.MemoryLayout = "discrete"
-	if got := e.Estimate(same, v, other).LostHost; got != 0 {
-		t.Fatalf("different layout got floor %d", got)
-	}
-	o.At = o.At.Add(time.Second)
-	o.Outcome = contract.OutcomeAccepted
-	o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: 9 * gib, Clean: true}}
-	e = learn.Build(nil, []contract.Observation{lost, o}, o.At)
-	if got := e.Estimate(same, v, m); got.LostHost != 0 || got.PeakHost != 9*gib {
-		t.Fatalf("clean run: floor %d, quote %d", got.LostHost, got.PeakHost)
 	}
 }

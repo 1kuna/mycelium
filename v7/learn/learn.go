@@ -158,7 +158,6 @@ func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
 // platform family.
 type window struct {
 	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
-	Floor  uint64   `json:"floor,omitempty"`  // an incomplete run already used this much
 	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
 	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
 	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well, over all pools (runsOf)
@@ -519,13 +518,6 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
-	if o.MemoryFloor > 0 && o.MemoryWork != "" {
-		w := windowOf(s.Windows, o.MemoryWork, family(o.Variant, o.Platform.MemoryLayout), "ram")
-		w.Floor = max(w.Floor, o.MemoryFloor)
-	}
-	if o.Outcome == "" && o.MemoryFloor > 0 {
-		return // memory evidence alone says nothing about the route
-	}
 	if f := o.Form; f != nil {
 		key := formKey(f.Program, o.Variant, f.From, f.Version)
 		s.Forms[key] = s.Forms[key].Then(*f, o.At)
@@ -611,11 +603,6 @@ func (s *State) fold(o *contract.Observation) {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
 	fam := family(o.Variant, layout)
-	if accepted && o.Peaks["ram"].Clean {
-		if w := lookup(s.Windows, o.MemoryWork, fam, "ram"); w != nil {
-			w.Floor = 0
-		}
-	}
 	var kind *window
 	if o.Program != "" {
 		if kind = windowOf(s.Kinds, o.Program, runsOf(o.Variant), ""); accepted {
@@ -856,11 +843,8 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 			out.KindCard = w.kindNeeds(ended)
 		}
 	}
-	if w := lookup(e.Windows, memoryWork, fam, "ram"); w != nil {
-		out.LostHost = w.Floor
-		if out.HostSource == contract.MemoryDoubled {
-			out.HostPast = w.From
-		}
+	if w := lookup(e.Windows, memoryWork, fam, "ram"); w != nil && out.HostSource == contract.MemoryDoubled {
+		out.HostPast = w.From
 	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)

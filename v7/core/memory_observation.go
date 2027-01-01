@@ -54,20 +54,6 @@ func memoryWork(j *store.Job) contract.WorkKey {
 	return key
 }
 
-// An incomplete run can prove what it already spent without proving why
-// it ended or how much it would have needed to finish.
-func (q *Queue) observeMemoryFloor(w *txn, j *store.Job, a *store.Attempt) {
-	m := q.machines[a.Machine]
-	if m == nil || a.StartedAt == nil {
-		return
-	}
-	floor, grant := a.PeakSamples["ram"], a.Expected["ram"]
-	if grant > 0 && floor > grant {
-		w.obs = append(w.obs, contract.Observation{Job: j.ID, MemoryWork: memoryWork(j), At: w.now,
-			Variant: a.VariantKey, Platform: m.rec.Inventory.KindFor(a.Target), MemoryFloor: floor})
-	}
-}
-
 func checkoutMemoryRecipe(j *store.Job) contract.WorkKey {
 	if j.Parent != "" || j.Trial != nil {
 		return ""

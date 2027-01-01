@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -27,9 +28,13 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		return
 	}
 	a.ExpiredAt = tptr(w.now)
-	q.observeMemoryFloor(w, j, a)
 	j = w.job(j.ID)
 	j.CutOff = true
+	if m := q.machines[a.Machine]; m != nil && a.StartedAt != nil && a.Expected["ram"] > 0 && a.PeakSamples["ram"] > a.Expected["ram"] {
+		j.LostOverRAM = j.LostOverRAM || slices.ContainsFunc(m.rec.Inventory.Devices, func(d contract.Device) bool {
+			return d.Unified && slices.Contains(a.Devices, d.ID)
+		})
+	}
 	if j.Checkpoint.Whole() {
 		j.CarryTo = ""
 		if j.Checkpoint == q.standbySaves[j.ID] {

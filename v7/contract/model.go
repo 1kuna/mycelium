@@ -753,10 +753,9 @@ type Observation struct {
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
-	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`        // "ram", "card" -> peak
-	MemoryFloor uint64              `json:"memory_floor,omitempty"` // observed over-grant RAM use, exact recipe only
-	Stopped     bool                `json:"stopped,omitempty"`      // a started run was asked to end: its peak is a lower bound
-	CPUCores    float64             `json:"cpu_cores"`              // measured average cores used
+	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`   // "ram", "card" -> peak
+	Stopped     bool                `json:"stopped,omitempty"` // a started run was asked to end: its peak is a lower bound
+	CPUCores    float64             `json:"cpu_cores"`         // measured average cores used
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
@@ -1243,7 +1242,6 @@ type Estimate struct {
 	CheckoutHost       bool          `json:"-"`                       // RAM was guessed from earlier source
 	HostSource         MemorySource  `json:"-"`
 	CardSource         MemorySource  `json:"-"`
-	LostHost           uint64        `json:"-"`         // temporary observed floor, capped when pricing a route
 	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
 	HostPast           uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
 	KindPast           uint64        `json:"-"`         // one of its kind ran out of memory here at this much, and KindHost is double it
@@ -1522,6 +1520,7 @@ type JobView struct {
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
+	LostOverRAM   bool   `json:",omitempty"` // keep other batch jobs off its unified GPU after a lost over-grant attempt
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 

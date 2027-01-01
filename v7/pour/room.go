@@ -907,7 +907,7 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		risk += max(0, h.end.Sub(h.start))
 		customers = customers || h.a != nil && h.a.Class == "production" || h.j != nil && h.j.v.Class == "production"
 		serves = serves || h.serves()
-		if peers++; !contract.SharesDevice(h.whole, r.whole) || h.r != nil && !h.r.sharesWell() {
+		if peers++; c.d.Unified && r.waitsForBatch(h) || !contract.SharesDevice(h.whole, r.whole) || h.r != nil && !h.r.sharesWell() {
 			return false
 		}
 	}
@@ -934,6 +934,12 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		return peers == 0 && free >= max(1, r.leastCard)
 	}
 	return free >= r.card
+}
+
+// waitsForBatch applies on a shared card after one job lost its worker
+// while over its RAM grant. Either batch job can have the recorded loss.
+func (r *route) waitsForBatch(h *hold) bool {
+	return h.j != nil && (r.j.v.LostOverRAM || h.j.v.LostOverRAM) && !serves(r.j.v) && !serves(h.j.v)
 }
 
 // sharesWell is false once measured runs show that two at a time on one card

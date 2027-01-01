@@ -284,7 +284,7 @@ func (p *pass) shape(j *job) string {
 func (j *job) shaped() string {
 	v := j.v
 	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" ||
-		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" || v.TranslationBlocker != "" {
+		v.Running != nil || v.Replica || v.ResidentStage || v.LostOverRAM || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" || v.TranslationBlocker != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -483,7 +483,6 @@ func prefer(a, b *choice) int {
 		falseFirst(x.away, y.away),
 		falseFirst(x.j.v.CarryTo != "" && x.j.v.CarryTo != x.m.v.ID, y.j.v.CarryTo != "" && y.j.v.CarryTo != y.m.v.ID),
 		falseFirst(!x.est.Comparisons.For(a.devs).Matched, !y.est.Comparisons.For(b.devs).Matched),
-		falseFirst(x.lostShort, y.lostShort),
 		falseFirst(!x.v.Prepared(isPrivate(x.j.v, x.v), x.m.v), !y.v.Prepared(isPrivate(y.j.v, y.v), y.m.v)),
 		cmp.Compare(x.est.MissingBytes, y.est.MissingBytes),
 		falseFirst(x.j.v.Spare && len(x.m.queued) > 0, y.j.v.Spare && len(y.m.queued) > 0),
@@ -899,6 +898,11 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 func (p *pass) leavers(j *job, r *route) []leave {
 	var out []leave
 	for _, h := range r.m.holds {
+		if r.waitsForBatch(h) && slices.ContainsFunc(r.cards, func(c *card) bool {
+			return c.d.Unified && slices.Contains(h.devs, c.d.ID)
+		}) {
+			continue // wait for batch neighbours to finish
+		}
 		if l, ok := p.canLeave(j, h); ok {
 			out = append(out, l)
 		}
