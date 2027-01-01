@@ -4563,3 +4563,55 @@ func TestProjectRetryMovesLocalPaths(t *testing.T) {
 		t.Error(line)
 	}
 }
+
+func TestRunNamesUnstagedChildrenOfTrackedOnlyFolders(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.MkdirAll("tests/unit", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		".mycelium/adapter.yaml": "project: example\ntracked_only: true\n",
+		"tests/.gitignore":       "ignored.py\n",
+		"tests/unit/staged.py":   "staged",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "add", "tests").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %s (%v)", out, err)
+	}
+	f, url := newFake(t)
+	submit := func() (contract.Spec, string) {
+		t.Helper()
+		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--lock", "none", "--input", "tests/unit/supplied.py", "--", "echo", "tests", "tests/unit", "tests")
+		var spec contract.Spec
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil {
+			t.Fatalf("submit exited %d: %s", code, diagnostic)
+		}
+		return spec, diagnostic
+	}
+	if err := os.WriteFile("tests/unit/supplied.py", []byte("explicit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := submit()
+	for _, name := range []string{"tests/unit/new_test.py", "tests/unit/ignored.py", "elsewhere.py"} {
+		if err := os.WriteFile(name, []byte("local"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, diagnostic := submit()
+	if strings.Count(diagnostic, "tests/unit/new_test.py") != 1 || !strings.Contains(diagnostic, "git add") {
+		t.Errorf("wanted one path-specific warning with git add advice, got %q", diagnostic)
+	}
+	_, warning, _ := strings.Cut(diagnostic, "note: tracked_only left out")
+	warning, _, _ = strings.Cut(warning, "\n")
+	for _, name := range []string{"tests/unit/staged.py", "tests/unit/supplied.py", "tests/unit/ignored.py", "elsewhere.py"} {
+		if strings.Contains(warning, name) {
+			t.Errorf("unexpected warning about %s: %q", name, diagnostic)
+		}
+	}
+	if before.SubmissionKey != after.SubmissionKey || contract.SubmissionFingerprint(before) != contract.SubmissionFingerprint(after) {
+		t.Fatal("omitted files changed the submission key or fingerprint")
+	}
+}
