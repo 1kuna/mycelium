@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,9 +19,6 @@ const (
 	undoScreenLock = "screen lock"
 	undoPassword   = "saved login password"
 	undoFreeze     = "restart after a freeze"
-	undoStartup    = "startup after power loss"
-	undoSound      = "sound" // old snapshots
-	soundBackup    = "legacy sound backup"
 	undoNetwork    = "legacy Local Network exemptions"
 	updatesKey     = "AutomaticallyInstallMacOSUpdates"
 )
@@ -48,46 +45,36 @@ func (r *Record) importUndo() {
 	r.LegacyUndo = true
 	r.Undo = map[string]undoValue{
 		undoAutoLogin:  {Applied: r.User},
-		undoScreenLock: {Before: "immediate", Applied: "off"},
-		undoPassword:   {}, undoNetwork: {}, undoSound: {},
+		undoScreenLock: {Applied: "off"},
+		undoPassword:   {}, undoNetwork: {},
 	}
 
 	for key, before := range r.IdleBefore {
 		r.Undo[key] = undoValue{Before: before, Applied: "0"}
 	}
 
-	if r.Releasing {
-		for _, path := range undoCleanup {
-			r.Undo[filepath.Base(path)] = undoValue{}
-		}
-	}
 	r.IdleBefore = nil
 }
 
 // Convert only the flag the old helper intended to enable. Its original
 // record did not describe the other flag separately.
 func (r *Record) importStartup(ctx context.Context) error {
-	value, draft := r.Undo[undoStartup]
-	if !draft {
-		value.Before = r.StartupBefore
-	}
-	if value.Before == "" {
+	if r.StartupBefore == "" {
 		return nil
 	}
-	if value.Applied == "" {
-		caps, err := run(ctx, "/usr/bin/pmset", "-g", "cap")
-		if err != nil {
-			return err
-		}
-		value.Applied = startupTarget(caps)
+	caps, err := run(ctx, "/usr/bin/pmset", "-g", "cap")
+	if err != nil {
+		return err
 	}
-	if value.Before != value.Applied {
-		key := value.Applied + ":-c"
-		if _, exists := r.Undo[key]; !exists {
+	target := startupTarget(caps)
+	// The old mode gave start-on-connect precedence. A saved start-on-connect
+	// mode therefore says nothing about the other flag's original value.
+	if r.StartupBefore == "never" || r.StartupBefore == startAfterLoss && target == startOnConnect {
+		key := target + ":-c"
+		if _, recorded := r.Undo[key]; !recorded {
 			r.Undo[key] = undoValue{Before: "0", Applied: "1"}
 		}
 	}
-	delete(r.Undo, undoStartup)
 	r.StartupBefore = ""
 	return nil
 }
@@ -303,22 +290,8 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 
-	// The old worker uses the presence of the active record to enforce
-	// silence. Moving it stops that enforcement while keeping undo durable.
-	if m.Record.path == recordPath {
-		if err := localfs.RenameDurable(recordPath, undoRecordPath); err != nil {
-			return err
-		}
-		m.Record.path = undoRecordPath
-	}
-	if !m.Releasing {
-		for _, path := range undoCleanup {
-			m.Undo[filepath.Base(path)] = undoValue{}
-		}
-		m.Releasing = true
-	}
+	m.Releasing = true
 	startupErr := m.importStartup(ctx)
-	soundErr := importSound(ctx, m.Undo)
 	if err := m.Record.save(); err != nil {
 		return err
 	}
@@ -326,12 +299,9 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if m.LegacyUndo {
 		fmt.Fprintln(stdout, "An older setup changed sleep and automatic macOS updates without recording their original values. Set sleep in System Settings > Energy and Lock Screen, and updates in General > Software Update.")
 	}
-	errs := []error{startupErr, soundErr}
-	finishEntry := func(key string, apply func(undoValue) error) error {
-		return m.Record.finish(key, m.Record.save, apply)
-	}
+	errs := []error{startupErr}
 	finish := func(key string, apply func(undoValue) error) {
-		if err := finishEntry(key, apply); err != nil {
+		if err := m.Record.finish(key, m.Record.save, apply); err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", key, err))
 		}
 	}
@@ -353,6 +323,9 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		}
 		return m.screenLockStatus(ctx)
 	}, func(before string) error {
+		if before == "" {
+			return errors.New("the older setup did not record the original screen lock")
+		}
 		user, err := readLogin()
 		if err != nil {
 			return err
@@ -386,11 +359,31 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	for _, setting := range m.undoPreferences(ctx, uidErr) {
 		restore(setting)
 	}
+	var pendingAudio bool
 	for key := range m.Undo {
 		if setting, ok := powerUndoSetting(ctx, key); ok {
 			restore(setting)
 		} else if uuid, ok := strings.CutPrefix(key, spotlightUndoPrefix); ok {
 			finish(key, func(value undoValue) error { return restoreSpotlight(ctx, key, uuid, value, stdout) })
+		} else if strings.HasPrefix(key, soundPrefix) {
+			pendingAudio = true
+		}
+	}
+	if pendingAudio {
+		settings, err := audioSettings(ctx)
+		errs = append(errs, err)
+		if err == nil {
+			for _, setting := range settings {
+				restore(setting)
+			}
+			for key := range m.Undo {
+				if strings.HasPrefix(key, soundPrefix) && !slices.ContainsFunc(settings, func(s undoSetting) bool { return s.key == key }) {
+					finish(key, func(undoValue) error {
+						fmt.Fprintf(stdout, "Audio control %s is unavailable. If it returns, check it in System Settings > Sound.\n", key)
+						return nil
+					})
+				}
+			}
 		}
 	}
 	finish(undoNetwork, func(undoValue) error {
@@ -400,15 +393,9 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		}
 		return err
 	})
-	if soundErr == nil {
-		if err := m.stopOldMutePass(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			errs = append(errs, restoreAudio(ctx, m.Undo, stdout, finishEntry))
-		}
-	}
+	errs = append(errs, discardSoundBackup(soundPath, stdout))
 	for _, path := range undoCleanup {
-		finish(filepath.Base(path), func(undoValue) error { return removeIfPresent(path) })
+		errs = append(errs, removeIfPresent(path))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
@@ -416,7 +403,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if len(m.Undo) != 0 {
 		return errors.New("the Mac still has settings to restore")
 	}
-	if err := removeIfPresent(undoRecordPath); err != nil {
+	if err := removeIfPresent(recordPath); err != nil {
 		return err
 	}
 	fmt.Fprintln(stdout, "Mac dedication ended. Remote Login and Screen Sharing stay on.")

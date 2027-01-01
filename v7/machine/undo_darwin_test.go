@@ -110,7 +110,7 @@ func TestImportUndoKeepsOnlyRecordedValues(t *testing.T) {
 		IdleBefore:    map[string]string{workerSaverTime: "120"},
 	}
 	r.importUndo()
-	for key, want := range map[string]string{workerSaverTime: "120", undoScreenLock: "immediate"} {
+	for key, want := range map[string]string{workerSaverTime: "120", undoScreenLock: ""} {
 		if got := r.Undo[key].Before; got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
@@ -220,5 +220,45 @@ func TestAudioRouteUndoDuringRetarget(t *testing.T) {
 				t.Fatalf("restored route = %q, want %q", value, want)
 			}
 		})
+	}
+}
+
+func TestDedicationRequiresInstalledBuild(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWorkerBuild(self, false); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "myce")
+	if err := CheckWorkerBuild(other, true); err != nil {
+		t.Fatalf("fresh setup: %v", err)
+	}
+	if err := CheckWorkerBuild(other, false); err == nil {
+		t.Fatal("undo accepted a missing worker")
+	}
+	if err := os.WriteFile(other, []byte("another build"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWorkerBuild(other, true); err == nil || !strings.Contains(err.Error(), "Update the worker") {
+		t.Fatalf("mismatched worker: %v", err)
+	}
+}
+
+func TestDiscardLegacySoundBackupWithoutARecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sound.json")
+	if err := os.WriteFile(path, []byte("unreadable old format"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := discardSoundBackup(path, &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backup still present: %v", err)
+	}
+	if !strings.Contains(out.String(), "removed its backup") {
+		t.Fatalf("missing notice: %q", out.String())
 	}
 }

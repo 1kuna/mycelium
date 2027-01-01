@@ -28,11 +28,10 @@ import (
 )
 
 const (
-	support        = "/Library/Application Support/Mycelium"
-	recordPath     = support + "/dedicated.json"
-	lockPath       = support + "/dedication.lock"
-	undoRecordPath = support + "/dedicated-undo.json"
-	statusPath     = support + "/machine-status.json"
+	support    = "/Library/Application Support/Mycelium"
+	recordPath = support + "/dedicated.json"
+	lockPath   = support + "/dedication.lock"
+	statusPath = support + "/machine-status.json"
 	// restartPath exists from an automatic restart until its setting took
 	// effect, so a setting that never does can't restart the Mac forever.
 	restartPath = support + "/restarted"
@@ -56,14 +55,12 @@ const (
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
 type Record struct {
-	path          string
 	Hardware      string               `json:"hardware"`
 	User          string               `json:"user"`
 	Host          string               `json:"host"`
 	Binary        string               `json:"binary"`              // the installed worker
 	Preparing     bool                 `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
 	Releasing     bool                 `json:"releasing,omitempty"`
-	Slots         int                  `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
 	StartupBefore string               `json:"startup_before,omitempty"`
 	IdleBefore    map[string]string    `json:"idle_before,omitempty"`
 	Undo          map[string]undoValue `json:"undo"`
@@ -75,15 +72,11 @@ func (record *Record) save() error {
 	if err != nil {
 		return err
 	}
-	path := record.path
-	if path == "" {
-		path = recordPath
-	}
-	return publish(path, data, 0o644)
+	return publish(recordPath, data, 0o644)
 }
 
 func (record Record) checkInstallUser(user string) error {
-	if record.Releasing || record.path == undoRecordPath {
+	if record.Releasing {
 		return errors.New("finish myce dedicate --undo before dedicating this Mac again")
 	}
 	if record.User != user {
@@ -105,9 +98,6 @@ type mac struct {
 
 // Care is this machine's line in the fleet's status; "" when it isn't dedicated.
 func Care() string {
-	if _, err := os.Stat(undoRecordPath); err == nil {
-		return "dedication undo is in progress; run myce dedicate --undo to finish"
-	}
 	if _, err := os.Stat(recordPath); err != nil {
 		return ""
 	}
@@ -172,7 +162,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	if err != nil {
 		if args[0] == "release" {
 			if errors.Is(err, os.ErrNotExist) {
-				return releaseSoundBackup(ctx, stdout)
+				return discardSoundBackup(soundPath, stdout)
 			}
 			return undoRecordError(err)
 		}
@@ -185,7 +175,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	case "reconcile":
 		return m.reconcile(ctx, version)
 	case "mute":
-		if m.path == recordPath && !m.Releasing {
+		if !m.Releasing {
 			return m.repairOutputs()
 		}
 		return nil
@@ -215,6 +205,9 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	case "restart":
 		return m.restart(ctx)
 	case "release":
+		if err := CheckWorkerBuild(m.Binary, false); err != nil {
+			return err
+		}
 		return m.release(ctx, stdout)
 	}
 	return fmt.Errorf("unknown machine action %q", args[0])
@@ -248,19 +241,14 @@ func lockDedication(ctx context.Context, path string) (*localfs.HeldLock, error)
 
 func load(ctx context.Context) (*mac, error) {
 	var m mac
-	path := undoRecordPath
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		path = recordPath
-		info, err = os.Lstat(path)
-	}
+	info, err := os.Lstat(recordPath)
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&022 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
 		return nil, errors.New("the dedication record must be a root-owned file")
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(recordPath)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +262,6 @@ func load(ctx context.Context) (*mac, error) {
 	if id != m.Hardware {
 		return nil, errors.New("this Mac is not the one that was dedicated; run myce dedicate here to dedicate it")
 	}
-	m.Record.path = path
 	m.Record.importUndo()
 	return &m, nil
 }
@@ -297,11 +284,12 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := json.Unmarshal(lines[len(lines)-1], &r); err != nil {
 		return errors.New("invalid setup request")
 	}
+	if err := CheckWorkerBuild(r.Binary, false); err != nil {
+		return err
+	}
 	if r.Hardware, err = hardware(ctx); err != nil {
 		return err
 	}
-	// Preserve the old setup record's ownership of network preferences on a re-run.
-	r.Slots = 0
 	r.Preparing = true
 	r.Undo = map[string]undoValue{}
 	u, err := user.Lookup(r.User)
@@ -327,7 +315,6 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		if err := previous.checkInstallUser(r.User); err != nil {
 			return err
 		}
-		r.Slots = previous.Slots
 		r.LegacyUndo = previous.LegacyUndo
 		r.StartupBefore, r.Undo = previous.StartupBefore, previous.Undo
 	} else if errors.Is(err, os.ErrNotExist) {
@@ -350,7 +337,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := installSigned(ctx, self); err != nil {
 		return err
 	}
-	if err := errors.Join(m.importStartup(ctx), importSound(ctx, m.Undo)); err != nil {
+	if err := m.importStartup(ctx); err != nil {
 		return err
 	}
 	if err := m.Record.save(); err != nil {
@@ -401,7 +388,7 @@ func escape(v string) string {
 }
 
 func (m *mac) reconcile(ctx context.Context, version string) error {
-	if m.Releasing || m.Record.path == undoRecordPath {
+	if m.Releasing {
 		return nil
 	}
 	// Restore remote access before touching the worker or its login session.
@@ -426,10 +413,6 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 		}
 		return nil
 	})
-	if m.Slots > 0 {
-		findings = append(findings, Finding{Name: "Full Disk Access", State: Note,
-			Detail: "Mycelium no longer needs Full Disk Access for jobs. You can turn off any grants you added for myce or job-helper."})
-	}
 	findings, err = checkAndReport(ctx, statusPath, version, findings, m.items(ctx))
 	if err != nil || m.Preparing {
 		return err
@@ -979,7 +962,27 @@ func hardware(ctx context.Context) (string, error) {
 	return "", errors.New("macOS did not report this Mac's identity")
 }
 
+// CheckWorkerBuild also distinguishes two source builds that both say dev.
+func CheckWorkerBuild(binary string, allowMissing bool) error {
+	if _, err := os.Stat(binary); allowMissing && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	match, err := sameFile(binary, self)
+	if err == nil && match {
+		return nil
+	}
+	return errors.New("dedication needs the same build as the installed worker. Update the worker to this release, wait for it to check in, then retry. For a source build, drain and stop the worker, then run ./myce install worker from the matching build")
+}
+
 func sameFile(a, b string) (bool, error) {
+	if a == b {
+		_, err := os.Stat(a)
+		return err == nil, err
+	}
 	x, err := os.ReadFile(a)
 	if err != nil {
 		return false, err

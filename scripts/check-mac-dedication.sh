@@ -14,16 +14,35 @@ worker="$HOME/.local/share/mycelium/worker/myce"
 [[ -x "$worker" ]] || { printf '%s\n' 'Install and join the disposable worker first.' >&2; exit 2; }
 printf 'Private snapshots will be saved in %s\n' "$report"
 sudo -v
-if sudo test -e "$support/dedicated.json" || sudo test -e "$support/dedicated-undo.json"; then
+if sudo test -e "$support/dedicated.json"; then
   printf '%s\n' 'Use a Mac with no dedication or pending undo.' >&2
   exit 2
 fi
+if [[ $(sudo /usr/bin/fdesetup isactive) != false ]]; then
+  printf '%s\n' 'Use a disposable Mac with FileVault already off.' >&2
+  exit 2
+fi
+
+recover() {
+  local status=$?
+  if (( status != 0 )); then
+    printf '\nStopped. Leave the worker held. From the matching worker build, run myce dedicate --undo if setup started.\n' >&2
+    printf 'If undo reports a saved login password, turn off automatic login and require a password after the screen locks, then retry undo before restarting.\n' >&2
+    printf 'Use the private before snapshot to restore any remaining settings in System Settings: %s/before\n' "$report" >&2
+  fi
+}
+trap recover EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 snapshot() {
-  local file=$1 device mount
+  local file=$1 device mount wifi artifact
   device=$(df -P "$worker" | awk 'END {print $1}')
   {
     pmset -g custom
+    printf 'FileVault active: '; sudo /usr/bin/fdesetup isactive || [[ $? == 1 ]]
+    wifi=$(networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi$/ {getline; print $2}')
+    if [[ -n "$wifi" ]]; then networksetup -getairportpower "$wifi"; fi
     sysadminctl -screenLock status 2>&1 | sed 's/^.*sysadminctl\[[^]]*\] //'
     printf 'Automatic login: '; sudo defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || printf 'unset\n'
     printf 'Saved login file: '; if sudo test -e /etc/kcpassword; then printf 'present\n'; else printf 'absent\n'; fi
@@ -38,22 +57,26 @@ snapshot() {
     sudo /usr/bin/mdutil -s "$mount"
     printf 'Audio in the signed-in session: '; "$worker" __machine sound-status
     printf 'Audio as undo reads it: '; sudo "$worker" __machine sound-status
-    for file in "$support/job-helper" /etc/sudoers.d/90-mycelium-dedicated; do
-      if sudo test -e "$file"; then printf '%s: present\n' "$file"; else printf '%s: absent\n' "$file"; fi
+    for artifact in "$support/job-helper" /etc/sudoers.d/90-mycelium-dedicated; do
+      if sudo test -e "$artifact"; then printf '%s: present\n' "$artifact"; else printf '%s: absent\n' "$artifact"; fi
     done
     printf 'Local Network preferences checksum: '
     sudo shasum /Library/Preferences/com.apple.network.local-network.plist 2>/dev/null | awk '{print $1}' || printf 'absent\n'
   } > "$file"
 }
 
-myce host off --wait --reason 'Testing dedication undo' "$1"
+# Set a hold, then let dedication change login, screen lock, power, idle,
+# sharing, Wi-Fi, updates, Spotlight, sound and the managed helper. It
+# may accept the installed Xcode license and refresh the worker cache.
+"$worker" host off --wait --reason 'Testing dedication undo' "$1"
 snapshot "$report/before"
-myce dedicate
+printf '%s\n' 'If setup reboots the Mac, sign back in, keep it held, and use myce dedicate --undo to recover.'
+"$worker" dedicate
 snapshot "$report/dedicated"
 printf '%s\n' 'In System Settings > Lock Screen, change the display-off delay to a different value from the starting value.'
 read -r -p 'Press Return as soon as you make that change. ' _
 snapshot "$report/owner"
-myce dedicate --undo
+"$worker" dedicate --undo
 snapshot "$report/after"
 
 printf '\nSettings changed by the owner after dedication\n'

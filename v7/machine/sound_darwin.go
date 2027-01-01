@@ -30,6 +30,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"mycelium/v7/localfs"
 )
 
 const (
@@ -41,9 +43,9 @@ const (
 // control is one mute switch or volume of an output. Element 0 is the whole
 // output and the others are its channels.
 type control struct {
-	Mute    bool    `json:"mute,omitempty"`
-	Element uint32  `json:"element"`
-	Value   float32 `json:"value"`
+	Mute    bool
+	Element uint32
+	Value   float32
 }
 
 func (c control) silent() bool { return c.Value == c.silence() }
@@ -65,10 +67,10 @@ func (c control) address() C.AudioObjectPropertyAddress {
 
 type output struct {
 	id       C.AudioObjectID
-	UID      string `json:"uid"`
+	UID      string
 	name     string
 	channels uint32
-	Controls []control `json:"controls"`
+	Controls []control
 }
 
 // silent needs the whole output, or each of its channels, muted or at zero.
@@ -167,20 +169,10 @@ func outputs() ([]output, error) {
 				if C.AudioObjectHasProperty(id, &a) == 0 || C.AudioObjectIsPropertySettable(id, &a, &settable) != 0 || settable == 0 {
 					continue
 				}
-				if mute {
-					v, ok := property[C.UInt32](id, a)
-					if !ok {
-						continue
-					}
-					c.Value = float32(v)
-				} else {
-					v, ok := property[C.Float32](id, a)
-					if !ok {
-						continue
-					}
-					c.Value = float32(v)
+				if value, ok := o.readControl(c); ok {
+					c.Value = value
+					o.Controls = append(o.Controls, c)
 				}
-				o.Controls = append(o.Controls, c)
 			}
 		}
 		out = append(out, o)
@@ -239,16 +231,22 @@ func controlKey(uid string, c control) string {
 	return fmt.Sprintf("%s%t/%d/%s", soundPrefix, c.Mute, c.Element, uid)
 }
 
+func (o output) readControl(c control) (float32, bool) {
+	if c.Mute {
+		value, ok := property[C.UInt32](o.id, c.address())
+		return float32(value), ok
+	}
+	value, ok := property[C.Float32](o.id, c.address())
+	return float32(value), ok
+}
+
 func (o output) controlSetting(c control) undoSetting {
 	return undoSetting{controlKey(o.UID, c), "sound on " + o.name, func() (string, error) {
-		if c.Mute {
-			if value, ok := property[C.UInt32](o.id, c.address()); ok {
-				return soundValue(float32(value)), nil
-			}
-		} else if value, ok := property[C.Float32](o.id, c.address()); ok {
-			return soundValue(float32(value)), nil
+		value, ok := o.readControl(c)
+		if !ok {
+			return "", errors.New("macOS did not report the sound control")
 		}
-		return "", errors.New("macOS did not report the sound control")
+		return soundValue(value), nil
 	}, func(value string) error {
 		v, err := strconv.ParseFloat(value, 32)
 		if err != nil {
@@ -418,69 +416,6 @@ func KeepSilent(ctx context.Context) error {
 	}
 }
 
-// Older releases saved the original settings in one snapshot.
-type soundBefore struct {
-	Chime   string   `json:"chime,omitempty"`
-	Outputs []output `json:"outputs"`
-}
-
-func importSound(ctx context.Context, journal map[string]undoValue) error {
-	value, ok := journal[undoSound]
-	if !ok {
-		return nil
-	}
-	data := []byte(value.Before)
-	if len(data) == 0 {
-		var err error
-		data, err = os.ReadFile(soundPath)
-		if errors.Is(err, os.ErrNotExist) {
-			delete(journal, undoSound)
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
-	var was soundBefore
-	if err := json.Unmarshal(data, &was); err != nil {
-		return err
-	}
-	prefs := map[string]undoValue{chimePreference(ctx).key: {Before: was.Chime, Applied: chimeOff}}
-	for _, o := range was.Outputs {
-		for _, c := range o.Controls {
-			if !c.silent() {
-				prefs[controlKey(o.UID, c)] = undoValue{Before: soundValue(c.Value), Applied: soundValue(c.silence())}
-			}
-		}
-	}
-	for key, pref := range prefs {
-		if _, exists := journal[key]; !exists {
-			journal[key] = pref
-		}
-	}
-	delete(journal, undoSound)
-	journal[soundBackup] = undoValue{}
-	return nil
-}
-
-// The running worker may predate the binary on disk and lack the lock.
-// Restart the drained service after moving the active record so no mute pass
-// that read the old record can race with audio restoration.
-func (m *mac) stopOldMutePass(ctx context.Context) error {
-	if !hasAudioEntries(m.Undo) || m.Host == "" {
-		return nil
-	}
-	target := "gui/" + m.uid + "/local.mycelium.worker"
-	if out, err := run(ctx, "/bin/launchctl", "print", target); err != nil {
-		if strings.Contains(out, "Could not find service") || strings.Contains(out, "Could not find domain") {
-			return nil
-		}
-		return err
-	}
-	_, err := run(ctx, "/bin/launchctl", "kickstart", "-k", target)
-	return err
-}
-
 func audioSettings(ctx context.Context) ([]undoSetting, error) {
 	list, err := outputs()
 	if err != nil {
@@ -498,65 +433,15 @@ func audioSettings(ctx context.Context) ([]undoSetting, error) {
 	return settings, nil
 }
 
-func releaseSoundBackup(ctx context.Context, out io.Writer) error {
-	if _, err := os.Stat(soundPath); err != nil {
-		return err
-	}
-	journal := map[string]undoValue{undoSound: {}}
-	if err := importSound(ctx, journal); err != nil {
-		return err
-	}
-	return restoreAudio(ctx, journal, out, func(key string, apply func(undoValue) error) error {
-		if value, ok := journal[key]; ok {
-			return apply(value)
+func discardSoundBackup(path string, out io.Writer) error {
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		return nil
-	})
-}
-
-func restoreAudio(ctx context.Context, journal map[string]undoValue, out io.Writer, finish func(string, func(undoValue) error) error) error {
-	cleanup := func() error {
-		return finish(soundBackup, func(undoValue) error {
-			fmt.Fprintln(out, "Older sound backups did not record the applied routes. Check the sound and alert outputs in System Settings > Sound.")
-			return removeIfPresent(soundPath)
-		})
-	}
-	if !hasAudioEntries(journal) {
-		return cleanup()
-	}
-	settings, err := audioSettings(ctx)
-	if err != nil {
 		return err
 	}
-	found := map[string]bool{}
-	var errs []error
-	for _, setting := range settings {
-		found[setting.key] = true
-		errs = append(errs, finish(setting.key, func(value undoValue) error {
-			return compareRestore(setting, value, out)
-		}))
-	}
-	for key := range journal {
-		if strings.HasPrefix(key, soundPrefix) && !found[key] {
-			errs = append(errs, finish(key, func(undoValue) error {
-				fmt.Fprintf(out, "Audio control %s is unavailable. If the output returns, check it in System Settings > Sound.\n", key)
-				return nil
-			}))
-		}
-	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
-	return cleanup()
-}
-
-func hasAudioEntries(journal map[string]undoValue) bool {
-	for key := range journal {
-		if strings.HasPrefix(key, soundPrefix) {
-			return true
-		}
-	}
-	return false
+	fmt.Fprintln(out, "Left the older setup’s sound settings as they were and removed its backup.")
+	return localfs.SyncParent(path)
 }
 
 func printAudio(ctx context.Context, out io.Writer) error {

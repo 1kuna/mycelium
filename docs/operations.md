@@ -584,7 +584,8 @@ worker was already installed, retry with `myce dedicate`.
 Provision the [locked job account pool](#enable-plain-macos-jobs)
 before dedicating a Mac. That one-time administrator step needs access to the
 macOS scheduler policy files. An ordinary Mac worker can run jobs without
-Full Disk Access. Run setup again at any time to apply settings that differ.
+Full Disk Access. If an older setup granted it to myce or job-helper, remove
+those grants in System Settings. Run setup again to apply settings that differ.
 
 Before moving the Mac, save the destination Wi-Fi while the current
 connection still works, or arrange for Ethernet at the destination.
@@ -640,14 +641,15 @@ Undo handles automatic login first, then the screen lock. It removes
 Mycelium's saved login password after the screen lock is resolved and that
 step is recorded. If undo says it kept the password, turn off automatic
 login and restore the screen-lock password requirement in System Settings,
-then retry undo before restarting. When there are audio settings to restore,
-undo restarts the drained managed worker so a mute pass from an older
-worker cannot race the restoration.
+then retry undo before restarting. Setup and undo require the same build
+as the installed worker. After updating the worker, wait for a current
+check-in before running either command.
 
 Older setups changed sleep and automatic macOS updates without saving the
 original values. Set sleep in System Settings > Energy and Lock Screen, and
-updates in General > Software Update. Older setups also disabled Spotlight
-globally. Choose indexing settings on those volumes. If undo reports that
+updates in General > Software Update. Undo discards the old sound backup
+and leaves the older setup's sound settings in place. Older setups also
+disabled Spotlight globally. Choose indexing settings on those volumes. If undo reports that
 the worker's storage volume is missing, it may still have indexing off.
 If it returns, run `sudo mdutil -i on /Volumes/VOLUME` for that volume.
 Run undo before dedicating the same Mac under a different account.

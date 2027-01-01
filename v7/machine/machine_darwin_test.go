@@ -167,13 +167,6 @@ func TestMissingIdlePreferenceDistinguishesReadFailure(t *testing.T) {
 }
 
 func TestStartupFlagsHaveSeparateUndoEntries(t *testing.T) {
-	r := Record{Undo: map[string]undoValue{undoStartup: {Before: startAfterLoss, Applied: startOnConnect}}}
-	if err := r.importStartup(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if len(r.Undo) != 1 || r.Undo[startOnConnect+":-c"] != (undoValue{Before: "0", Applied: "1"}) {
-		t.Fatalf("legacy startup journal %v", r.Undo)
-	}
 	for _, key := range []string{startOnConnect, startAfterLoss} {
 		if setting, ok := powerUndoSetting(t.Context(), key+":-c"); !ok || setting.name != key {
 			t.Fatalf("missing setting for %s", key)

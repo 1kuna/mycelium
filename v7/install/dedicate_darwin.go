@@ -52,19 +52,6 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		fmt.Fprintln(stdout, dedicateUsage)
 		return flag.ErrHelp
 	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return errors.New("myce dedicate needs a person at a terminal")
-	}
-	defer tty.Close()
-	in := bufio.NewReader(tty)
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if undo {
-		return elevate(ctx, stdout, stderr, self, "release")
-	}
 	l, err := localLayout("", "worker")
 	if err != nil {
 		return err
@@ -73,6 +60,32 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	fresh := !undo && prev.Host == ""
+	if err := machine.CheckWorkerBuild(l.Binary(), fresh); err != nil {
+		return err
+	}
+	if prev.Host != "" {
+		l.explainLocalNetwork(stderr)
+		if unloaded, _ := l.macServiceUnloaded(ctx); !unloaded {
+			s := Setup{Layout: l, Node: prev.NodeConfig}
+			if err := s.waitForWorker(ctx, io.Discard); err != nil {
+				return fmt.Errorf("update or start the installed worker on version %s and wait for it to check in before changing dedication: %w", Version, err)
+			}
+		}
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return errors.New("myce dedicate needs a person at a terminal")
+	}
+	defer tty.Close()
+	if undo {
+		return elevate(ctx, stdout, stderr, self, "release")
+	}
+	in := bufio.NewReader(tty)
 	if reason := notDedicated(prev.NodeConfig, laptop()); reason != "" {
 		return errors.New(reason)
 	}
@@ -97,7 +110,6 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	// The queue can mark a machine as shared after it joined, which its own
 	// configuration doesn't show. Without an answer, don't guess.
 	if prev.Host != "" {
-		l.explainLocalNetwork(stderr)
 		c, err := client.FromInstalled(l.Config())
 		if err != nil {
 			return err
@@ -165,8 +177,13 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 		n = join.setup.Node
 	}
 	err = finishLocalSetup(ctx, func(ctx context.Context) error {
-		if err := ensureSelf(ctx, l.Binary()); err != nil {
+		if err := machine.CheckWorkerBuild(l.Binary(), fresh); err != nil {
 			return err
+		}
+		if _, err := os.Stat(l.Binary()); fresh && errors.Is(err, os.ErrNotExist) {
+			if err := ensureSelf(ctx, l.Binary()); err != nil {
+				return err
+			}
 		}
 		if err := elevateWith(ctx, password, request, stdout, stderr, self, "install"); err != nil {
 			return err
