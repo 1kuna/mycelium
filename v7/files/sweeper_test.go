@@ -123,6 +123,60 @@ func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 	}
 }
 
+func TestCacheCountDoesNotLoseConcurrentPublication(t *testing.T) {
+	root := t.TempDir()
+	s := NewSweeper(4 * gib).(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 500 * gib, 1000 * gib, nil }
+	publish := filepath.Join(root, "publish")
+	dst := filepath.Join(root, "image")
+	hold, err := s.Reserve(WithWriteContent(t.Context(), "env/image"),
+		contract.DiskWrite{Path: filepath.Join(root, "stage"), Bytes: gib},
+		contract.DiskWrite{Path: publish, Bytes: gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	if err := os.Mkdir(publish, 0700); err != nil {
+		t.Fatal(err)
+	}
+	scanned, resume := make(chan struct{}), make(chan struct{})
+	const stored = 768 * mib
+	var first sync.Once
+	cache := scanShelf{entries: func() []contract.CacheEntry {
+		_, err := os.Stat(dst)
+		first.Do(func() {
+			close(scanned)
+			<-resume
+		})
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return []contract.CacheEntry{{Key: "image", Volume: root, Bytes: stored}}
+	}}
+	count := make(chan []candidate, 1)
+	go func() { count <- s.count([]contract.Evictable{cache}) }()
+	<-scanned
+	err = PublishWithStagingHold(hold, gib, gib/2, stored, func() error { return os.Rename(publish, dst) })
+	close(resume)
+	if entries := <-count; err != nil || len(entries) != 1 {
+		t.Fatalf("recount missed the published entry: entries=%d err=%v", len(entries), err)
+	}
+	if s.stored != stored {
+		t.Fatalf("published image charged %d bytes, want %d", s.stored, stored)
+	}
+	receipt := hold.(*heldDiskReservation).reservation.receipt
+	if receipt.Peak != gib || receipt.Remaining != gib/2 || receipt.Content != "" {
+		t.Fatalf("hold still includes publication: %+v", receipt)
+	}
+}
+
+type scanShelf struct {
+	contract.Evictable
+	entries func() []contract.CacheEntry
+}
+
+func (s scanShelf) Entries() []contract.CacheEntry { return s.entries() }
+
 func TestSampleWritesSeparatesPrivateCopies(t *testing.T) {
 	root := t.TempDir()
 	id, err := localfs.Volume(root)

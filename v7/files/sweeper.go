@@ -36,6 +36,7 @@ type sweeper struct {
 	refused   atomic.Uint64     // the write the reservation last had no room for
 	stored    uint64            // entries' bytes at the last count, plus cache writes released since
 	counted   bool              // stored counts every registered owner
+	published uint64            // changes when a publication moves bytes from a hold to stored
 	idle      idleFiles         // at the last count, less what went since: what production's writes may evict
 	spare     idleFiles         // the same for other writes, which leave what waiting production reads
 	pinned    uint64            // environments in use at the last count, and what kept ones need
@@ -561,11 +562,38 @@ func Settle(hold contract.DiskReservation, written uint64) {
 	if h, ok := hold.(*heldDiskReservation); ok {
 		h.sweep.spaceMu.Lock()
 		defer h.sweep.spaceMu.Unlock()
-		h.reservation.countedLocked()
-		if !h.reservation.finished {
-			h.reservation.receipt.Remaining = h.reservation.receipt.Peak - min(h.reservation.receipt.Peak, written)
-		}
+		h.settleLocked(written)
 	}
+}
+
+func (h *heldDiskReservation) settleLocked(written uint64) {
+	h.reservation.countedLocked()
+	if !h.reservation.finished {
+		h.reservation.receipt.Remaining = h.reservation.receipt.Peak - min(h.reservation.receipt.Peak, written)
+	}
+}
+
+// PublishWithStagingHold commits a cache entry and keeps only the unpublished
+// stage's hold. rename must only make the already prepared cache entry visible.
+func PublishWithStagingHold(hold contract.DiskReservation, budget, written, published uint64, rename func() error) error {
+	h, ok := hold.(*heldDiskReservation)
+	if !ok {
+		return rename()
+	}
+	s := h.sweep
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	if err := rename(); err != nil {
+		return err
+	}
+	s.stored = contract.AddBytes(s.stored, published)
+	s.published++
+	h.reservation.receipt.Content = ""
+	h.reservation.receipt.Owner = contract.AttemptRef{}
+	h.reservation.receipt.Peak = max(budget, written)
+	h.reservation.writes = nil
+	h.settleLocked(written)
+	return nil
 }
 
 // Carve turns pending bytes of a hold into a reservation of their own, for the
@@ -1151,31 +1179,39 @@ type candidate struct {
 
 // count lists every entry and makes their bytes the store's measured size.
 func (s *sweeper) count(owners []contract.Evictable) []candidate {
-	var all []candidate
-	var stored, pinned uint64
-	for _, owner := range owners {
-		for _, e := range owner.Entries() {
-			stored = contract.AddBytes(stored, e.Bytes)
-			e.InUse = e.InUse || s.isClaimed(e.Key)
-			if e.InUse && e.Environment {
-				pinned = contract.AddBytes(pinned, e.Bytes)
+	for {
+		s.spaceMu.Lock()
+		published, stuck := s.published, s.stuck
+		s.spaceMu.Unlock()
+		var all []candidate
+		var stored, pinned uint64
+		for _, owner := range owners {
+			for _, e := range owner.Entries() {
+				stored = contract.AddBytes(stored, e.Bytes)
+				e.InUse = e.InUse || s.isClaimed(e.Key)
+				if e.InUse && e.Environment {
+					pinned = contract.AddBytes(pinned, e.Bytes)
+				}
+				all = append(all, candidate{owner, e})
 			}
-			all = append(all, candidate{owner, e})
 		}
+		s.mu.RLock()
+		needed := s.needed
+		s.mu.RUnlock()
+		idle := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] })
+		spare := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] && !productionReads(needed, e) })
+		s.spaceMu.Lock()
+		if published != s.published {
+			// An entry became visible during this scan. Keep the accounting
+			// from its rename until a scan can see the same set of entries.
+			s.spaceMu.Unlock()
+			continue
+		}
+		s.stored, s.counted, s.idle, s.spare, s.pinned = stored, true, idle, spare, pinned
+		s.spaceMu.Unlock()
+		s.remember(all)
+		return all
 	}
-	s.mu.RLock()
-	needed := s.needed
-	s.mu.RUnlock()
-	s.spaceMu.Lock()
-	stuck := s.stuck
-	s.spaceMu.Unlock()
-	idle := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] })
-	spare := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] && !productionReads(needed, e) })
-	s.spaceMu.Lock()
-	s.stored, s.counted, s.idle, s.spare, s.pinned = stored, true, idle, spare, pinned
-	s.spaceMu.Unlock()
-	s.remember(all)
-	return all
 }
 
 func (s *sweeper) forget(e contract.CacheEntry) {

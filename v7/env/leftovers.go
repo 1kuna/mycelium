@@ -9,10 +9,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"mycelium/v7/files"
 )
 
 // Leftover is a stopped build that still holds its folder.
@@ -40,6 +44,8 @@ func (s *buildStopReports) set(pending *BuildCleanupPending, report Leftover) {
 
 // StuckInstaller says why a killed installer is still there.
 const StuckInstaller = "an installer was killed and is waiting for the kernel to finish a disk operation"
+
+const buildCleanupBudgetFile = ".myce-build-cleanup-bytes"
 
 // buildStage is the folder a build of key works in. A leftover holds only its
 // own folder, so a build beside one gets another. The caller holds key's lock.
@@ -107,14 +113,47 @@ func (c *Cache) RecoverBuilds(ctx context.Context) {
 			log.Printf("worker: unfinished image uploads: %v", err)
 		}
 		for stage, clear := range cache.abandonedStages() {
-			done := cache.leaveBehind(stage)
-			go func() {
-				if cache.recoverStage(ctx, stage, clear) {
-					done()
-				}
-			}()
+			cache.clearBuildStageLater(ctx, stage, clear, cache.resumeBuildStageHold(ctx, stage))
 		}
 	}
+}
+
+func (c *Cache) resumeBuildStageHold(ctx context.Context, stage string) func() {
+	if runtime.GOOS != "darwin" || c.sweep == nil {
+		return func() {}
+	}
+	if _, err := os.Lstat(filepath.Join(stage, buildVolumeBacking)); errors.Is(err, fs.ErrNotExist) {
+		return func() {}
+	}
+	record, err := os.ReadFile(filepath.Join(stage, buildCleanupBudgetFile))
+	budget, readErr := strconv.ParseUint(string(record), 10, 64)
+	if readErr != nil {
+		budget = 0
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) || err == nil && readErr != nil {
+		log.Printf("worker: environment build %s could not read its staging budget: %v", short(filepath.Base(stage)), errors.Join(err, readErr))
+	}
+	used, err := allocatedBytes(filepath.Join(stage, buildVolumeBacking))
+	if err != nil {
+		log.Printf("worker: environment build %s could not measure its staging image: %v", short(filepath.Base(stage)), err)
+	}
+	hold, err := files.Resume(ctx, c.sweep, stage, max(budget, used), false)
+	if err != nil {
+		log.Printf("worker: environment build %s could not restore its staging hold: %v", short(filepath.Base(stage)), err)
+		return func() {}
+	}
+	files.Settle(hold, used)
+	return hold.Release
+}
+
+func (c *Cache) clearBuildStageLater(ctx context.Context, stage string, clear func(context.Context) error, release func()) {
+	done := c.leaveBehind(stage)
+	go func() {
+		if c.recoverStage(ctx, stage, clear) {
+			release()
+			done()
+		}
+	}()
 }
 
 // abandonedStages is every build folder on disk and how to clear it.
@@ -179,7 +218,7 @@ func (c *Cache) recoverStage(ctx context.Context, stage string, clear func(conte
 		defer c.mu.Unlock()
 		if l := c.leftovers[stage]; l.Reason != reason {
 			*l = Leftover{Name: name, Since: since, Reason: reason}
-			log.Printf("worker: environment build %s from before the restart holds only its own folder: %s", name, reason)
+			log.Printf("worker: environment build %s holds only its own folder: %s", name, reason)
 		}
 	}
 	// A stalled disk holds clear inside one system call, so a watcher reports it.
