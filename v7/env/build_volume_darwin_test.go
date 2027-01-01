@@ -1,11 +1,12 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -100,46 +101,113 @@ func TestMacDetachDoesNotRetryUnreadableBacking(t *testing.T) {
 	})
 }
 
-func TestBuildStageRetainsImageWithoutMountedVolume(t *testing.T) {
+func TestMacDetachTimeoutKeepsStageAndReleasesKey(t *testing.T) {
+	stage, err := os.MkdirTemp("", "myce-detach-timeout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := newMacDetachTestVolume(t, stage)
+	cache := &Cache{keyLock: make(map[string]chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	attempts := 0
+	start := time.Now()
+	err = func() error {
+		unlock := cache.lockKey(buildVolumeProbeKey)
+		defer unlock()
+		return removeBuildStageWithDetach(ctx, stage, func(ctx context.Context, work string) error {
+			attempts++
+			return detachBuildVolumeWithTimeout(ctx, work, time.Second, func(ctx context.Context, _, _ string) (string, error) {
+				// The shell hangs, and its child keeps stdout open after the shell dies.
+				cmd := diskImageCommand(ctx, "/bin/sh", "-c", "/bin/sleep 15 & printf 'ready\\n'; wait")
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				var output bytes.Buffer
+				cmd.Stdout = &output
+				if err := cmd.Start(); err != nil {
+					return "", err
+				}
+				defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+				err := cmd.Wait()
+				if output.String() != "ready\n" {
+					t.Errorf("test helper did not start: %q, %v", output.String(), err)
+				}
+				return "", err
+			})
+		})
+	}()
+	if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || elapsed > 8*time.Second {
+		t.Fatalf("cleanup must return its deadline without retrying: attempts=%d elapsed=%s err=%v", attempts, elapsed, err)
+	}
+	if _, err := os.Stat(v.image); err != nil {
+		t.Fatalf("timed-out cleanup removed the backing file: %v", err)
+	}
+	if unlock, ok := cache.tryLockKey(buildVolumeProbeKey); ok {
+		unlock()
+	} else {
+		t.Fatal("timed-out cleanup still holds the build key")
+	}
+}
+
+func TestBuildStageRecoversImageWithoutMountedVolume(t *testing.T) {
 	stage, err := os.MkdirTemp("", "myce-unmounted-image-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	work := filepath.Join(stage, "work")
-	image := filepath.Join(stage, buildVolumeBacking)
-	ctx := context.WithoutCancel(t.Context())
-	if err := os.Mkdir(work, 0700); err != nil {
-		t.Fatal(err)
-	}
+	v := newMacDetachTestVolume(t, stage)
 	t.Cleanup(func() {
-		// Mount the test's own backing file again so cleanup has a path.
-		if errors.Is(checkBuildImageUnlocked(image), unix.EWOULDBLOCK) {
-			if err := runHdiutil(ctx, "attach", "-nobrowse", "-mountpoint", work, image); err != nil {
-				t.Error(err)
-				return
-			}
+		// Give the normal cleanup a mount path even if recovery regresses.
+		ctx := context.WithoutCancel(t.Context())
+		mounted, locked, err := macBuildVolumeState(stage, v.work, v.image)
+		if err != nil {
+			t.Error(err)
+			return
 		}
-		if err := removeBuildStage(ctx, stage); err != nil {
+		if mounted || !locked {
+			return
+		}
+		if err := os.MkdirAll(v.work, 0700); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := runHdiutil(ctx, "attach", "-nobrowse", "-mountpoint", v.work, v.image); err != nil {
 			t.Error(err)
 		}
 	})
-	if err := runHdiutil(ctx, "create", "-sectors", strconv.Itoa(probeBytes/512),
-		"-type", "SPARSE", "-fs", "Case-sensitive APFS", image); err != nil {
-		t.Fatal(err)
+	// Reproduce the state left by an eject that unmounts successfully
+	// but cannot finish its detach.
+	if out, err := exec.CommandContext(t.Context(), "/usr/sbin/diskutil", "unmount", v.work).CombinedOutput(); err != nil {
+		t.Fatalf("unmount the test image: %v: %s", err, out)
 	}
-	if err := runHdiutil(ctx, "attach", "-nomount", image); err != nil {
-		t.Fatal(err)
+	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || !locked {
+		t.Fatalf("expected an attached-only image: mounted=%t locked=%t err=%v", mounted, locked, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = detachBuildVolumeByMount(ctx, v.work, func(context.Context, string, string) (string, error) {
+		cancel()
+		return "", nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation before remount returned %v", err)
+	}
+	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || !locked {
+		t.Fatalf("canceled detach changed the image: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		if err := removeBuildStage(t.Context(), stage); !errors.Is(err, syscall.EBUSY) {
-			t.Fatalf("cleanup must retain an image without a mount: %v", err)
+		attempts := 0
+		err := retryBuildVolumeDetach(0, func() error {
+			attempts++
+			if attempts < 5 {
+				return syscall.EBUSY
+			}
+			return unmountBuildVolume(t.Context(), v.work)
+		}, func() (bool, error) { return true, nil })
+		if err != nil || attempts != 5 {
+			t.Fatalf("detach on the last attempt: attempts=%d err=%v", attempts, err)
 		}
 	})
-	if _, err := os.Stat(image); err != nil {
-		t.Fatalf("cleanup removed the backing file: %v", err)
-	}
-	if mounted, locked, err := macBuildVolumeState(stage, work, image); err != nil || mounted || !locked {
-		t.Fatalf("expected the original attached-only image: mounted=%t locked=%t err=%v", mounted, locked, err)
+	if mounted, locked, err := macBuildVolumeState(stage, v.work, v.image); err != nil || mounted || locked {
+		t.Fatalf("expected the image to be detached: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
 }
 
@@ -203,7 +271,13 @@ func TestDetachStoppedMacBuildVolumes(t *testing.T) {
 		if err := DetachStoppedMacBuildVolumes(t.Context(), state); !errors.Is(err, syscall.EBUSY) {
 			t.Fatalf("uninstall must retain a relocated image: %v", err)
 		}
+		if err := removeBuildStage(t.Context(), ownedStage); !errors.Is(err, syscall.EBUSY) {
+			t.Fatalf("cleanup must retain a relocated image: %v", err)
+		}
 	})
+	if _, err := os.Stat(owned.image); err != nil {
+		t.Fatalf("failed cleanup removed the backing file: %v", err)
+	}
 	if mounted, locked, err := macBuildVolumeState(ownedStage, relocated, owned.image); err != nil || !mounted || !locked {
 		t.Fatalf("relocated image was disturbed: mounted=%t locked=%t err=%v", mounted, locked, err)
 	}
