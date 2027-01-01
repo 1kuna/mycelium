@@ -19,11 +19,7 @@ func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	if !ok {
-		return false
-	}
-	target := v.Target.On(lane.Kind)
-	return v.AllowsLockTarget(target) && v.AllowsNodeTarget(target) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
+	return ok && v.EnvironmentBlocker(v.Target.On(lane.Kind)) == "" && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
 // settlePreparations records each failure report on its own receipt once, or

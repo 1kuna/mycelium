@@ -732,8 +732,7 @@ func portabilityBlock(p contract.Policy, m contract.MachineView, s, unpinned con
 		return block
 	}
 	if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-		t := concrete(v.Target, m)
-		return offers(m, v.Target) && v.AllowsNodeTarget(t) && v.AllowsLockTarget(t)
+		return offers(m, v.Target) && v.EnvironmentBlocker(concrete(v.Target, m)) == ""
 	}) {
 		return nil // an existing variant is vetoed by another requirement
 	}

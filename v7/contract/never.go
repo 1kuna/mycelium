@@ -20,7 +20,7 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	// A worker still checking its launcher can't say yet what it confines.
 	checked := !m.Sample.LauncherPending
 	lane, ok := inv.Lane(v.Target)
-	switch {
+	switch envBlock := v.EnvironmentBlocker(v.Target.On(lane.Kind)); {
 	case j.SourceInParts && !inv.SourceParts:
 		return "its Mycelium is too old to unpack this project; update it there", ""
 	case !inv.CanRunForm(*v) && v.Form.Kind == FormCUDAOnMetal:
@@ -48,14 +48,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
 		return "its worker does not support resident stages", ""
-	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
-		return "its locked Pixi Node layer does not cover this system", ""
-	case !v.AllowsLockTarget(v.Target.On(lane.Kind)):
-		system := lane.Kind.OS + "/" + lane.Kind.Arch
-		if v.Environment.Backend == "pixi" {
-			return "its frozen Pixi workspace does not cover " + system + "; add the platform to pixi.toml and run pixi lock", ""
-		}
-		return "its frozen uv lock does not cover " + system + "; add the platform to tool.uv.environments in pyproject.toml and run uv lock", ""
+	case envBlock != "":
+		return envBlock, ""
 	case checked && v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
 		return "its worker has no verified wheel images", ""
 	case checked && v.ProjectNPM() && !lane.SupportsReadOnlyCache():
