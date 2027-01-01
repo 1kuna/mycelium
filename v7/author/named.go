@@ -417,15 +417,37 @@ func (n *named) command(command []string) ([]string, error) {
 				}
 				command = append([]string{tool}, command...)
 				command[1] = path.Clean(name)
-				return command, n.arguments(command[2:])
+				return command, n.arguments(command[2:], -1)
 			}
 			if !strings.Contains(first, "./") && !filepath.IsAbs(first) {
 				command[0] = first
 			}
 		}
 	}
-	return command, n.arguments(command[1:])
+	return command, n.arguments(command[1:], inlineShellIndex(command))
 }
+
+// inlineShellIndex identifies the script argument in a shell invocation.
+func inlineShellIndex(command []string) int {
+	if len(command) < 3 {
+		return -1
+	}
+	switch path.Base(command[0]) {
+	case "sh", "bash", "dash", "ksh", "zsh":
+		for i, arg := range command[1 : len(command)-1] {
+			flags := strings.TrimPrefix(arg, "-")
+			if flags == arg || flags == "" || strings.ContainsAny(flags, "-oO") {
+				break
+			}
+			if strings.ContainsRune(flags, 'c') {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+var shellCD = regexp.MustCompile(`(?:^|[;\n&|()])[ \t]*cd[ \t]+[^;\n&|]+[;\n&|]`)
 
 var outputFlag = regexp.MustCompile(`^(o|out|output)([-_]?[a-z-_]*)?=?$`)
 var assignment = regexp.MustCompile(`^[-+~A-Za-z_][\w./@-]*=`)
@@ -469,7 +491,7 @@ func argumentValue(arg string) (string, string) {
 	return flag, strings.TrimPrefix(arg, flag)
 }
 
-func (n *named) arguments(args []string) error {
+func (n *named) arguments(args []string, shellIndex int) error {
 	previous := ""
 	for i, arg := range args {
 		flag, value := argumentValue(arg)
@@ -480,7 +502,7 @@ func (n *named) arguments(args []string) error {
 		}
 		if _, err := os.Stat(under(filepath.Join(n.root, n.dir), value)); err != nil && strings.ContainsAny(value, " \t\n;|<>(") {
 			var fault error
-			args[i] = shellWord.ReplaceAllStringFunc(arg, func(word string) string {
+			rewrite := func(word string) string {
 				name, err := n.path(word, false, false)
 				fault = errors.Join(fault, err)
 				if err == nil && name != word {
@@ -490,7 +512,23 @@ func (n *named) arguments(args []string) error {
 					}
 				}
 				return name
-			})
+			}
+			var cd []int
+			if i == shellIndex {
+				cd = shellCD.FindStringIndex(arg)
+			}
+			if cd == nil {
+				args[i] = shellWord.ReplaceAllStringFunc(arg, rewrite)
+			} else {
+				// Relative words after cd use the shell's directory.
+				args[i] = shellWord.ReplaceAllStringFunc(arg[:cd[1]], rewrite) +
+					shellWord.ReplaceAllStringFunc(arg[cd[1]:], func(word string) string {
+						if strings.HasPrefix(word, "../") {
+							return word
+						}
+						return rewrite(word)
+					})
+			}
 			if fault != nil {
 				return fault
 			}

@@ -924,6 +924,26 @@ func TestGitCheckoutWithThousandsOfInputs(t *testing.T) {
 }
 
 // Naming a file sends it, whether Git ignores it or it lies elsewhere.
+func TestNameFilesAfterShellCD(t *testing.T) {
+	dir, run := checkout(t, map[string]string{
+		"scripts/check/.gitkeep": "",
+		"docs/index.md":          "index",
+	})
+	outside := filepath.Join(filepath.Dir(dir), "report.json")
+	text := "cd scripts/check; test -f '../../docs/index.md'; echo ok > " + outside
+	command := [][]string{{"sh", "-exc", text}}
+	tree := strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))
+	n, err := nameFiles(t.Context(), dir, tree, command, nil, nil, nil, false, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped := command[0][2]
+	if !strings.Contains(mapped, "test -f '../../docs/index.md'") ||
+		strings.Contains(mapped, outside) || len(n.outside) != 1 {
+		t.Fatalf("mapped command %q, result folders %v", mapped, n.outside)
+	}
+}
+
 func TestNameFiles(t *testing.T) {
 	ctx := context.Background()
 	dir, _ := checkout(t, map[string]string{".gitignore": "local-only/\nout\n*.npz\n.env*\n", "lib.py": "1", "data/readme": "1"})
