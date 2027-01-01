@@ -1042,6 +1042,13 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 			w.job(parent.ID).PiecesRan = true
 		}
 	}
+	// Only the previous plan still has the wait for this grant.
+	previous := &w.q.plan
+	if w.q.planPolicyRevision == w.q.policy.Revision && !previous.At.Before(wj.WaitingSince) {
+		if r := previous.PlacementReason(wj.ID); r != nil {
+			a.LastWaitReason = r.Code
+		}
+	}
 	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning

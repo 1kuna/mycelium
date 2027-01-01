@@ -1,7 +1,7 @@
 # Failed, slow or stopped
 
 - **Why did it fail?** `myce wait ID` reports the cause and the command's exit code when available. Read the command's exit code in the report. The wait itself exits 1 for a failed job. `myce logs ID` prints the retained log.
-- **Why hasn't it started?** `myce status ID` says why and who clears it. If that isn't you, leave it in line.
+- **Why hasn't it started?** `myce status ID` says why and who clears it. If that isn't you, leave it in line. After the command starts, status shows the last recorded placement wait for that attempt when available.
 - **The wait was interrupted.** That doesn't stop the job. Wait on the same ID again.
 - **Cancel, pause or change priority:** `myce cancel`, `myce pause` and `myce priority`. `--help` shows what each needs.
 

@@ -188,6 +188,52 @@ func useDevCLI(t *testing.T) {
 	t.Setenv("V7DEV_AS_MYCE", "1")
 }
 
+func TestDevStatusKeepsPlacementWaitAfterStart(t *testing.T) {
+	useDevCLI(t)
+	t.Chdir(t.TempDir())
+	var out, notices bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	code := Session(ctx, []string{"--workers", "1", "--fake-cards", "1", "--", "sh", "-ec", `
+cat > job.yaml <<'YAML'
+name: holder
+project: fixture
+needs: {platform: fake}
+advanced: {exclusive: device}
+run: {command: [sleep, "8"]}
+YAML
+
+holder=$(myce submit job.yaml)
+status_until() {
+  while :; do
+    text=$(myce status "$1" 2>/dev/null)
+    case "$text" in *"$2"*) printf '%s\n' "$text"; return;; esac
+    sleep 0.1
+  done
+}
+until myce status "$holder" --json | grep -q '"started_at"'; do sleep 0.1; done
+sed -e 's/holder/waiter/' -e 's/"8"/"3"/' job.yaml > waiter.yaml
+job=$(myce submit waiter.yaml)
+until myce status "$job" --json | grep -q '"reason":"waiting_for_room"'; do sleep 0.1; done
+printf 'Before: '
+myce status "$job" 2>/dev/null
+printf 'Started: '
+status_until "$job" 'Last wait: waiting for room'
+myce wait "$job" --timeout 20s >/dev/null
+printf 'Finished: '
+myce status "$job" | grep -F 'Last wait: waiting for room'
+myce status "$job" --json | grep -q '"last_wait_reason":"waiting_for_room"'
+if myce status "$holder" --json | grep -q '"last_wait_reason"'; then
+  echo 'Unexpected previous wait for the job that started immediately' >&2
+  exit 1
+fi
+`}, nil, &out, &notices)
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, &out, &notices)
+	}
+	t.Log(out.String())
+}
+
 func TestDevReturnPreservesCallerDeletion(t *testing.T) {
 	useDevCLI(t)
 	t.Chdir(t.TempDir())
