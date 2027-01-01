@@ -136,6 +136,7 @@ func (p *pass) whyUnused(s *slot, j *job) {
 		}
 	}
 	var r *route
+	score := 4
 	gpus := false
 	for vi := range j.v.Variants {
 		on := *p.route(j, vi, s.m)
@@ -149,23 +150,23 @@ func (p *pass) whyUnused(s *slot, j *job) {
 				on.never = cmp.Or(s.c.off, fmt.Sprintf("it needs %s of GPU memory and %s has %s", gib(on.card), id, gib(clamp(s.c.d.MemoryBytes))))
 			}
 		}
-		nearer := func(x *route) int {
-			switch _, ok := p.canStart(x); {
-			case x.never != "":
-				return 2
-			case !ok:
-				return 1
-			}
-			return 0
+		_, room := p.readStartRoom(&on, nil)
+		rank := 0
+		switch {
+		case on.never != "":
+			rank = 3
+		case room != roomFits:
+			rank = 2
+		case on.block != nil || on.missing != nil:
+			rank = 1
 		}
-		if r == nil || nearer(&on) < nearer(r) {
-			r = &on
+		if rank < score {
+			r, score = &on, rank
 		}
 	}
 	if r == nil && !(gpus && s.c != nil) {
 		return // work that uses no GPU says nothing about why one is unused
 	}
-	waits := p.out.Reasons[j.v.ID]
 	kind, code, detail, why, fits := p.obstacle(s, j, r)
 	note(kind, cmp.Or(code, ""), detail)
 	if s.unused && j.v.Reason == nil && j.v.Ready {
@@ -177,10 +178,7 @@ func (p *pass) whyUnused(s *slot, j *job) {
 	if kind == contract.DeviceDefect && s.fit.Job == "" {
 		s.fit.Job = j.v.ID
 	}
-	if r.block != nil {
-		waits = *r.block
-	}
-	legitimate := kind != contract.DeviceDefect && (waits.Owner != contract.OwnerMycelium || waits.By != nil && waits.By.After(p.now))
+	legitimate := kind != contract.DeviceDefect
 	if s.idle.Job == "" || s.idle.Legitimate && !legitimate {
 		s.idle = contract.IdleSlot{Machine: s.m.v.ID, Slot: id, Job: j.v.ID, Code: code, Legitimate: legitimate}
 	}
@@ -228,15 +226,22 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 	case r.missing != nil:
 		return contract.DeviceDependency, contract.ReasonPreparing, "the environment must be prepared", contract.ReasonPreparing, true
 	}
-	switch waits.Code {
-	case contract.ReasonFasterElsewhere, contract.ReasonReleasing, contract.ReasonRetrying, contract.ReasonPreparing:
-		return contract.DeviceProtected, waits.Code, cmp.Or(waits.Detail, waits.Clears), waits.Code, true
+	for _, c := range j.declined {
+		if c.r.m == s.m && c.r.vi == r.vi && (s.c == nil || slices.Contains(c.devs, s.fit.Slot)) {
+			return contract.DeviceProtected, contract.ReasonFasterElsewhere, "waiting is expected to finish at least as soon as this start", contract.ReasonFasterElsewhere, true
+		}
 	}
-	if _, ok := p.canStart(r); !ok {
-		return contract.DeviceProtected, contract.ReasonBehindHigher, "the room is kept for work ahead of it", contract.ReasonBehindHigher, true
-	}
-	if r.squeezed {
-		return contract.DeviceProtected, contract.ReasonFasterElsewhere, "waiting takes less time than the form that fits here", contract.ReasonFasterElsewhere, true
+	var reading roomReading
+	c, limit := p.readStartRoom(r, &reading)
+	switch limit {
+	case roomFits:
+	case roomClaim:
+		if s.c == nil || slices.Contains(c.devs, s.fit.Slot) {
+			return contract.DeviceProtected, contract.ReasonBehindHigher, "a reservation on this machine prevents the start", contract.ReasonBehindHigher, true
+		}
+	default:
+		detail, _ := p.explainRoom(r, c, limit, reading)
+		return contract.DeviceShortage, contract.ReasonWaitingForRoom, detail, contract.IdleRequirement, true
 	}
 	return contract.DeviceDefect, waits.Code, "the job fits but has no planned start", contract.IdleSeemedToFit, true
 }

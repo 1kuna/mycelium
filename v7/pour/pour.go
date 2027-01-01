@@ -95,6 +95,8 @@ type job struct {
 	placed bool          // this pass has dealt with it
 	aim    aim           // where it waits
 	hope   time.Duration // when it expects a result from where it waits, from now
+
+	declined []choice // starts this pass skipped because waiting was no slower
 }
 
 func (j *job) waits() bool { return j.v.State == contract.StateQueued && j.v.Running == nil }

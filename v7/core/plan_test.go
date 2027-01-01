@@ -641,8 +641,15 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.Wait.DeferredMachine != a.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
-					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
+				if r.Machine != b.ID || r.Wait.DeferredMachine != a.ID {
+					t.Fatalf("expected a wait on the faster route: %+v, starts %+v", r, p.Starts)
+				}
+				if p.Openings[job.ID] != nil {
+					if r.Code != contract.ReasonFasterElsewhere || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
+						t.Fatalf("expected a bounded wait for the reservation holder: %+v", r)
+					}
+				} else if r.Code != contract.ReasonWaitingForRoom || r.By != nil || !strings.Contains(r.Detail, "has the next reserved opening") {
+					t.Fatalf("expected the current blocker without a forecast: %+v", r)
 				}
 			}
 			pair.Now = t0.Add(wait)

@@ -21,7 +21,7 @@ import (
 
 const gb = uint64(1) << 30
 
-func TestWaitNamesTheHostSharingLimit(t *testing.T) {
+func TestWaitReportsTheHostSharingLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		exclusive bool
@@ -54,7 +54,7 @@ func TestWaitNamesTheHostSharingLimit(t *testing.T) {
 			w.submit(running, waiting)
 			pl := w.step(t, 0)
 			if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
-				got.Detail != "job resident limits concurrency on this machine to 1" {
+				got.Detail != "concurrency on this machine is limited to 1 by job resident" {
 				t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
 			}
 		})
@@ -82,7 +82,10 @@ func TestSpareReplicaReportsCardMemory(t *testing.T) {
 	}
 	pl := planner.finish()
 	where := contract.ReplicaLocation{Parent: spare.v.Group, Machine: "a", Device: "cuda:0"}
-	if got := pl.ReplicaReasons[where]; got != "needs 8.0 GiB of cuda memory: usable device memory remains too low, held by live" {
+	if got := pl.Reasons[spare.v.ID].Wait.Kind; got != "device_ram" {
+		t.Fatalf("wait reason: %+v", pl.Reasons[spare.v.ID])
+	}
+	if got := pl.ReplicaReasons[where]; !strings.Contains(got, "needs 8.0 GiB of cuda memory") {
 		t.Fatalf("replica reason: %q, waits: %+v", got, pl.Reasons)
 	}
 }
@@ -98,8 +101,47 @@ func TestReplicaStatusNamesItsOwnReservation(t *testing.T) {
 	m.claims = []*claim{{j: j, soon: true}}
 	p.replicas()
 	where := contract.ReplicaLocation{Parent: first.v.Group, Machine: m.v.ID, Device: "cuda:0"}
-	if got := p.out.ReplicaReasons[where]; got != "the room is reserved for this set's own replica" {
+	if got := p.out.ReplicaReasons[where]; got != "a replica in this set holds a reservation" {
 		t.Fatalf("replica status: %q", got)
+	}
+}
+
+func TestReservedOpeningWithoutDeparturesHasNoStartEstimate(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	w.submit(work("job", time.Minute, 1, 2, "linux"))
+	s := w.snapshot()
+	p := newPass(&s)
+	j, m := p.jobs["job"], p.machines[0]
+	r := p.route(j, 0, m)
+	m.pools["ram"].Free = 0
+	for _, at := range []time.Time{p.now, p.soon(m)} {
+		opening := &claim{j: j, r: r, at: at, due: at}
+		p.claim(opening)
+		why := p.forecastRoom(p.waitsForRoom(r), opening)
+		if p.out.Openings[j.v.ID] == nil || why.By != nil || why.Wait.Kind != "ram" {
+			t.Fatalf("reservation %+v, reason %+v", p.out.Openings[j.v.ID], why)
+		}
+	}
+}
+
+func TestReservedOpeningDoesNotForecastThroughRAMPressure(t *testing.T) {
+	w := newWorld(box("a", 8, 64, "linux"))
+	running := work("running", time.Hour, 1, 40, "linux")
+	running.v.Variants[0].FirstRunHost = 40 * gb
+	w.submit(running)
+	w.step(t, time.Minute)
+	waiting := work("waiting", time.Hour, 1, 40, "linux")
+	waiting.v.Variants[0].FirstRunHost = 40 * gb
+	w.submit(waiting)
+	snapshot := w.snapshot()
+	plan := New().Plan(snapshot)
+	if why := plan.Reasons[waiting.v.ID]; plan.Openings[waiting.v.ID] == nil || why.By == nil || why.Wait.Kind != "ram" {
+		t.Fatalf("expected a reservation and timed RAM release, got %+v; openings %+v", why, plan.Openings)
+	}
+	snapshot.Machines[0].Sample.Fill.Verdict = contract.FillLess
+	plan = New().Plan(snapshot)
+	if why := plan.Reasons[waiting.v.ID]; plan.Openings[waiting.v.ID] == nil || why.By != nil || why.Wait.Kind != "ram_pressure" {
+		t.Fatalf("expected a reservation with an untimed pressure hold, got %+v; openings %+v", why, plan.Openings)
 	}
 }
 
@@ -1328,7 +1370,11 @@ func TestAddedEnginesGiveWay(t *testing.T) {
 			leaves := engine.on != nil && engine.on.Stopping || slices.ContainsFunc(with.Stops, func(s contract.Stop) bool { return s.Ref.Job == "engine" })
 			for _, st := range alone.Starts {
 				// Other work that ends as soon as the engine could leave will do.
-				if by := with.Reasons[st.Job].By; by != nil && !by.After(w.now.Add(2*w.machines[0].Allowance)) {
+				soon := w.now.Add(2 * w.machines[0].Allowance)
+				if opening := with.Openings[st.Job]; opening != nil && !opening.By.After(soon) {
+					continue
+				}
+				if by := with.Reasons[st.Job].By; by != nil && !by.After(soon) {
 					continue
 				}
 				if !leaves && !slices.ContainsFunc(with.Starts, func(o contract.Start) bool { return o.Job == st.Job }) {
@@ -2322,12 +2368,29 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	p := newPass(&snapshot)
 	p.place(p.jobs[big.v.ID])
 	longRoute := p.route(p.jobs[long.v.ID], 0, p.machines[0])
-	if got := p.lacks(longRoute); got != "the room is promised to job big" {
+	if got := p.lacks(longRoute); got != "room is reserved for higher-ranked work" {
 		t.Errorf("reservation detail: %q", got)
+	}
+	m := longRoute.m
+	ram := m.pools["ram"]
+	before := ram.Free
+	ram.Free = 0
+	if got := p.waitsForRoom(longRoute); got.Code != contract.ReasonWaitingForRoom ||
+		got.Wait.Kind != "ram" || strings.Contains(got.Detail, big.v.ID) ||
+		!strings.Contains(got.Detail, "largest tracked charges: first") {
+		t.Fatalf("waiting with both a claim and no RAM: %+v", got)
+	}
+	ram.Free = before
+	follower := *longRoute
+	follower.ram, follower.cores = 40<<30, 4
+	if got := nameReservation(p.waitsForRoom(&follower), m); got.Wait.Kind != "ram" || got.By != nil ||
+		!strings.Contains(got.Detail, "job big has the next reserved opening") || strings.Contains(got.Next, "gathering") {
+		t.Fatalf("waiting for an opening reserved for another job: %+v", got)
 	}
 	pl := w.step(t, time.Minute)
 	for _, j := range []*truth{long, unknown} {
-		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.Detail != "behind big" {
+		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.By != nil || got.Validate() != nil ||
+			!strings.Contains(got.Detail, "job big has the next reserved opening") {
 			t.Errorf("%s: reason %+v, want the job holding the room", j.v.ID, got)
 		}
 	}
@@ -3542,7 +3605,7 @@ func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
 	if len(pl.Starts) != 0 || why.Code != contract.ReasonWaitingForRoom || why.By != nil {
 		t.Fatalf("a service that never ends leaves 9 GiB free at once: starts %+v, reason %+v", pl.Starts, why)
 	}
-	for _, text := range []string{"needs 50.0 GiB of RAM free at once", "9.0 GiB is free or can be freed", "61.0 GiB more is file cache", "held by service"} {
+	for _, text := range []string{"needs 50.0 GiB of RAM free at once", "9.0 GiB is free or can be freed", "61.0 GiB more is file cache"} {
 		if !strings.Contains(why.Detail, text) {
 			t.Errorf("%q does not say %q", why.Detail, text)
 		}
@@ -4583,7 +4646,7 @@ func TestAnIdleModelMakesWay(t *testing.T) {
 		if want := (contract.IdleRelease{Head: "small", Engines: []contract.AttemptRef{chat.on.Ref}, DeviceOnly: true}); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: got %+v, want %+v; it waits because %+v", c.name, got, want, why)
 		}
-		if d := why.Detail; !strings.Contains(d, "xpu:0 is expected first, after long") || !strings.Contains(d, "xpu:1 sooner if the model chat is idle") {
+		if d := why.Detail; !strings.Contains(d, "card opening expected first on xpu:0 after long") {
 			t.Errorf("%s: the reason is %q", c.name, d)
 		}
 		chat.on, chat.ended = nil, true
@@ -4945,16 +5008,16 @@ func TestColdTargetOnlyForAnOtherwiseReadyStart(t *testing.T) {
 }
 
 func TestOverbookedRAMReason(t *testing.T) {
-	m := &machine{v: &contract.MachineView{ID: "a"}, empty: 32 << 30,
+	m := &machine{v: &contract.MachineView{ID: "a"}, empty: 32 << 30, setups: 1,
 		pools: map[string]*room.Pool{"ram": {Free: -1}}}
 	r := &route{m: m, j: &job{v: &contract.JobView{}}, ram: 8 << 30}
 	p := &pass{now: t0}
-	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
+	if got := p.waitsForRoom(r).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
 		t.Fatal(got)
 	}
 	r.j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": 12 * gb}}}
 	r.opening = 12 << 30
-	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
+	if got := p.waitsForRoom(r).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
 		t.Fatal(got)
 	}
 }

@@ -28,9 +28,9 @@ const (
 const (
 	// Mycelium-owned: every one carries By.
 	ReasonStarting        = "starting"            // placed; launch in flight. By: next check-in + launch.
-	ReasonWaitingForRoom  = "waiting_for_room"    // a head; its fence holds room. By: earliest start t*.
-	ReasonBehindHigher    = "behind_higher"       // ranked behind a head that needs the same room. By: head's start + its duration.
-	ReasonFasterElsewhere = "faster_elsewhere"    // a faster route is expected to finish it first. By: that route's start.
+	ReasonWaitingForRoom  = "waiting_for_room"    // the selected route lacks room now, with or without its own fence.
+	ReasonBehindHigher    = "behind_higher"       // a higher-ranked reservation or production hold is in the way.
+	ReasonFasterElsewhere = "faster_elsewhere"    // a faster route is expected to finish it first. By: that route's start, if known.
 	ReasonPreparing       = "preparing"           // staging, environment build or check. By: measured setup.
 	ReasonReleasing       = "releasing"           // a stop is in progress; waiting for exact release. By: save grace + check-in.
 	ReasonMachineSilent   = "machine_silent"      // the only fitting machines missed check-ins. By: loss allowance.
@@ -149,7 +149,7 @@ func (r Reason) Validate() error {
 		return fmt.Errorf("reason %q is owned by %s, not %s", r.Code, owner, r.Owner)
 	case r.Clears == "":
 		return fmt.Errorf("reason %q has no clearing condition", r.Code)
-	case r.Owner == OwnerMycelium && r.By == nil && r.Code != ReasonWaitingForRoom:
+	case r.Owner == OwnerMycelium && r.By == nil && r.Code != ReasonWaitingForRoom && r.Code != ReasonBehindHigher && r.Code != ReasonFasterElsewhere:
 		return fmt.Errorf("mycelium reason %q has no by time", r.Code)
 	case r.Owner != OwnerMycelium && r.Next == "":
 		return fmt.Errorf("reason %q owned by %s names no next action", r.Code, r.Owner)
