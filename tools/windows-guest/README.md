@@ -4,10 +4,6 @@ A Mycelium job can boot a private Windows desktop on a Linux x86-64 worker
 with KVM. A saved entry runs the installed launcher and returns its declared
 files.
 
-```sh
-myce run --summary --entry windows-smoke --out ./windows-results
-```
-
 ## Worker and image
 
 The worker needs QEMU with KVM, PNG screendump support, Secure Boot OVMF,
@@ -17,15 +13,24 @@ access to `/dev/kvm` and the private image. A fixture needs `nc` with Unix
 socket support. Keep each image version in its own sealed directory on local
 storage.
 
-Install `windows-guest.py` and `qmp.py` together. On a worker with a sealed
-image, put a wrapper named `myce-windows` on the worker service's PATH. It adds
-the worker's image and firmware paths to `run` and passes console commands
-through:
+On the KVM worker, install the launcher and its console module together
+from the Mycelium checkout:
+
+```sh
+sudo install -d /usr/local/lib/myce-windows
+sudo install -m 0644 tools/windows-guest/windows-guest.py tools/windows-guest/qmp.py \
+    /usr/local/lib/myce-windows/
+```
+
+Save this wrapper as `myce-windows`. Fill in the absolute paths to the
+sealed image and firmware. If the worker uses a separate `swtpm` install,
+add `--swtpm /path/to/swtpm`. For an image set up with a local RTC, add
+`--rtc-zone` with its time zone.
 
 ```sh
 #!/bin/sh
 set -eu
-launcher=/path/to/windows-guest.py
+launcher=/usr/local/lib/myce-windows/windows-guest.py
 if [ "$1" = run ]; then
     shift
     exec python3 "$launcher" run --image /path/to/sealed-image \
@@ -34,9 +39,15 @@ fi
 exec python3 "$launcher" "$@"
 ```
 
-Declare `myce-windows` as a required tool so Mycelium places the test only on
-a worker with that command. If the image uses a local RTC, add `--rtc-zone`
-to the wrapper's `run` arguments.
+Install the wrapper in a directory on the worker service's PATH. If that
+includes `/usr/local/bin`, run:
+
+```sh
+sudo install -m 0755 myce-windows /usr/local/bin/myce-windows
+```
+
+The entry below declares `myce-windows` as a required tool so Mycelium
+can place the test on a worker with that command.
 
 Prepare the guest from media you are entitled to use. Shut it down completely
 at a clean signed-in desktop before sealing. The launcher expects IDE storage
@@ -90,7 +101,10 @@ One console client uses QMP at a time. Coordinates are pixels in the current
 desktop. `type` reads printable ASCII from stdin using a US keyboard layout.
 The QEMU and TPM sockets, UEFI variables and TPM state sit in the attempt's
 private tmpfs. Linux drops that mount when the attempt processes exit.
-The anonymous QCOW2 overlay has a 12 GiB budget in that mount.
+The launcher checks the anonymous QCOW2 overlay every 200 ms while the
+driver runs and once more before accepting success. At 12 GiB of allocated
+blocks it stops the test. The overlay can grow between samples. Mycelium's
+22 GiB job memory limit bounds overall memory use.
 
 For staging files or collecting guest logs, pass `--fixture` to `run` and
 have the driver bind its HTTP fixture to the Unix socket named by
@@ -99,8 +113,8 @@ have the driver bind its HTTP fixture to the Unix socket named by
 The fixture writes results into the job workspace so Mycelium can return
 them. The guest has no other network route.
 
-For example, add an entry like this under `entries` in your adapter and
-use paths appropriate for your checkout:
+Add this entry under `entries` in the project's `.mycelium/adapter.yaml`.
+Use your own driver path and declared outputs.
 
 ```yaml
 windows-smoke:
@@ -130,8 +144,22 @@ windows-smoke:
     desktop.png: results
 ```
 
-The driver exit code is the job result. When it exits or the worker dies,
-the launcher stops its guest and TPM and clears its private state. If the
+From the project's checkout, run the entry to collect the declared output.
+
+```sh
+myce run --summary --entry windows-smoke --out ./windows-results
+```
+
+The launcher accepts a zero driver exit only after checking the ready
+marker, VM and overlay. A nonzero driver exit is returned as the job result.
+When the driver exits or the worker dies, the launcher stops the guest
+and TPM and clears their private state. If the
 launcher itself is killed, Mycelium's attempt cleanup reaps its children
 and removes the attempt tree. One attempt never resumes another attempt's
 Windows state.
+
+The launcher fault tests use process doubles and need no guest image.
+
+```sh
+myce run -- python3 -B -m unittest discover -v -s tools/windows-guest
+```

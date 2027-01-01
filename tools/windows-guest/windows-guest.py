@@ -238,17 +238,33 @@ def run(args: argparse.Namespace) -> int:
             env["MYCE_WINDOWS_FIXTURE"] = str(work / "fixture.sock")
         driver = subprocess.Popen(args.driver, env=env)
         cleanup.callback(stop, driver)
-        while driver.poll() is None:
-            if vm.poll() is not None:
-                raise RuntimeError(f"Windows exited during the test ({vm.returncode})")
-            if os.fstat(fd).st_blocks * 512 >= OVERLAY_BUDGET:
-                raise RuntimeError("Windows overlay reached its 12 GiB budget")
-            if time.monotonic() >= started + BOOT_TIMEOUT and not ready.exists():
-                raise RuntimeError("Windows was not ready within 150 seconds")
-            check_worker(worker, 200)
-        if driver.returncode == 0 and not ready.exists():
-            raise RuntimeError("test driver exited without reporting Windows ready")
-        return driver.returncode if driver.returncode >= 0 else 128 - driver.returncode
+        return watch_driver(driver, vm, fd, ready, started, worker)
+
+
+def watch_driver(
+    driver: subprocess.Popen,
+    vm: subprocess.Popen,
+    fd: int,
+    ready: Path,
+    started: float,
+    worker: select.poll,
+) -> int:
+    """Monitor the guest while the driver runs and return its status."""
+    while True:
+        status = driver.poll()
+        if status not in (None, 0):
+            return status if status >= 0 else 128 - status
+        if vm.poll() is not None:
+            raise RuntimeError(f"Windows exited during the test ({vm.returncode})")
+        if os.fstat(fd).st_blocks * 512 >= OVERLAY_BUDGET:
+            raise RuntimeError("Windows overlay reached its 12 GiB stop threshold")
+        if status == 0:
+            if not ready.exists():
+                raise RuntimeError("test driver exited without reporting Windows ready")
+            return 0
+        if time.monotonic() >= started + BOOT_TIMEOUT and not ready.exists():
+            raise RuntimeError("Windows was not ready within 150 seconds")
+        check_worker(worker, 200)
 
 
 def main() -> int:
