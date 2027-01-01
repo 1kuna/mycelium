@@ -20,4 +20,6 @@ Mycelium works out what the command needs and picks the computer, so leave that 
 - **If it's refused or stops,** follow the message. If it's only waiting, leave it.
 - **Already have a job ID?** Run `myce wait ID` once in the background.
 
+Use `myce run --help` for common options and `myce run --help-all` for the full list.
+
 More: [files, tools and results](references/submit.md) · [failed, slow or stopped](references/waiting.md) · [GPU](references/gpu.md) · [shared local models](references/models.md) · [private data and saves](references/execution.md) · [set up a project](setup-project.md). If something was confusing, tell us with `myce feedback` (`--help` shows how).

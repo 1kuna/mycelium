@@ -139,8 +139,15 @@ func TestRunHelpShowsAttachedCommandsFirst(t *testing.T) {
 			t.Errorf("missing %q before options: %s", want, help)
 		}
 	}
-	if !strings.Contains(help[options:], "return a JSON receipt by default") || !strings.Contains(help[options:], "--portable=false") {
-		t.Errorf("help omits explicit portable behavior: %s", help)
+	if strings.Contains(help, "--portable=false") || !strings.Contains(help, "--help-all") {
+		t.Fatalf("short help must point to the full options: %s", help)
+	}
+	out, full, code := runCLI(t, url, "", "run", "--help-all")
+	if code != 0 || out != "" || len(f.requests) != 0 {
+		t.Fatalf("full help exit %d: stdout %q, stderr %q, requests %v", code, out, full, f.requests)
+	}
+	if !strings.Contains(full, "return a JSON receipt by default") || !strings.Contains(full, "--portable=false") {
+		t.Errorf("full help omits explicit portable behavior: %s", full)
 	}
 }
 
