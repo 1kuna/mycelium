@@ -4,7 +4,7 @@
 
 ## What goes
 
-An ordinary checkout run sends the project's tracked files with your edits, new files Git doesn't ignore, and files the command names. If only the script names a file, add `--input PATH`.
+The project's tracked files with your edits, new files Git doesn't ignore, and files the command names. If only the script names a file, add `--input PATH`.
 
 Git history stays here. If a script picks tests by comparing with `main`, run that part here and send the tests it names.
 
@@ -16,7 +16,7 @@ Boot and test an iOS simulator in the same job. [Simulator tests](https://github
 
 ## What comes back
 
-Ordinary checkout runs return new and changed files to the same places, even after the command fails. Name a large result with `--output PATH`. If you changed a file meanwhile, yours stays and the message says where the other copy is. Mycelium keeps results for 72 hours unless your fleet changed that.
+New and changed files return to the same places, even after the command fails. Name a large result with `--output PATH`. If you changed a file meanwhile, yours stays and the message says where the other copy is. Mycelium keeps results for 72 hours unless your fleet changed that.
 
 ## Several jobs
 
