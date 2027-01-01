@@ -40,14 +40,10 @@ func optionHint(f *flag.FlagSet, name string) string {
 		return "Pass " + strings.Join(options, " ") + " as separate arguments."
 	}
 	switch f.Name() + "/" + name {
-	case "status/summary":
-		return "Use myce status for the fleet summary or myce status --project PROJECT for a project report."
 	case "status/verbose":
 		return "Use myce status --history for full fleet status or a job's event history."
 	case "status/running":
 		return "Use myce status --sections jobs to see active jobs."
-	case "logs/project", "result/project":
-		return "Find the job ID with myce status --project PROJECT, then pass the ID to myce " + f.Name() + "."
 	case "logs/tail", "logs/limit":
 		return "For the last N lines, use myce logs JOB_ID | tail -n N."
 	case "run/file":

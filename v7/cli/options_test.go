@@ -76,7 +76,7 @@ func TestOptionHintsRespectArgumentBoundaries(t *testing.T) {
 	}
 }
 
-func TestResumeProjectCheck(t *testing.T) {
+func TestJobProjectCheck(t *testing.T) {
 	var reads, resumes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -96,23 +96,41 @@ func TestResumeProjectCheck(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, tc := range []struct {
+		cmd   string
 		args  []string
 		error string
 		read  int32
 		post  int32
 	}{
-		{args: []string{"example"}, read: 1, post: 1},
-		{args: []string{"--project", "one", "example"}, read: 1, post: 1},
-		{args: []string{"example", "--project", "two"}, error: `belongs to project "one"`, read: 1},
-		{args: []string{"example", "--project="}, error: "--project requires the owning project name"},
+		{cmd: "resume", args: []string{"example"}, read: 1, post: 1},
+		{cmd: "resume", args: []string{"--project", "one", "example"}, read: 1, post: 1},
+		{cmd: "resume", args: []string{"example", "--project", "two"}, error: `belongs to project "one"`, read: 1},
+		{cmd: "logs", args: []string{"example", "--project", "two"}, error: `belongs to project "one"`, read: 1},
+		{cmd: "result", args: []string{"example", "--out", ".", "--project", "two"}, error: `belongs to project "one"`, read: 1},
+		{cmd: "resume", args: []string{"example", "--project="}, error: "--project requires the owning project name"},
+		{cmd: "logs", args: []string{"example", "--project="}, error: "--project requires the owning project name"},
+		{cmd: "result", args: []string{"example", "--out", ".", "--project="}, error: "--project requires the owning project name"},
 	} {
 		reads.Store(0)
 		resumes.Store(0)
-		args := append([]string{"resume"}, tc.args...)
+		args := append([]string{tc.cmd}, tc.args...)
 		_, diagnostic, code := runCLI(t, server.URL, "", args...)
 		if (code == 0) != (tc.error == "") || !strings.Contains(diagnostic, tc.error) ||
 			reads.Load() != tc.read || resumes.Load() != tc.post {
 			t.Errorf("%v: exit %d, diagnostic %q, reads %d, resumes %d", args, code, diagnostic, reads.Load(), resumes.Load())
 		}
+	}
+}
+
+func TestStatusSummarySelectsHumanOutput(t *testing.T) {
+	_, url := newFake(t)
+	defaultOutput, _, defaultCode := runCLI(t, url, "", "status")
+	out, diagnostic, code := runCLI(t, url, "", "status", "--summary")
+	if code != 0 || defaultCode != 0 || out != defaultOutput {
+		t.Fatalf("status --summary: exit %d, output %q, diagnostic %q (status: %d, %q)", code, out, diagnostic, defaultCode, defaultOutput)
+	}
+	_, diagnostic, code = runCLI(t, url, "", "status", "--summary", "--json")
+	if code == 0 || !strings.Contains(diagnostic, "--summary cannot be combined with --json") {
+		t.Fatalf("status --summary --json: exit %d, diagnostic %q", code, diagnostic)
 	}
 }

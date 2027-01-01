@@ -43,7 +43,7 @@ still there. Both print how to continue.
 
 ## Why it failed
 
-`myce wait ID` also answers this for a job that already ended: it prints the cause, the exit code and the last output. If that shows the error, you have your answer. `myce logs ID` prints the whole log.
+`myce wait ID` also answers this for a job that already ended: it prints the cause, the exit code and the last output. If that shows the error, you have your answer. `myce logs ID` prints the whole log. `--project PROJECT` checks the owning project before printing logs.
 
 A command ended by a signal has no exit code; the reason names the signal. A
 command that redirects its output can leave the log empty. If the job kept
