@@ -9,6 +9,7 @@ darwin TestRunningInstallGainsTheRestartRule systemd
 darwin TestRunningInstallRetriesFailedReload systemd
 darwin TestWorkerServiceReportsFailedLimitQuery systemd
 darwin TestWheelBudgetReservesOnlyTheUnpackedTreesUVNeeds/different_mounts a second mount at /dev/shm
+darwin TestSkillRefreshAcrossFilesystems a second mount at /dev/shm
 linux TestKeepSigningIdentifier macOS code signing
 linux TestMemoryBox a container of its own that it may fill
 linux TestMemoryBoxAnotherProgram a container of its own that it may fill
