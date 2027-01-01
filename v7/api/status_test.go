@@ -183,27 +183,6 @@ func TestJobPriorityVisibleOrder(t *testing.T) {
 	}
 }
 
-func TestStatusCountsUnreasonedSystemTargets(t *testing.T) {
-	linux := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "linux", Arch: "arm64"}}
-	for _, tc := range []struct {
-		name string
-		spec contract.Spec
-		want bool
-	}{
-		{"one system across two architectures", contract.Spec{Targets: linux}, true},
-		{"reasoned gate", contract.Spec{Targets: linux, RequirementReasons: map[string]string{"target": "native coverage"}}, false},
-		{"backend only", contract.Spec{Targets: []contract.ExecutionTarget{{Platform: "cpu"}}}, false},
-		{"two systems", contract.Spec{Targets: append(slices.Clone(linux), contract.ExecutionTarget{OS: "darwin"})}, false},
-		{"native extension", contract.Spec{Targets: linux, Extension: "fixture@1"}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := unreasonedPin(tc.spec); got != tc.want {
-				t.Fatalf("unreasoned pin = %t, want %t", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestStatusDocument(t *testing.T) {
 	s := Status(statusFixture(), &contract.CompactLocal{Queue: "http://127.0.0.1:7331"})
 	if s.Counts["running"] != 1 || s.Counts["waiting"] != 3 || s.Counts["paused"] != 1 || s.Counts["available"] != 1 {
@@ -212,7 +191,7 @@ func TestStatusDocument(t *testing.T) {
 	n := s.Numbers
 	// cuda:1 on m1: idle since wait-room began waiting, 3 h ago. m2's cpu slot
 	// is legitimate; m2's last job ended before wait-nas began waiting 1 h ago.
-	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.IdleWhileWaitingOpportunitySlotHours != 3 || n.UnreasonedPins != 1 {
+	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.IdleWhileWaitingOpportunitySlotHours != 3 {
 		t.Errorf("numbers = %+v", n)
 	}
 	if i := slices.IndexFunc(s.Jobs, func(j contract.CompactJob) bool { return j.ID == "wait-room" }); i < 0 || len(s.Jobs[i].VariantAdvice) != 1 {

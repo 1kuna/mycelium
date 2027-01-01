@@ -59,7 +59,7 @@ func TestReliabilitySeparatesFaultsFromPolicyStops(t *testing.T) {
 	yield("m3", false)
 	through := e.clock.Now()
 
-	got, err := e.q.Reliability(from, through)
+	got, _, err := e.q.ReadHealthHistory(t.Context(), from, through, through)
 	must(t, err)
 	want := contract.Reliability{Ran: 5, Affected: 2, Interrupted: 2,
 		Faults: []contract.AttemptTally{{Cause: "no_cause_reported", Jobs: 1, Attempts: 1}, {Cause: "unused_scarce_yield", Jobs: 1, Attempts: 1, Hours: 1.0 / 60}},
@@ -67,7 +67,7 @@ func TestReliabilitySeparatesFaultsFromPolicyStops(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("reliability %+v, want %+v", got, want)
 	}
-	if later, err := e.q.Reliability(through.Add(time.Second), through.Add(time.Hour)); err != nil || later.Ran != 0 {
+	if later, _, err := e.q.ReadHealthHistory(t.Context(), through.Add(time.Second), through.Add(time.Hour), through.Add(time.Hour)); err != nil || later.Ran != 0 {
 		t.Errorf("a later period counted %+v, %v", later, err)
 	}
 

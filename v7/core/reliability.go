@@ -13,15 +13,21 @@ import (
 
 // endedAttempt is the part of a retained attempt that says how it ended.
 type endedAttempt struct {
-	Ref       contract.AttemptRef   `json:"ref"`
-	Machine   string                `json:"machine"`
-	GrantedAt time.Time             `json:"granted_at"`
-	StartedAt *time.Time            `json:"started_at"`
-	EndedAt   *time.Time            `json:"ended_at"`
-	Phase     contract.AttemptPhase `json:"phase"`
-	Stop      *store.StopOrder      `json:"stop"`
-	Outcome   contract.Outcome      `json:"outcome"`
-	Cause     *contract.Cause       `json:"cause"`
+	WorkerStartedAt *time.Time               `json:"worker_started_at"`
+	Timing          *contract.ResultTiming   `json:"result_timing"`
+	CPU             *contract.CPUUse         `json:"cpu"`
+	Target          contract.ExecutionTarget `json:"target"`
+	Class           string                   `json:"class"`
+	PipelineParent  string                   `json:"pipeline_parent"`
+	Ref             contract.AttemptRef      `json:"ref"`
+	Machine         string                   `json:"machine"`
+	GrantedAt       time.Time                `json:"granted_at"`
+	StartedAt       *time.Time               `json:"started_at"`
+	EndedAt         *time.Time               `json:"ended_at"`
+	Phase           contract.AttemptPhase    `json:"phase"`
+	Stop            *store.StopOrder         `json:"stop"`
+	Outcome         contract.Outcome         `json:"outcome"`
+	Cause           *contract.Cause          `json:"cause"`
 }
 
 // fault names why the attempt failed its job through no doing of the job or
@@ -41,8 +47,32 @@ func (a *endedAttempt) fault() string {
 	return cmp.Or(c.DetailCode, c.Code, c.Operation+"_"+c.Class)
 }
 
-func (q *Queue) Reliability(from, through time.Time) (contract.Reliability, error) {
-	return q.reliability(from, through)
+// interruption identifies a fault or a scheduling interruption. The detailed
+// fault tally reports policy stops separately when they are useful.
+func (a *endedAttempt) interruption(attempts map[string][]endedAttempt) string {
+	if fault := a.fault(); fault != "" {
+		return fault
+	}
+	if a.StartedAt != nil && a.Outcome == contract.OutcomePlanned && a.Stop != nil {
+		switch a.Stop.Cause {
+		case contract.StopRank, contract.StopPreempt:
+			return string(a.Stop.Cause)
+		case contract.StopYield:
+			if tookRoom(attempts[a.Stop.For], a) {
+				return string(contract.StopYield)
+			}
+			return "unused_scarce_yield"
+		}
+	}
+	return ""
+}
+
+func (a *endedAttempt) commandFailed(exit *int) bool {
+	if a.Outcome != contract.OutcomeJobFault || a.Cause == nil || a.Cause.Class != "command_exit" {
+		return false
+	}
+	code := cmp.Or(a.Cause.ExitCode, exit)
+	return code != nil && *code != 0
 }
 
 // HostHistory reads retained attempts without taking the queue lock.
@@ -71,25 +101,20 @@ func (q *Queue) HostHistory(ctx context.Context, machine string) ([]contract.Hos
 	return out, nil
 }
 
-// reliability reads retained attempts, so any period in the retention window
-// can be measured again, including one from before a deploy.
-func (q *Queue) reliability(from, through time.Time) (contract.Reliability, error) {
+func readEndedAttempts(ctx context.Context, tx *store.Tx) (map[string][]endedAttempt, error) {
 	attempts := map[string][]endedAttempt{}
-	add := func(a endedAttempt) { attempts[a.Ref.Job] = append(attempts[a.Ref.Job], a) }
-	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Attempts, "", nil, func(_ string, data []byte) error {
-			var a endedAttempt
-			if err := json.Unmarshal(data, &a); err != nil {
-				return err
-			}
-			add(a)
-			return nil
-		})
+	err := tx.Scan(store.Attempts, "", nil, func(_ string, data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var a endedAttempt
+		if err := json.Unmarshal(data, &a); err != nil {
+			return err
+		}
+		attempts[a.Ref.Job] = append(attempts[a.Ref.Job], a)
+		return nil
 	})
-	if err != nil {
-		return contract.Reliability{}, err
-	}
-	return tallyReliability(attempts, from, through), nil
+	return attempts, err
 }
 
 func tallyReliability(attempts map[string][]endedAttempt, from, through time.Time) contract.Reliability {
@@ -106,17 +131,14 @@ func tallyReliability(attempts map[string][]endedAttempt, from, through time.Tim
 			}
 			ran = true
 			hours := a.EndedAt.Sub(a.GrantedAt).Hours()
-			fault := a.fault()
-			if fault == "" && a.StartedAt != nil && a.Outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopYield {
-				if tookRoom(attempts[a.Stop.For], a) {
-					yields.Attempts++
-					yields.Hours += hours
-					yielded = true
-				} else {
-					fault = "unused_scarce_yield"
-				}
-			}
-			if fault == "" {
+			fault := a.interruption(attempts)
+			switch fault {
+			case string(contract.StopYield):
+				yields.Attempts++
+				yields.Hours += hours
+				yielded = true
+				continue
+			case "", string(contract.StopRank), string(contract.StopPreempt):
 				continue
 			}
 			t := faults[fault]
