@@ -9,14 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/worker"
 )
 
@@ -75,19 +74,7 @@ func TestMacPlainUninstallVerifiesCopiesAfterCanceledNow(t *testing.T) {
 }
 
 func TestMacQueueUninstallRefusesMountedState(t *testing.T) {
-	queueUninstallRefusesMount(t, func(target string) func() {
-		image := filepath.Join(t.TempDir(), "test.dmg")
-		run := func(args ...string) {
-			t.Helper()
-			if out, err := exec.Command("/usr/bin/hdiutil", args...).CombinedOutput(); err != nil {
-				t.Fatalf("hdiutil %s: %v: %s", args[0], err, out)
-			}
-		}
-		run("create", "-quiet", "-size", "32m", "-fs", "HFS+", "-volname", "QueueTest", image)
-		run("attach", "-quiet", "-nobrowse", "-mountpoint", target, image)
-		// macOS can briefly hold a new volume open, which fails a plain detach.
-		return sync.OnceFunc(func() { run("detach", "-quiet", "-force", target) })
-	})
+	queueUninstallRefusesMount(t, func(target string) func() { return testhost.MountImage(t, target) })
 }
 
 func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {

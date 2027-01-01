@@ -20,6 +20,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/testhost"
 )
 
 // A job as people send them: a built environment, staged files, saves and a
@@ -174,7 +175,11 @@ func TestCandidate(t *testing.T) {
 	image := filepath.Join(root, "disk.sparseimage")
 	command("/usr/bin/hdiutil", "create", "-quiet", "-size", "60g", "-type", "SPARSE", "-fs", "APFS", "-volname", filepath.Base(root), image)
 	command("/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", disk, image)
-	t.Cleanup(func() { exec.Command("/usr/bin/hdiutil", "detach", "-quiet", "-force", disk).Run() })
+	t.Cleanup(func() {
+		if err := testhost.DetachImage(image, disk); err != nil {
+			t.Error(err)
+		}
+	})
 
 	// A job's launcher is the worker's own binary, which must not sit beside
 	// the live worker's files.
