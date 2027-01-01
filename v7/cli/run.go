@@ -128,7 +128,7 @@ Options:`)
 			usage()
 			return err
 		}
-		return fail(exitUsage, "%s. See myce run --help.", err)
+		return fail(exitUsage, "%s. See myce run --help.", strings.TrimSuffix(err.Error(), "."))
 	}
 	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	defer func() {

@@ -44,6 +44,8 @@ func optionHint(f *flag.FlagSet, name string) string {
 		return "Use myce status --history for full fleet status or a job's event history."
 	case "status/running":
 		return "Use myce status --sections jobs to see active jobs."
+	case "status/o":
+		return "Use myce status --json for JSON output."
 	case "logs/tail", "logs/limit":
 		return "For the last N lines, use myce logs JOB_ID | tail -n N."
 	case "run/file":
@@ -58,6 +60,8 @@ func optionHint(f *flag.FlagSet, name string) string {
 		return "Use --entry NAME to run a saved job. Its pieces are defined in the adapter."
 	case "run/stage":
 		return "If you meant to select a saved job, use --entry NAME."
+	case "run/arch":
+		return "For an architecture requirement, declare targets with arch in the adapter entry."
 	case "run/timeout":
 		return "To limit waiting after submission, use myce wait JOB_ID --timeout DURATION. To limit execution, set the job's wall_time."
 	case "cancel/reason":
