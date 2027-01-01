@@ -28,8 +28,8 @@ const (
 const (
 	// Mycelium-owned: every one carries By.
 	ReasonStarting        = "starting"            // placed; launch in flight. By: next check-in + launch.
-	ReasonWaitingForRoom  = "waiting_for_room"    // a head; its fence holds room. By: earliest start t*.
-	ReasonBehindHigher    = "behind_higher"       // ranked behind a head that needs the same room. By: head's start + its duration.
+	ReasonWaitingForRoom  = "waiting_for_room"    // the selected route lacks room now, with or without its own fence.
+	ReasonBehindHigher    = "behind_higher"       // a higher-ranked reservation or production hold is in the way.
 	ReasonFasterElsewhere = "faster_elsewhere"    // a faster route is expected to finish it first. By: that route's start.
 	ReasonPreparing       = "preparing"           // staging, environment build or check. By: measured setup.
 	ReasonReleasing       = "releasing"           // a stop is in progress; waiting for exact release. By: save grace + check-in.

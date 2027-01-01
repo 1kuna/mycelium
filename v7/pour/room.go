@@ -461,6 +461,7 @@ const (
 	roomCardBusy
 	roomCardExclusive
 	roomCards
+	roomCardSet
 	roomDisk
 	roomReplicaDrain
 	roomSetupRetry
@@ -1109,7 +1110,7 @@ func (m *machine) chooseCards(r *route, g gone, reading *roomReading) ([]string,
 	if devs := walk(0); devs != nil {
 		return devs, roomFits
 	}
-	return nil, roomCards
+	return nil, roomCardSet
 }
 
 func falseFirst(a, b bool) int {
