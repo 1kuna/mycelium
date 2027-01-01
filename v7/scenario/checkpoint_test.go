@@ -27,16 +27,44 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 		t.Skip("checkpoint moves require a confined Unix rename")
 	}
 	t.Parallel()
-	for _, name := range []string{"intact", "damaged", "restart before Complete"} {
+	for _, name := range []string{"intact", "damaged", "restart before Complete", "restart before Complete reply"} {
 		t.Run(name, func(t *testing.T) {
 			var blob atomic.Pointer[string]
 			var downloads atomic.Int64
 			var blockResult, replaying atomic.Bool
 			var replayedSaves atomic.Int64
-			blockResult.Store(name == "restart before Complete")
+			loseReply := name == "restart before Complete reply"
+			var commitMu sync.Mutex
+			var committed atomic.Bool
+			blockResult.Store(name == "restart before Complete" || loseReply)
 			l := newLive(t, func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if loseReply && r.Method+" "+r.URL.Path == contract.RouteCheckin {
+						commitMu.Lock()
+						defer commitMu.Unlock()
+						if committed.Load() && blockResult.Load() {
+							http.Error(w, "wait for worker restart", http.StatusServiceUnavailable)
+							return
+						}
+					}
 					if blockResult.Load() && r.Method+" "+r.URL.Path == contract.RouteComplete {
+						if loseReply {
+							// Commit the result before stopping the worker. Neither
+							// the reply nor a check-in may confirm it to this session.
+							commitMu.Lock()
+							rec := httptest.NewRecorder()
+							next.ServeHTTP(rec, r)
+							ok := rec.Code == http.StatusOK || rec.Code == http.StatusNoContent
+							committed.Store(ok)
+							commitMu.Unlock()
+							if ok {
+								<-r.Context().Done()
+							} else {
+								t.Errorf("Complete returned HTTP %d: %s", rec.Code, rec.Body)
+								w.WriteHeader(rec.Code)
+							}
+							return
+						}
 						http.Error(w, "wait for worker restart", http.StatusServiceUnavailable)
 						return
 					}
@@ -73,6 +101,12 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 				if _, err := os.Stat(source); !os.IsNotExist(err) {
 					t.Fatalf("the first attempt still has the moved file: %v", err)
 				}
+				if loseReply {
+					l.eventually("first session's Complete committed", committed.Load)
+					if got := l.job(j.ID); got.ReleasedAttempts[1] != "fake-1" {
+						t.Fatalf("the first attempt has no queue release: %v", got.ReleasedAttempts)
+					}
+				}
 				l.stopWorker("fake-1")
 				replaying.Store(true)
 				blockResult.Store(false)
@@ -86,6 +120,12 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 			cache := filepath.Join(root.CacheRoot, "inputs", contract.FileKey(ref))
 			l.eventually("original attempt released", func() bool {
 				_, err := os.Stat(filepath.Join(root.StateRoot, "attempts", j.ID+"-1"))
+				if loseReply {
+					receipt := filepath.Join(root.StateRoot, "preserved", j.ID+"-1.json")
+					if _, err := os.Stat(receipt); err == nil {
+						t.Fatal("worker preserved the accepted attempt")
+					}
+				}
 				return os.IsNotExist(err)
 			})
 			if data, err := os.ReadFile(cache); err != nil || string(data) != `{"step": 4}` {

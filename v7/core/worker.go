@@ -1761,8 +1761,11 @@ func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 	if !ok && r.PrivateData {
 		return reconcileExpiredDeletion(tx, c, r, now, reply)
 	}
+	// A successor can report an already accepted result from the original
+	// launch ledger. The retained attempt still names the completing session.
+	sameCustody := a.Session == c.Session || completeLedger(c, &a)
 	if !ok || a.Ref != r.Ref || a.Machine != c.Machine || a.Live() || a.EndedAt == nil ||
-		!r.PrivateData && (a.Session != c.Session || !a.ResultTransferred || a.Phase != contract.PhaseExited) {
+		!r.PrivateData && (!sameCustody || !a.ResultTransferred || a.Phase != contract.PhaseExited) {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}

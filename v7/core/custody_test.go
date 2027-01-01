@@ -886,6 +886,58 @@ func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
 	}
 }
 
+func TestRetainedResultRequiresExactReleasedCustody(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	now := e.clock.Now()
+	ref := contract.AttemptRef{Job: e.submit(spec("retained result")).ID, Attempt: 1}
+	saved := store.Attempt{
+		Ref: ref, Machine: "m1", Session: "first", Ledger: "original",
+		Phase: contract.PhaseExited, EndedAt: &now, Released: true, ResultTransferred: true,
+	}
+	restarted := contract.Checkin{Machine: "m1", Session: "second", Ledger: "original", LedgerComplete: true}
+	for _, tc := range []struct {
+		name          string
+		change        func(*store.Attempt, *contract.Checkin)
+		reportAttempt int
+		wantRelease   bool
+	}{
+		{name: "matching ledger", wantRelease: true},
+		{name: "different ledger", change: func(_ *store.Attempt, c *contract.Checkin) { c.Ledger = "reinstalled" }},
+		{name: "incomplete ledger", change: func(_ *store.Attempt, c *contract.Checkin) { c.LedgerComplete = false }},
+		{name: "different machine", change: func(_ *store.Attempt, c *contract.Checkin) { c.Machine = "m2" }},
+		{name: "no transfer", change: func(a *store.Attempt, _ *contract.Checkin) { a.ResultTransferred = false }},
+		{name: "still held", change: func(a *store.Attempt, _ *contract.Checkin) { a.Released = false }},
+		{name: "different attempt", reportAttempt: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row, checkin := saved, restarted
+			if tc.change != nil {
+				tc.change(&row, &checkin)
+			}
+			report := contract.AttemptReport{Ref: ref, Phase: contract.PhaseExited}
+			if tc.reportAttempt != 0 {
+				report.Ref.Attempt = tc.reportAttempt
+			}
+			reply := contract.CheckinReply{}
+			_, err := e.q.db.Write(func(tx *store.Tx) error {
+				if err := tx.PutAttempt(&row); err != nil {
+					return err
+				}
+				return reconcileRetained(tx, checkin, report, now, &reply)
+			})
+			must(t, err)
+			if tc.wantRelease {
+				if d := find(reply, contract.ActRelease); d == nil || d.Ref != ref || !d.ResultAccepted {
+					t.Fatalf("missing exact result confirmation: %+v", reply)
+				}
+			} else if len(reply.Directives) != 0 || !slices.Contains(reply.Stale, report.Ref) {
+				t.Fatalf("unsafe release: %+v", reply)
+			}
+		})
+	}
+}
+
 func TestIncompleteLedgerWithholdsStartAndAcceptsRelease(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
