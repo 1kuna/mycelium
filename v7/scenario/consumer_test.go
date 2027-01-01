@@ -197,6 +197,69 @@ func TestRunAnywhere(t *testing.T) {
 	})
 }
 
+func TestSubmitRefusesConfirmedMissingTools(t *testing.T) {
+	for _, tool := range []string{"local-model-cli", "xcodebuild"} {
+		t.Run(tool, func(t *testing.T) {
+			f := newFleet(t, cpuBox, macGPU)
+			mac := f.machine("mac-b")
+			inventory := mac.k.inventory(mac.id)
+			inventory.Tools = []string{"bash"}
+			inventory.ToolsAsked = []string{"bash", tool}
+			if _, err := f.c.Checkin(f.ctx, contract.Checkin{
+				Machine: mac.id, Session: mac.session, Inventory: &inventory, Sample: mac.sample(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			s := keyed(command("bash", "vision.sh"), "required-tool")
+			s.Needs.CPUCores, s.Needs.MemoryGB = 4, 6
+			if tool == "xcodebuild" {
+				s.Run.Command = []string{"bash", "-c", "set -e -o pipefail\nxcodebuild test -project App.xcodeproj -destination \"platform=iOS Simulator,name=iPhone 17\"\ntar -czf app.tar.gz Build"}
+				s.Needs.CPUCores, s.Needs.MemoryGB = 0, 0
+			}
+			s.Targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "cpu"}}
+			s.Needs.Tools = []string{tool}
+			if tool == "xcodebuild" {
+				s.Needs.Tools = []string{"bash", tool}
+			}
+			j, err := f.c.Submit(f.ctx, s, "")
+			if j.ID != "" || code(err) != contract.CodeNoQualifiedTarget ||
+				!strings.Contains(err.Error(), "No compatible computer") || !strings.Contains(err.Error(), "ask whoever runs the computers") {
+				t.Fatalf("expected a refusal and a fix for %s, got job %q, error %v", tool, j.ID, err)
+			}
+			message := err.Error()
+			if tool == "xcodebuild" && !strings.Contains(message, "full Xcode; retry when one is available") {
+				t.Fatalf("missing Xcode recovery advice: %v", err)
+			}
+			if tool != "xcodebuild" && (!strings.Contains(message, tool) || !strings.Contains(message, "add them to the project lock or send them with the job")) {
+				t.Fatalf("missing tool recovery advice: %v", err)
+			}
+			t.Logf("submit returned %s without a job ID", err)
+			production := keyed(class(s, "production"), "production-tool")
+			if j, err := f.c.Submit(f.ctx, production, ""); err != nil || j.ID == "" {
+				t.Fatalf("production submission could not wait: job %q, error %v", j.ID, err)
+			}
+
+			inventory.Tools = append(inventory.Tools, tool)
+			if _, err := f.c.Checkin(f.ctx, contract.Checkin{
+				Machine: mac.id, Session: mac.session, Inventory: &inventory, Sample: mac.sample(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.node.Queue.SetHostOff(f.ctx, contract.HostOff{
+				Machine: mac.id, Off: true, Reason: "maintenance", Owner: "operator",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if j, err := f.c.Submit(f.ctx, s, ""); err != nil || j.State != contract.StateQueued {
+				t.Fatalf("refused key should remain free and the job should wait for maintenance: job %q, error %v", j.ID, err)
+			} else {
+				t.Logf("refused %s immediately and accepted %s after the worker reported it", tool, j.ID)
+			}
+		})
+	}
+}
+
 // Waiting (spec §3.1 myce wait, §3.2 POST /api/wait).
 func TestWait(t *testing.T) {
 	t.Parallel()

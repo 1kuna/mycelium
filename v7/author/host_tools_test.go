@@ -88,6 +88,34 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 	}
 }
 
+func TestPortableInlineXcodeBuildRequiresFullXcode(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"setup.sh": "#!/bin/sh\n"})
+	t.Chdir(dir)
+	for _, test := range []struct {
+		name, script string
+		required     bool
+	}{
+		{"simulator test", "set -e -o pipefail\nxcodebuild test -project App.xcodeproj -destination \"platform=iOS Simulator,name=iPhone 17\"\ntar -czf app.tar.gz Build", true},
+		{"tool installed by script", "bash setup.sh\nxcodebuild -version", false},
+		{"custom Xcode", "DEVELOPER_DIR=/opt/Xcode xcodebuild -version", false},
+		{"optional Xcode", "xcodebuild -version || true", false},
+		{"nonfatal Xcode", "xcodebuild -version\necho continuing", false},
+		{"direct Xcode", "xcodebuild -version", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sub, _, err := Portable(t.Context(), PortableOptions{
+				Command: []string{"bash", "-c", test.script}, OS: "macos", Resolve: true,
+			}, contract.Overrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(sub.Spec.Needs.Tools, "xcodebuild") != test.required {
+				t.Fatalf("xcodebuild required = %t, got requirements %v", test.required, sub.Spec.Needs.Tools)
+			}
+		})
+	}
+}
+
 func TestFanOutDoesNotShareTheFirstPiecesToolHints(t *testing.T) {
 	dir, _ := checkout(t, map[string]string{"Makefile": "apple:\n\txcodebuild -version\nportable:\n\t@echo portable\n"})
 	t.Chdir(dir)
@@ -116,10 +144,12 @@ func TestHostToolsUsesSelectedNPMRecipeAndFrozenSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := names.hostTools(tree, []string{"npm", "run", "check"}), []string{"required-tool"}; !slices.Equal(got, want) {
+	got, _ := names.hostTools(tree, []string{"npm", "run", "check"})
+	if want := []string{"required-tool"}; !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	if got := names.hostTools(tree, []string{"npm", "run", "types"}); !slices.Equal(got, []string{"tsc"}) {
+	got, _ = names.hostTools(tree, []string{"npm", "run", "types"})
+	if !slices.Equal(got, []string{"tsc"}) {
 		t.Fatalf("without a lock the alias must remain a hint: %v", got)
 	}
 	lock := contract.Environment{LockFile: "package-lock.json", Files: map[string][]byte{
