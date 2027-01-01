@@ -1076,6 +1076,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.EnvironmentHolds = localEnvironmentHolds(a.envKeys, act)
 		a.rec.SetupPhases = *phases
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
