@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,34 +43,45 @@ func (c *Cache) publishedEnvironments() ([]string, error) {
 // until custody settles. The legacy record lacks a list of individual keys.
 // The worker takes these holds before enabling its sweep or accepting grants.
 func (c *Cache) HoldRecovered(publicKeys ...string) func() {
-	c.mu.Lock()
-	c.recovered++
-	c.mu.Unlock()
-	if c.public != nil {
-		c.public.mu.Lock()
-		for _, key := range publicKeys {
-			c.public.inUse[key]++
-		}
-		c.public.mu.Unlock()
-	}
-	if c.project != nil {
-		c.project.mu.Lock()
-		for _, key := range publicKeys {
-			c.project.inUse[key]++
-		}
-		c.project.mu.Unlock()
-	}
+	return c.HoldRecoveredEnvironments(nil, publicKeys...)
+}
+
+// HoldRecoveredEnvironments restores the keys recorded at launch before the
+// worker starts sweeping. Nil keys preserve the legacy ordinary-cache hold.
+func (c *Cache) HoldRecoveredEnvironments(keys []string, imageKeys ...string) func() {
+	images := append(slices.Clone(keys), imageKeys...)
+	ordinary := c.holdRecovered(keys, keys == nil)
+	public := c.public.holdRecovered(images, false)
+	project := c.project.holdRecovered(images, false)
 	return func() {
-		if c.public != nil {
-			c.public.Release(publicKeys...)
-		}
-		if c.project != nil {
-			c.project.Release(publicKeys...)
-		}
+		project()
+		public()
+		ordinary()
+	}
+}
+
+func (c *Cache) holdRecovered(keys []string, blanket bool) func() {
+	if c == nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	if blanket {
+		c.recovered++
+	}
+	for _, key := range keys {
+		c.inUse[key]++
+	}
+	c.mu.Unlock()
+	return func() {
 		c.mu.Lock()
-		c.recovered--
-		c.notifyUsersChanged()
-		c.mu.Unlock()
+		defer c.mu.Unlock()
+		if blanket {
+			c.recovered--
+			c.notifyUsersChanged()
+		}
+		for _, key := range keys {
+			c.release(key)
+		}
 	}
 }
 

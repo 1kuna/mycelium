@@ -47,6 +47,7 @@ type record struct {
 	DeleteTree           bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
 	PrivateData          bool                      `json:"private_data,omitempty"`
 	EnvironmentView      *contract.EnvironmentView `json:"environment_view,omitempty"`
+	EnvironmentHolds     []string                  `json:"environment_holds,omitzero"` // nil when local holds are unknown
 	PublicEnvironment    string                    `json:"public_environment,omitempty"`
 	RetainedImages       []string                  `json:"retained_images,omitempty"`
 	ImageViews           []string                  `json:"image_views,omitempty"`
@@ -482,7 +483,7 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}
-			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)
+			holds[rec.Ref] = holdRecoveredEnvironments(w.cfg.Envs, rec, images)
 		}
 	}
 	w.mu.Lock()
@@ -657,6 +658,33 @@ func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) er
 		}()
 	}
 	return nil
+}
+
+// A loan is held on its donor. This record only owns the worker's local holds.
+func localEnvironmentHolds(held []string, act contract.Activation) []string {
+	if slices.Contains(held, "") {
+		return nil
+	}
+	keys := append([]string{}, held...)
+	if act.Lent {
+		i := slices.Index(keys, act.Loan)
+		if i < 0 {
+			return nil
+		}
+		keys = slices.Delete(keys, i, i+1)
+	}
+	return keys
+}
+
+func holdRecoveredEnvironments(envs contract.Environments, rec record, images []string) func() {
+	if rec.Custody != nil && rec.EnvironmentHolds != nil && !slices.Contains(rec.EnvironmentHolds, "") {
+		if cache, ok := envs.(interface {
+			HoldRecoveredEnvironments([]string, ...string) func()
+		}); ok {
+			return cache.HoldRecoveredEnvironments(rec.EnvironmentHolds, images...)
+		}
+	}
+	return envs.HoldRecovered(images...)
 }
 
 // checkRecoveredExits asks the runtime about custody it could not adopt.
