@@ -686,7 +686,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	step := func(environ map[string]string, args ...string) error {
 		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
@@ -911,7 +910,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err == nil {
 		var reading contract.AttemptReading
 		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot, compileSeconds}, environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 	}
 	if err != nil {
