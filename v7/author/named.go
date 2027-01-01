@@ -551,6 +551,9 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		case info.Mode().IsRegular() && n.trackedOnly && n.inputs[name] == "":
 			spelled, _ := n.inside(under(filepath.Join(n.root, n.dir), original))
 			if !n.files[n.link(spelled)] || !n.inSnapshot(name, abs) {
+				if holdsCredential(name, abs) || privateKey(abs) {
+					return "", fmt.Errorf("nothing sent. %q stays here because it looks like a credential", original)
+				}
 				return "", fmt.Errorf("nothing sent. %q is outside the Git snapshot. Use git add for the file or --input %q", original, original)
 			}
 			n.script(name, abs)

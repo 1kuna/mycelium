@@ -327,9 +327,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	if cmd.OS == "" && len(suite.targets) != 0 {
-		e.RequirementReasons = map[string]string{"target": "Mycelium inferred these targets from the Pixi tool environment"}
-	}
 	if err := e.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
@@ -361,8 +358,14 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, contract.KeepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
+	if cmd.OS == "" && len(suite.targets) != 0 {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Mycelium inferred these targets from the Pixi tool environment.")
+	}
 	if len(sent.unstaged) > 0 {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, names.unstagedNote(sent.unstaged))
+	}
+	if sent.credentialNote != "" {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, sent.credentialNote)
 	}
 	if e.pythonDefault {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
@@ -632,7 +635,10 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		}
 	}
 	sub, err := stagedSubmission(dir, r)
-	sub.LeftUntracked = pl.sent != nil && len(pl.sent.unstaged) > 0
+	if pl.sent != nil {
+		sub.LeftUntracked = len(pl.sent.unstaged) > 0
+		sub.CredentialNote = pl.sent.credentialNote
+	}
 	if err != nil {
 		release()
 		return contract.Submission{}, nil, err

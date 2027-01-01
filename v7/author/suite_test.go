@@ -329,6 +329,41 @@ func TestTrackedOnlyWorktreeInheritance(t *testing.T) {
 	})
 }
 
+func TestTrackedOnlyCredentialOmission(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		".mycelium/adapter.yaml": "project: fixture\ntracked_only: true\n",
+		"data/tracked.txt":       "tracked",
+	})
+	t.Chdir(root)
+	writeFiles(t, root, map[string]string{
+		"data/new.txt":   "unstaged",
+		"data/notes.dat": "-----BEGIN PRIVATE KEY-----\nsynthetic fixture\n-----END PRIVATE KEY-----\n",
+	})
+	d := &Discovery{}
+	opts := PortableOptions{Command: []string{"ls", "data"}, Resolve: true, Discovery: d}
+	if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err != nil {
+		t.Fatal(err)
+	}
+	var warned, advised bool
+	for _, note := range d.Notes {
+		if strings.Contains(note, "git add") {
+			advised = strings.Contains(note, "data/new.txt")
+			if strings.Contains(note, "data/notes.dat") {
+				t.Errorf("credential included in staging advice: %s", note)
+			}
+		}
+		warned = warned || strings.Contains(note, "data/notes.dat") && strings.Contains(note, "look like credentials")
+	}
+	if !warned || !advised {
+		t.Fatalf("missing omission guidance: %v", d.Notes)
+	}
+	opts.Command = []string{"cat", "data/notes.dat"}
+	if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil ||
+		!strings.Contains(err.Error(), "looks like a credential") || strings.Contains(err.Error(), "git add") {
+		t.Fatalf("explicit credential: %v", err)
+	}
+}
+
 func TestPortableTrackedOnlyAdapterSettings(t *testing.T) {
 	const adapter = ".mycelium/adapter.yaml"
 	root, _ := checkout(t, map[string]string{"probe.sh": "echo ok\n"})
@@ -716,19 +751,42 @@ func TestPortableNamedPixiTargets(t *testing.T) {
 		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\n",
 	})
 	t.Chdir(root)
-	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	d := &Discovery{}
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true, Discovery: d}
 	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
-	if !slices.Equal(sub.Spec.Targets, want) || !strings.Contains(sub.Spec.RequirementReasons["target"], "Mycelium inferred") {
-		t.Fatalf("targets: %+v, reasons: %v", sub.Spec.Targets, sub.Spec.RequirementReasons)
+	if !slices.Equal(sub.Spec.Targets, want) || sub.Spec.HasPlacementReason("targets") ||
+		!strings.Contains(strings.Join(d.Notes, "\n"), "Mycelium inferred these targets") {
+		t.Fatalf("targets: %+v, reasons: %v, notes: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, d.Notes)
 	}
 	opts.OS = "linux"
 	sub, _, err = Portable(t.Context(), opts, contract.Overrides{})
 	if err != nil || !slices.Equal(sub.Spec.Targets, want[:1]) || sub.Spec.HasPlacementReason("targets") {
 		t.Fatalf("legacy OS selection: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+}
+
+func TestPortableInferredPixiTargetKey(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64']\n",
+		"pixi.lock": "version: 7\nplatforms: [linux-64]\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	inferred, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.OS = "linux"
+	explicit, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(inferred.Spec.Targets, explicit.Spec.Targets) || inferred.Spec.SubmissionKey != explicit.Spec.SubmissionKey {
+		t.Fatalf("inferred %v (%s), explicit %v (%s)", inferred.Spec.Targets, inferred.Spec.SubmissionKey, explicit.Spec.Targets, explicit.Spec.SubmissionKey)
 	}
 }
 
