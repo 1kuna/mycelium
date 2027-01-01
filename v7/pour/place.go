@@ -95,10 +95,10 @@ func (p *pass) place(j *job) {
 			p.begin(j, best)
 			return
 		}
-		at := later(c.at, p.soon(c.r.m))
 		j.aim = aim{c.r, c.devs, c.at}
+		j.declined = append(j.declined, best)
 		gathering := len(c.r.m.claims) == 0
-		why := p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, &at, c.r.why())
+		why := p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, nil, c.r.why())
 		if !gathering || best.r.last() && !c.r.last() {
 			why = p.waitsForRoom(c.r)
 			if gathering {
@@ -113,6 +113,8 @@ func (p *pass) place(j *job) {
 					why.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
 				}
 			}
+		} else {
+			why.By = p.roomDeadline(c)
 		}
 		p.out.Reasons[v.ID] = why
 		if c.forecast {
@@ -148,7 +150,7 @@ func (p *pass) place(j *job) {
 		j.hope = c.at.Sub(p.now) + c.r.m.queued[c.r.width > 0] + c.r.ready + c.r.run
 		c.r.queue()
 	}
-	if why.By == nil && j.aim.r != nil && capacityWait(why) {
+	if why.By == nil && j.aim.r != nil && capacityWait(why) && (c == nil || !slices.Contains(c.r.m.claims, c)) {
 		why = nameReservation(why, j.aim.r.m)
 	}
 	p.out.Reasons[v.ID] = why
@@ -206,6 +208,21 @@ func (p *pass) makeDo(tier []*job) {
 			continue
 		}
 		if c.finish >= j.hope {
+			j.declined = append(j.declined, c)
+			if c.r.width == 1 {
+				// A smaller trial can fit on several cards. Each can have
+				// a different finish estimate, so check the other starts here.
+				for _, device := range c.r.cards {
+					if slices.Contains(c.devs, device.d.ID) {
+						continue
+					}
+					route := *c.r
+					route.cards = []*card{device}
+					if other, limit := p.readStartRoom(&route, nil); limit == roomFits && other.finish >= j.hope {
+						j.declined = append(j.declined, other)
+					}
+				}
+			}
 			continue
 		}
 		for _, m := range p.machines {

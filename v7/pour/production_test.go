@@ -372,10 +372,17 @@ func TestIdleNeedsBlockerOnItsRoute(t *testing.T) {
 	p := newPass(&snapshot)
 	at := p.now.Add(time.Minute)
 	p.out.Reasons[cpu.v.ID] = p.reason(contract.ReasonPreparing, "b", &at, "waiting for its environment")
-	a := p.byID["a"]
+	j := p.jobs[cpu.v.ID]
+	a, b := p.byID["a"], p.byID["b"]
+	j.declined = []choice{{r: p.route(j, 0, b)}}
 	idle := &slot{m: a, unused: true, fit: contract.DeviceFit{Machine: "a", Slot: "cpu"}}
-	p.whyUnused(idle, p.jobs[cpu.v.ID])
+	p.whyUnused(idle, j)
 	if idle.idle.Job != cpu.v.ID || idle.idle.Legitimate || idle.fit.Reason != contract.IdleSeemedToFit {
 		t.Fatalf("other machine's status explained this idle slot: %+v", idle)
+	}
+	idle = &slot{m: b, unused: true, fit: contract.DeviceFit{Machine: "b", Slot: "cpu"}}
+	p.whyUnused(idle, j)
+	if idle.idle.Job != cpu.v.ID || !idle.idle.Legitimate || idle.fit.Reason != contract.ReasonFasterElsewhere {
+		t.Fatalf("declining this route did not explain this idle slot: %+v", idle)
 	}
 }

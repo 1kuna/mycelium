@@ -118,13 +118,36 @@ func nameReservation(why contract.Reason, m *machine) contract.Reason {
 }
 
 func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason {
-	at := later(opening.at, p.soon(opening.r.m))
-	why.By = &at
+	why.By = p.roomDeadline(opening)
 	if why.Code == contract.ReasonWaitingForRoom && why.Next == roomRecheck {
 		why.Next = says[why.Code][1]
 	}
-	why.Detail += roomForecast(opening)
+	if why.By != nil {
+		why.Detail += roomForecast(opening)
+	}
 	return why
+}
+
+// A reservation keeps a turn even when there is no timed departure that
+// would make it fit. Only advertise an opening based on running work.
+func (p *pass) roomDeadline(opening *claim) *time.Time {
+	r, at := opening.r, opening.at
+	if !at.After(p.now) {
+		return nil
+	}
+	ends := func(h *hold) bool {
+		return h.a != nil && !h.a.Exited && !h.a.Launching && h.end.After(p.now) && !h.end.After(at)
+	}
+	if !slices.ContainsFunc(r.m.holds, func(h *hold) bool { return ends(h) && h.end.Equal(at) }) {
+		return nil
+	}
+	if _, fits := r.m.fit(r, nil); fits && r.m.disk.later(r, false) {
+		return nil
+	}
+	if _, fits := r.m.fit(r, ends); !fits || !r.m.diskAfter(ends).later(r, false) {
+		return nil
+	}
+	return &at
 }
 
 // Reading room can temporarily charge a speculative start while checking

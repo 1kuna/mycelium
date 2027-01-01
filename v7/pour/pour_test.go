@@ -106,6 +106,24 @@ func TestReplicaStatusNamesItsOwnReservation(t *testing.T) {
 	}
 }
 
+func TestReservedOpeningWithoutDeparturesHasNoStartEstimate(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	w.submit(work("job", time.Minute, 1, 2, "linux"))
+	s := w.snapshot()
+	p := newPass(&s)
+	j, m := p.jobs["job"], p.machines[0]
+	r := p.route(j, 0, m)
+	m.pools["ram"].Free = 0
+	for _, at := range []time.Time{p.now, p.soon(m)} {
+		opening := &claim{j: j, r: r, at: at, due: at}
+		p.claim(opening)
+		why := p.forecastRoom(p.waitsForRoom(r), opening)
+		if p.out.Openings[j.v.ID] == nil || why.By != nil || why.Wait.Kind != "ram" {
+			t.Fatalf("reservation %+v, reason %+v", p.out.Openings[j.v.ID], why)
+		}
+	}
+}
+
 func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
 	m.Allowance = 15 * time.Second
@@ -1331,7 +1349,11 @@ func TestAddedEnginesGiveWay(t *testing.T) {
 			leaves := engine.on != nil && engine.on.Stopping || slices.ContainsFunc(with.Stops, func(s contract.Stop) bool { return s.Ref.Job == "engine" })
 			for _, st := range alone.Starts {
 				// Other work that ends as soon as the engine could leave will do.
-				if by := with.Reasons[st.Job].By; by != nil && !by.After(w.now.Add(2*w.machines[0].Allowance)) {
+				soon := w.now.Add(2 * w.machines[0].Allowance)
+				if opening := with.Openings[st.Job]; opening != nil && !opening.By.After(soon) {
+					continue
+				}
+				if by := with.Reasons[st.Job].By; by != nil && !by.After(soon) {
 					continue
 				}
 				if !leaves && !slices.ContainsFunc(with.Starts, func(o contract.Start) bool { return o.Job == st.Job }) {

@@ -226,6 +226,11 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 	case r.missing != nil:
 		return contract.DeviceDependency, contract.ReasonPreparing, "the environment must be prepared", contract.ReasonPreparing, true
 	}
+	for _, c := range j.declined {
+		if c.r.m == s.m && c.r.vi == r.vi && (s.c == nil || slices.Contains(c.devs, s.fit.Slot)) {
+			return contract.DeviceProtected, contract.ReasonFasterElsewhere, "waiting is expected to finish at least as soon as this start", contract.ReasonFasterElsewhere, true
+		}
+	}
 	var reading roomReading
 	c, limit := p.readStartRoom(r, &reading)
 	switch limit {
