@@ -515,14 +515,17 @@ func (s *Store) removeStored(sha string) error {
 	return nil
 }
 
-// presentLocal reports whether an upload of a file can be skipped. One that
-// can't be read is replaced.
+// canReuse says whether a known copy can stand in for an upload. Senders
+// with the bytes can repair a copy that is still in doubt.
+func (s *Store) canReuse(sha string) bool {
+	doubt, _ := s.doubted(sha)
+	return !doubt
+}
+
+// presentLocal reports whether an upload of a file can be skipped.
 func (s *Store) presentLocal(sha string, size int64) (bool, error) {
-	if _, doubt := s.damaged.Load(sha); doubt {
-		return false, nil
-	}
 	if f, _, _, _ := s.openLocal(sha, size); f != nil {
-		return true, f.Close()
+		return s.canReuse(sha), f.Close()
 	}
 	return false, nil
 }

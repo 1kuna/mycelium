@@ -1830,11 +1830,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	res := w.baseResult(a)
 	res.Refused = a.refused
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
-	if !a.rec.StartedAt.IsZero() && !exit.At.IsZero() && !end.Before(a.rec.StartedAt) {
-		res.ExitedAt = end
-		res.Run = end.Sub(a.rec.StartedAt)
-	}
 	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
+		res.Run = end.Sub(a.rec.StartedAt)
 		overlap := a.deviceUse.overlap
 		res.DeviceOverlap = &overlap
 	}
@@ -1904,9 +1901,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_exited", Reason: "keep the resident available until Mycelium requests retirement"}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
-		uploadStarted := w.clock.Now()
 		outputs, cached, cause, err := w.uploadOutputs(a)
-		res.Upload += w.clock.Now().Sub(uploadStarted)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
@@ -1951,11 +1946,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		for _, file := range a.launch.KeepOnFailure {
 			paths = append(paths, file.Path)
 		}
-		uploadStarted := w.clock.Now()
 		if !w.uploadKept(a, &res, paths) {
 			return nil
 		}
-		res.Upload += w.clock.Now().Sub(uploadStarted)
 	}
 	if a.ctx.Err() != nil {
 		return nil
@@ -2391,17 +2384,12 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		if accepted() {
 			return nil
 		}
-		if !res.ExitedAt.IsZero() {
-			res.AfterExit = max(res.Upload, w.clock.Now().Sub(res.ExitedAt))
-		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
 		if errors.As(err, &api) && (api.Code == contract.CodeFileStoreBusy ||
 			api.Code == contract.CodeArtifactUnknown && len(res.Kept) > 0) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
-			uploadStarted := w.clock.Now()
-			defer func() { res.Upload += w.clock.Now().Sub(uploadStarted) }()
 			if res.Success {
 				if _, _, _, err := w.uploadOutputs(a); err != nil {
 					return err

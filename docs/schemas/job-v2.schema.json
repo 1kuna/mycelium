@@ -3588,18 +3588,6 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
-        "result_timing": {
-          "description": "Command runtime, worker output upload, other worker finishing time including retries, and queue processing up to the terminal decision timestamp. Excludes the terminal commit and reply.",
-          "properties": {
-            "command_seconds": {"minimum": 0, "type": "number"},
-            "upload_seconds": {"minimum": 0, "type": "number"},
-            "worker_finish_seconds": {"minimum": 0, "type": "number"},
-            "queue_finish_seconds": {"minimum": 0, "type": "number"}
-          },
-          "required": ["command_seconds", "upload_seconds", "worker_finish_seconds", "queue_finish_seconds"],
-          "type": "object",
-          "x-contract": "diagnostic"
-        },
         "worker_setup": {
           "description": "Worker time from grant receipt through recording process custody, split at the end of input staging.",
           "properties": {

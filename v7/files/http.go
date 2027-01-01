@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/slowlog"
 )
 
 // Wire names of the file routes (contract.RouteUploads and friends).
@@ -87,14 +86,6 @@ func writeFailure(w http.ResponseWriter, err error) {
 
 const localBlobHeader = "Myce-Local-Blob"
 
-var slowFileReuse, slowFileUpload slowlog.Logger
-
-func logSlowFileRequest(logger *slowlog.Logger, operation string, start time.Time, ctx context.Context) {
-	if elapsed := time.Since(start); elapsed >= slowlog.Threshold {
-		logger.Printf("files: slow %s elapsed=%s canceled=%t", operation, elapsed.Round(time.Millisecond), ctx.Err() != nil)
-	}
-}
-
 // serveBlob answers GET and HEAD with the exact length, the digest as ETag,
 // and Range for resumed downloads. HEAD is how a sender asks whether to
 // upload: bytes it then reuses must survive until it names them, so HEAD
@@ -106,9 +97,6 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	head := r.Method == http.MethodHead
-	if head {
-		defer logSlowFileRequest(&slowFileReuse, "blob HEAD", time.Now(), r.Context())
-	}
 	localOnly := head && r.Header.Get(localBlobHeader) == "1"
 	f, info, gone, err := s.openLocal(sha, -1)
 	if f == nil && !gone && err == nil {
@@ -124,7 +112,7 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		// Senders with the bytes can restore a hot copy. GET still
 		// reports the outage to callers who need the queue's copy.
 		err = nil
-		if _, doubt := s.damaged.Load(sha); doubt {
+		if !s.canReuse(sha) {
 			f = nil
 			localOnly = localOnly || s.needLocal != nil && s.needLocal(sha)
 		}
@@ -183,7 +171,6 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 // inputs. A miss takes the existing single-file path, including cold copies,
 // peer custody and upload recovery.
 func (s *Store) serveReuseFiles(w http.ResponseWriter, r *http.Request) {
-	defer logSlowFileRequest(&slowFileReuse, "batch reuse", time.Now(), r.Context())
 	var refs []contract.FileRef
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&refs); err != nil || len(refs) > contract.ReuseFilesLimit {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file reuse batch")
@@ -199,11 +186,7 @@ func (s *Store) serveReuseFiles(w http.ResponseWriter, r *http.Request) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		f, _, _, err := s.openLocal(ref.SHA256, ref.SizeBytes)
-		if f == nil {
-			return false, err
-		}
-		return true, f.Close()
+		return s.presentLocal(ref.SHA256, ref.SizeBytes)
 	})
 	if err != nil {
 		writeFailure(w, err)
@@ -422,7 +405,6 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	sha := strings.TrimPrefix(r.URL.Path, uploadsPath)
 	switch {
 	case sha == "" && r.Method == http.MethodPost:
-		defer logSlowFileRequest(&slowFileUpload, "upload POST", time.Now(), r.Context())
 		s.create(w, r)
 	case !validSHA(sha):
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
@@ -436,7 +418,6 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 		setUploadProgress(w, st)
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPatch:
-		defer logSlowFileRequest(&slowFileUpload, "upload PATCH", time.Now(), r.Context())
 		s.patch(w, r, sha)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")

@@ -261,10 +261,6 @@ the loss in its history. A command failure still ends the job.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker
   records process custody. Queue delivery and later sidecar startup fall
   outside both intervals. Missing timing means unknown.
-- `result_timing` separates command time, output collection and upload, and
-  the remaining finish time on the worker and queue. Queue finishing covers
-  result verification and waiting to record the terminal decision. Its
-  timestamp precedes the final commit and reply.
 - For a run slower than usual, compare `disk` (what the job itself moved and,
   on Linux, its `stall_seconds`) with `beside` (busy cores and disk traffic
   from everything else on the machine during the run), and see in `cpu` how

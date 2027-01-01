@@ -72,6 +72,54 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, err
 }
 
+func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
+	q := newQueueSide(t, OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
+		var reused []contract.FileRef
+		for _, ref := range refs {
+			ok, err := present(ctx, ref)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				reused = append(reused, ref)
+			}
+		}
+		return reused, nil
+	}))
+	data := []byte("original")
+	doubtful := q.storeBytes(t, data)
+	sound := q.storeBytes(t, []byte("another blob"))
+	writeFile(t, q.store.blobPath(doubtful.SHA256), []byte("badbytes"))
+	q.store.damaged.Store(doubtful.SHA256, damage{of: blobFile(doubtful)})
+	head := httptest.NewRequest(http.MethodHead, blobsPath+doubtful.SHA256, nil)
+	headResult := httptest.NewRecorder()
+	q.store.Handler().ServeHTTP(headResult, head)
+	if headResult.Code != http.StatusNotFound {
+		t.Fatalf("HEAD of doubtful copy returned %d", headResult.Code)
+	}
+	refs, err := json.Marshal([]contract.FileRef{doubtful, sound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := httptest.NewRequest(http.MethodPost, "/api/files/reuse", bytes.NewReader(refs))
+	reply := httptest.NewRecorder()
+	q.store.Handler().ServeHTTP(reply, batch)
+	var reused []contract.FileRef
+	if err := json.Unmarshal(reply.Body.Bytes(), &reused); err != nil || reply.Code != http.StatusOK ||
+		!slices.Equal(reused, []contract.FileRef{sound}) {
+		t.Fatalf("batch returned %d, %v, %v", reply.Code, reused, err)
+	}
+	path := filepath.Join(t.TempDir(), "correct")
+	writeFile(t, path, data)
+	if got, err := putPath(t.Context(), q.t, path); err != nil || got != doubtful {
+		t.Fatalf("repair upload: %v, %v", got, err)
+	}
+	got, err := os.ReadFile(q.store.blobPath(doubtful.SHA256))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("stored after repair: %q, %v", got, err)
+	}
+}
+
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
 	// The retry may land on an older queue that doesn't advertise joining.
