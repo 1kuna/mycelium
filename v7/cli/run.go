@@ -80,7 +80,8 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 		return nil
 	})
 	platform := f.String("platform", "", "require one supported entry platform for this run")
-	gpu := f.String("gpu", "", "request a GPU, optionally name cuda, xpu or metal")
+	const gpuHelp = "Request a GPU. Name the backend if the setup doesn't show it."
+	gpu := f.String("gpu", "", "`[cuda|xpu|metal]` "+gpuHelp)
 	cpu := f.Int("cpu", 0, "runtime thread hint")
 	project := f.String("project", "default", "job project (saved entries use their declared project)")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
@@ -124,7 +125,7 @@ Options:`)
 		fmt.Fprintln(s.err, `  --entry NAME                 Run a saved job.
   --input PATH                 Send a file or folder the checkout doesn't include.
   --output NAME --out DIR      Keep an output and download it into DIR.
-  --gpu cuda|xpu|metal         Request a GPU.
+  --gpu [cuda|xpu|metal]       `+gpuHelp+`
   --resolve                    Check placement without submitting.
   --wait                       Stream logs and return the command's exit code.
   --id-only                    Submit and print the job ID.

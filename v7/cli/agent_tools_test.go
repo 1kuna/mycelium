@@ -149,6 +149,11 @@ func TestRunHelpShowsAttachedCommandsFirst(t *testing.T) {
 	if !strings.Contains(full, "return a JSON receipt by default") || !strings.Contains(full, "--portable=false") {
 		t.Errorf("full help omits explicit portable behavior: %s", full)
 	}
+	for _, page := range []string{help, full} {
+		if !strings.Contains(page, "gpu [cuda|xpu|metal]") || !strings.Contains(page, "Name the backend if the setup doesn't show it.") {
+			t.Errorf("help omits the optional GPU backend: %s", page)
+		}
+	}
 }
 
 func TestSingleWaitProgressAndSavedRun(t *testing.T) {
