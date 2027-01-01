@@ -344,10 +344,6 @@ func (p *pageFile) proveTo(f *os.File, w io.Writer, rest func(time.Time, int) er
 	}
 }
 
-// syncEvery bounds what waits for the disk at once. More would hold up every
-// other sync there, the log's and watchDisk's too.
-const syncEvery = 32 << 20
-
 // run makes the database that SQLite works on while this machine leads.
 // Until it is whole and has the time that store.Shipping asks for, its mode
 // keeps other programs out. It calls gotOn as it goes.
@@ -366,14 +362,14 @@ func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
 		}
 	} else if err = store.RoomFor(size+spareRoom, file); err == nil {
 		if f, err = os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0); err == nil {
-			waits := 0
-			err = errors.Join(p.copyTo(f, func(_ time.Time, n int) error {
-				gotOn()
-				if waits += n; waits < syncEvery {
-					return nil
+			err = errors.Join(p.copyTo(f, func(_ time.Time, _ int) error {
+				// Flush one chunk at a time so the disk can show progress
+				// during a slow copy without a large flush blocking probes.
+				if err := f.Sync(); err != nil {
+					return err
 				}
-				waits = 0
-				return f.Sync()
+				gotOn()
+				return nil
 			}), f.Close())
 		}
 	}

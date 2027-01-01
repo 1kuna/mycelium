@@ -403,6 +403,55 @@ func (c *cluster) heal() {
 	}
 }
 
+// slowTakeover cuts the leader and keeps it down until a standby can serve.
+// Both survivors have the same limited flush rate. The writers use those same
+// simulated disks and keep flushing until the new leader is up.
+func (c *cluster) slowTakeover(lead, a, b *machine, busy bool) {
+	stop := make(chan struct{})
+	var writers sync.WaitGroup
+	for _, m := range []*machine{a, b} {
+		must(os.WriteFile(filepath.Join(m.behind(), ".slow-sync"), nil, 0o600))
+		if busy {
+			ready := make(chan struct{})
+			writers.Go(func() {
+				path := filepath.Join(m.dir(), "competing-write")
+				f, err := os.Create(path)
+				must(err)
+				data := make([]byte, 1<<20)
+				writes := 0
+				for {
+					_, err := f.WriteAt(data, 0)
+					must(err)
+					must(f.Sync())
+					writes++
+					if writes == 1 {
+						close(ready)
+					}
+					select {
+					case <-stop:
+						must(f.Close())
+						must(os.Remove(path))
+						log.Printf("%s completed %d competing writes", m.name(), writes)
+						return
+					default:
+					}
+				}
+			})
+			<-ready
+		}
+	}
+	start := time.Now()
+	lead.cut()
+	c.serving()
+	log.Printf("survivor served with the old leader off after %s", time.Since(start).Round(time.Millisecond))
+	close(stop)
+	writers.Wait()
+	for _, m := range []*machine{a, b} {
+		must(os.Remove(filepath.Join(m.behind(), ".slow-sync")))
+	}
+	lead.power()
+}
+
 // bench measures the same load on today's queue and on the replicated one.
 func bench(fs *flag.FlagSet, args []string) error {
 	root, db := fs.String("root", "", ""), fs.String("db", "", "generated queue.db")
@@ -712,6 +761,11 @@ func cuts(fs *flag.FlagSet, args []string) error {
 		}},
 	}
 	if *only != "" {
+		if !*alone {
+			faults = append(faults,
+				fault{"slow-takeover", func(lead, a, b *machine) { c.slowTakeover(lead, a, b, false) }},
+				fault{"busy-takeover", func(lead, a, b *machine) { c.slowTakeover(lead, a, b, true) }})
+		}
 		faults = slices.DeleteFunc(faults, func(f fault) bool { return !slices.Contains(strings.Split(*only, ","), f.name) })
 	}
 	if *alone {

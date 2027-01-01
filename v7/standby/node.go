@@ -62,7 +62,8 @@ type Config struct {
 	Key func() string
 	// Silence is how long a leader may be unheard before others elect one.
 	Silence time.Duration
-	// Stall is how long the leader's disk may take over one small file.
+	// Stall is how long the leader's disk may go without completing a probe
+	// or a chunk of the working copy.
 	Stall time.Duration
 	// Trailing entries are kept for a machine that was away. One that missed
 	// more gets a whole copy.
@@ -114,6 +115,7 @@ type Node struct {
 	asks    asks
 	link    *link        // nil in the lab
 	step    atomic.Int64 // when this leader last got on, in Unix nanoseconds
+	copied  atomic.Int64 // when it last finished a chunk of the working copy
 	serving chan struct{}
 	probe   func(path string) error
 	probing sync.Mutex   // one probe at a time: they share a file
@@ -943,7 +945,11 @@ func (n *Node) takes(serves bool) (waits bool, err error) {
 	if !serves {
 		return false, n.file.copyTo(io.Discard, func(time.Time, int) error { n.gotOn(); return nil })
 	}
-	n.run.File, n.run.Made, err = n.file.run(n.gotOn)
+	n.run.File, n.run.Made, err = n.file.run(func() {
+		now := time.Now().UnixNano()
+		n.copied.Store(now)
+		n.step.Store(now)
+	})
 	return false, err
 }
 
@@ -1254,9 +1260,9 @@ func voters(all []raft.Server) (n int) {
 // alone reports whether nobody else could take over.
 func (n *Node) alone() bool { return voters(n.Servers()) < 2 }
 
-// watchDisk ends a leader whose disk no longer takes a small file. It would
-// still be heard, so nobody else would take over. The process ends at once:
-// closing anything would wait for the same disk.
+// watchDisk ends a leader whose disk stops completing probes or advancing the
+// working copy. A hung leader would still be heard, so nobody would take over.
+// The process exits at once because closing would wait for the same disk.
 func (n *Node) watchDisk(over <-chan struct{}) {
 	path := filepath.Join(n.cfg.Queue.Dir(), "probe")
 	done := make(chan error, 1)
@@ -1280,8 +1286,9 @@ func (n *Node) watchDisk(over <-chan struct{}) {
 		case err = <-done:
 			stalled.Stop()
 		case <-stalled.C:
-			// One left from this machine's last lead has its own time.
-			if left := n.cfg.Stall - time.Since(time.Unix(0, n.probed.Load())); left > 0 {
+			// A probe can wait behind a preceding probe or a busy copy.
+			last := max(n.probed.Load(), n.copied.Load())
+			if left := n.cfg.Stall - time.Since(time.Unix(0, last)); left > 0 {
 				stalled.Reset(left)
 				goto wait
 			}
