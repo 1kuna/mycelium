@@ -2252,6 +2252,9 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 	if err := writeRecord(h.root, rec); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeEnvironmentHoldReceipt(rec); err != nil {
+		t.Fatal(err)
+	}
 	h.runner.adopt[ref1] = live
 	sweep := &registeredCaches{}
 	h.envs = env.NewWithProjectWheels(cache, sweep, h.runner, nil, nil)
@@ -2311,7 +2314,7 @@ func (e sharedSidecarCache) Prepare(ctx context.Context, req contract.EnvRequest
 }
 
 func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
-	for _, kind := range []string{"current", "legacy", "incomplete"} {
+	for _, kind := range []string{"current", "legacy", "incomplete", "empty", "wrong", "missing-receipt", "missing"} {
 		t.Run(kind, func(t *testing.T) {
 			h := makeHarness(t)
 			root := filepath.Join(h.root, "cache")
@@ -2345,15 +2348,34 @@ func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
 				t.Fatalf("read custody: %d records, %v", len(recs), err)
 			}
 			keys := []string{env.RecipeKey(recipe("main")), env.RecipeKey(recipe("helper"))}
+			var exited sync.Map
+			h.runner.exited = func(c contract.Custody) bool {
+				_, ok := exited.Load(c)
+				return ok
+			}
 			for _, rec := range recs {
 				if !slices.Equal(rec.EnvironmentHolds, keys) {
 					t.Fatalf("custody recorded holds %v, want %v", rec.EnvironmentHolds, keys)
 				}
 				switch kind {
-				case "legacy":
-					rec.EnvironmentHolds = nil
+				case "legacy", "missing-receipt":
+					if err := os.Remove(filepath.Join(rec.Dirs.Root, environmentHoldReceiptName)); err != nil {
+						t.Fatal(err)
+					}
+					if kind == "legacy" {
+						rec.EnvironmentHolds = nil
+					}
 				case "incomplete":
 					rec.EnvironmentHolds = []string{keys[0], ""}
+				case "empty":
+					rec.EnvironmentHolds = []string{}
+				case "wrong":
+					rec.EnvironmentHolds = []string{idle.Key}
+				case "missing":
+					if err := os.Remove(recordPath(h.root, rec.Ref)); err != nil {
+						t.Fatal(err)
+					}
+					continue
 				}
 				if err := writeRecord(h.root, rec); err != nil {
 					t.Fatal(err)
@@ -2363,7 +2385,7 @@ func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
 			h.envs = env.New(root, sweep, h.runner)
 			h.boot()
 			for _, ref := range refs {
-				if !h.phase(ref, contract.PhaseRunning)() {
+				if kind != "missing" && !h.phase(ref, contract.PhaseRunning)() {
 					t.Fatalf("%v was not adopted", ref)
 				}
 			}
@@ -2385,6 +2407,22 @@ func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
 				}
 			}
 			trim(true)
+			if kind == "missing" {
+				h.w.apply(contract.CheckinReply{Directives: []contract.Directive{start(refs[0], launch)}})
+				h.w.mu.Lock()
+				reopened := h.w.attempts[refs[0]] != nil
+				h.w.mu.Unlock()
+				if reopened {
+					t.Fatal("a repeated grant reopened the orphan's tree")
+				}
+				for i, rec := range recs {
+					h.runner.adopt[rec.Ref].exit(contract.Exit{})
+					exited.Store(*rec.Custody, true)
+					h.w.checkRecoveredExits()
+					trim(i == 0)
+				}
+				return
+			}
 			for i, ref := range refs {
 				h.runner.adopt[ref].exit(contract.Exit{})
 				h.until(func() bool { res, ok := h.api.result(); return ok && res.Ref == ref }, false)

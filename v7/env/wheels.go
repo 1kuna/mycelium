@@ -46,7 +46,7 @@ func (c *Cache) readCheckedWheels(ctx context.Context, key string, logs io.Write
 			return marker{}, ctx.Err()
 		}
 		log.Printf("worker: environment %q: cached wheel verification: %.1024q", short(key), err.Error())
-		if removeErr := c.removeEnvironment(key); removeErr != nil {
+		if removeErr := c.removeEnvironment(key, 0); removeErr != nil {
 			return marker{}, fmt.Errorf("environment %s has invalid wheel records: %w", short(key), errors.Join(err, removeErr))
 		}
 		fmt.Fprintf(logs, "environment %s: evicted incomplete wheel install\n", short(key))

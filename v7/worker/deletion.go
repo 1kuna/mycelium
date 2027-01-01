@@ -114,6 +114,7 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 	preservedAttempts{w.cfg.Node.StateRoot}.receipts(func(receipt string, ref contract.AttemptRef, kept preservation) {
 		w.mu.Lock()
 		held := w.attempts[ref] != nil || w.reclaiming[ref]
+		_, unknown := w.orphanHolds[kept.Path]
 		w.mu.Unlock()
 		if held {
 			return
@@ -121,6 +122,9 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		job, err := jobs.Job(ctx, ref.Job, "status")
 		var api *contract.APIError
 		expired := errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == contract.CodeJobUnknown
+		if expired && unknown {
+			return
+		}
 		if !expired && (err != nil || job.ID != ref.Job) {
 			return
 		}
@@ -148,6 +152,7 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		}
 		w.reclaiming[ref] = true
 		releaseFence := func() {
+			w.releaseOrphanEnvironmentHold(kept.Path)
 			w.mu.Lock()
 			delete(w.reclaiming, ref)
 			w.mu.Unlock()
