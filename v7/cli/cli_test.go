@@ -681,6 +681,10 @@ func TestJobTimingOnStatusWaitAndRunSummary(t *testing.T) {
 	if code != 0 || !strings.Contains(out, `"command_starts":12`) || !strings.Contains(out, `"interrupted_seconds":2460`) {
 		t.Fatalf("JSON status %d: %s%s", code, out, diagnostic)
 	}
+	single := &contract.JobTiming{ElapsedSeconds: 1051, CommandStarts: 1, LastRunSeconds: ptr(43.0)}
+	if got := timingText(contract.StateSucceeded, "", single); got != "17m31s after it was sent · ran 43s" {
+		t.Fatalf("single start timing: %q", got)
+	}
 }
 
 func TestReservedCheckSelectsOnlyRequestedVariant(t *testing.T) {

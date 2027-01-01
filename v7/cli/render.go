@@ -242,17 +242,24 @@ func timingText(state contract.JobState, machine string, t *contract.JobTiming) 
 	}
 	run := ""
 	if t.LastRunSeconds != nil {
-		run = "last run " + seconds(*t.LastRunSeconds).Round(time.Second).String()
-		if state == contract.StateRunning {
-			run = "current run " + seconds(*t.LastRunSeconds).Round(time.Second).String()
+		label := "last run"
+		if t.CommandStarts == 1 {
+			label = "ran"
 		}
-		run = clauses(" on ", run, machine)
+		if state == contract.StateRunning {
+			label = "current run"
+		}
+		run = clauses(" on ", label+" "+seconds(*t.LastRunSeconds).Round(time.Second).String(), machine)
 	}
-	starts := fmt.Sprintf("started %d %s", t.CommandStarts, plural(t.CommandStarts, "time"))
-	if t.InterruptedSeconds != nil && (t.CommandStarts > 1 || *t.InterruptedSeconds > 0) {
+	elapsed := seconds(t.ElapsedSeconds).Round(time.Second).String() + since
+	if t.CommandStarts == 1 {
+		return clauses(" · ", elapsed, run)
+	}
+	starts := fmt.Sprintf("started %d times", t.CommandStarts)
+	if t.InterruptedSeconds != nil {
 		starts += ", " + seconds(*t.InterruptedSeconds).Round(time.Second).String() + " lost to interruptions"
 	}
-	return clauses(" · ", seconds(t.ElapsedSeconds).Round(time.Second).String()+since, run, starts)
+	return clauses(" · ", elapsed, run, starts)
 }
 
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }

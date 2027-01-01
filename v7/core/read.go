@@ -1092,6 +1092,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 	now := q.clock.Now()
 	reply.QueueTime = now
 	reply.Jobs = make([]contract.WaitState, 0, len(ids))
+	details := len(ids) <= contract.WaitResultDetailsLimit
 	moved := false
 	for _, id := range ids {
 		j, err := q.find(id)
@@ -1120,20 +1121,27 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			s.StartedAt = a.StartedAt
 		}
 		timing := newJobTiming(j, now)
-		switch {
-		case j.Starts == 0:
-			s.Timing = timing.result()
-		case timing.lastGranted == 1 && a != nil:
-			timing.add(a)
-			s.Timing = timing.result()
-		default:
-			s.Timing = &timing.timing
+		seen := after[j.ID]
+		if rev, ok := after[id]; ok {
+			seen = rev
+		}
+		changed := j.Revision > seen
+		if details && (seen == 0 || changed) && j.Starts > 0 && (timing.lastGranted != 1 || a == nil) {
 			if reply.timings == nil {
 				reply.timings = make(map[int]jobTiming)
 			}
 			reply.timings[len(reply.Jobs)] = timing
 		}
-		if j.Revision > after[j.ID] {
+		if a != nil {
+			timing.add(a)
+		}
+		switch {
+		case j.Starts == 0 || timing.lastGranted == 1 && a != nil:
+			s.Timing = timing.result()
+		default:
+			s.Timing = &timing.timing
+		}
+		if changed {
 			moved = true
 		}
 		reply.Jobs = append(reply.Jobs, s)

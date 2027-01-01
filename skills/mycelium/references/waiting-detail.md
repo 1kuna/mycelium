@@ -245,8 +245,8 @@ the loss in its history. A command failure still ends the job.
 
 ## Job reply fields
 
-`myce status --json JOB` includes whole-job `job_timing` in seconds. It counts
-command starts and time lost after accepted saves. Attempt fields describe the last grant.
+`myce status --json JOB` gives complete `job_timing` when history is available.
+Wait replies limit history reads. Attempt fields describe the last grant.
 
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.

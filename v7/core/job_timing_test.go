@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -8,6 +9,60 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
+
+func TestWaitTimingBudgetAndPrunedHistory(t *testing.T) {
+	e := newEnv(t)
+	var ids []string
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		for i := range contract.WaitResultDetailsLimit + 1 {
+			id := fmt.Sprintf("fixture-%d", i)
+			ids = append(ids, id)
+			j := &store.Job{ID: id, Spec: spec("true"), State: contract.StateSucceeded, Revision: 4,
+				Queued: t0.Add(-time.Hour), FinishedAt: tptr(t0), Attempt: 3, Starts: 2}
+			if i == 0 {
+				j.Starts++ // the first command started, but its attempt row is gone
+			}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+			for n := 2; n <= 3; n++ {
+				start, end := t0.Add(-time.Duration(4-n)*time.Minute), t0.Add(-time.Duration(3-n)*time.Minute)
+				a := &store.Attempt{Ref: contract.AttemptRef{Job: id, Attempt: n}, Machine: "fixture",
+					StartedAt: &start, EndedAt: &end, Released: true, Outcome: contract.OutcomePlanned}
+				if n == 3 {
+					a.Outcome = contract.OutcomeAccepted
+				}
+				if err := tx.PutAttempt(a); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e.reopen()
+	pruned := e.job(ids[0]).Timing
+	if pruned.CommandStarts != 3 || pruned.LastRunSeconds == nil || pruned.InterruptedSeconds != nil {
+		t.Fatalf("status with pruned history: %+v", pruned)
+	}
+	small, err := e.q.Wait(t.Context(), contract.WaitRequest{IDs: ids[:2]})
+	must(t, err)
+	if !reflect.DeepEqual(small.Jobs[0].Timing, pruned) ||
+		small.Jobs[1].Timing.InterruptedSeconds == nil || *small.Jobs[1].Timing.InterruptedSeconds != 60 {
+		t.Fatalf("timing on small wait: %+v, %+v", small.Jobs[0].Timing, small.Jobs[1].Timing)
+	}
+	for _, req := range []contract.WaitRequest{
+		{IDs: ids}, {IDs: ids[1:2], After: map[string]uint64{ids[1]: 4}},
+	} {
+		wait, err := e.q.Wait(t.Context(), req)
+		must(t, err)
+		for _, row := range wait.Jobs {
+			if row.Timing.CommandStarts < 2 || row.Timing.ElapsedSeconds != 3600 || row.Timing.InterruptedSeconds != nil {
+				t.Fatalf("timing outside wait detail budget: %+v", row.Timing)
+			}
+		}
+	}
+}
 
 func TestJobTimingFromRetainedAttempts(t *testing.T) {
 	for _, tc := range []struct {
