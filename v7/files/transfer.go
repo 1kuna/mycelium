@@ -35,6 +35,10 @@ import (
 const (
 	recoveryPeriod = time.Second
 	maxRetransmit  = 60 * time.Second
+
+	// Upload decisions can wait for durable storage without moving bytes.
+	// Give them the control client's initial four-period response window.
+	uploadDecisionWindow = 4 * recoveryPeriod
 )
 
 type transfer struct {
@@ -147,18 +151,18 @@ func newTransfer(base, token string, hc *http.Client) *transfer {
 // pace is one Put or Get's evidence: answered service time, abandonments,
 // and consecutive failures with no progress between them.
 type pace struct {
-	service   time.Duration
-	abandoned int
-	failures  int
+	service           time.Duration
+	abandoned         int
+	failures          int
+	decisionAbandoned int
 }
 
-func (p *pace) window() time.Duration {
-	w := max(recoveryPeriod, 4*p.service)
-	b := w
-	for i := 0; i < p.abandoned && b < maxRetransmit; i++ {
-		b *= 2
+func retransmitWindow(initial time.Duration, abandoned int) time.Duration {
+	window := initial
+	for i := 0; i < abandoned && window < maxRetransmit; i++ {
+		window *= 2
 	}
-	return max(w, min(b, maxRetransmit))
+	return max(initial, min(window, maxRetransmit))
 }
 
 // wait pauses before retrying a failure that made no progress: Retry-After
@@ -222,7 +226,13 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 }
 
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
-	window := p.window()
+	decision := src.peer == nil && body == nil && (method == http.MethodPost && path == uploadsPath ||
+		method == http.MethodHead && (strings.HasPrefix(path, blobsPath) || strings.HasPrefix(path, uploadsPath)))
+	initial, abandoned := max(recoveryPeriod, 4*p.service), &p.abandoned
+	if decision {
+		initial, abandoned = uploadDecisionWindow, &p.decisionAbandoned
+	}
+	window := retransmitWindow(initial, *abandoned)
 	ctx, cancel, timer := progressTimer(ctx, window)
 	tick := func() { timer.Reset(window) }
 	stop := func() {
@@ -243,6 +253,16 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if body != nil {
 		req.ContentLength = size
 	}
+	if method == http.MethodPatch {
+		// Once the body is on the wire, the store may be syncing and
+		// publishing it. Keep the streaming watchdog until that point.
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil && ctx.Err() == nil {
+				timer.Reset(max(window, uploadDecisionWindow))
+			}
+		}}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	}
 	key := t.token
 	if src.peer != nil {
 		key = cmp.Or(src.peer.Key, t.token)
@@ -259,12 +279,14 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if err != nil {
 		stop()
 		if context.Cause(ctx) == errStalled {
-			p.abandoned++
+			(*abandoned)++
 			err = errStalled
 		}
 		return nil, nil, err
 	}
-	if body == nil {
+	if decision {
+		p.decisionAbandoned = 0
+	} else if body == nil {
 		p.service = max(p.service, time.Since(started))
 	}
 	if method == http.MethodGet {

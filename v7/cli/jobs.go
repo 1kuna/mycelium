@@ -387,13 +387,20 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 }
 
 // A single job can get many revisions while waiting for the same resources.
-type waitProgress struct{ waiting, running, announced bool }
+type waitProgress struct {
+	waiting, announced bool
+	starts             int
+}
 
 func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 	if w.State == contract.StateRunning && w.StartedAt != nil {
-		if !p.running {
-			p.running = true
-			p.line(out, w.ID+" running")
+		starts := 1
+		if w.Timing != nil {
+			starts = max(starts, w.Timing.CommandStarts)
+		}
+		if starts > p.starts {
+			p.starts = starts
+			p.line(out, clauses(" ", w.ID+" running", timingText(w.State, "", w.Timing)))
 		}
 		return
 	}
@@ -467,6 +474,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, err}
 	}
 	var succeeded []string
+	var timedSuccesses []string
 	resultFiles := map[string]*contract.WaitResultFiles{}
 	var ended []outcome
 	var endStates []contract.WaitState
@@ -481,6 +489,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
+			if timing := timingText(w.State, "", w.Timing); timing != "" {
+				timedSuccesses = append(timedSuccesses, w.ID+" succeeded "+timing)
+			}
 			if *outDir == "" && w.ResultFiles != nil {
 				resultFiles[w.ID] = w.ResultFiles
 			}
@@ -538,6 +549,13 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	verdict := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
 	if len(succeeded) == 1 && !failed && f.NArg() == 1 {
 		verdict = succeeded[0] + " succeeded"
+		if len(timedSuccesses) != 0 {
+			verdict = timedSuccesses[0]
+		}
+	} else if !*verbose {
+		for _, line := range timedSuccesses {
+			fmt.Fprintln(s.err, line)
+		}
 	}
 	outcome := verdict
 	sources := author.JobSources(f.Args())
@@ -672,7 +690,7 @@ func waitFailure(w contract.WaitState) string {
 	for _, piece := range w.PieceHolds {
 		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), oneLine(endedHold(piece.Hold))))
 	}
-	return w.ID + " " + clauses("; next: ", clauses(". ", displayState(w.State), reason), oneLine(w.Next))
+	return w.ID + " " + clauses("; next: ", clauses(". ", clauses(" ", displayState(w.State), timingText(w.State, "", w.Timing)), reason), oneLine(w.Next))
 }
 
 // waitIntervention ends a compact wait early: jobs need a fix, or only
@@ -779,7 +797,13 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 				}
 			}
 			if !ended[w.ID] { // a prefix and the full ID can name one job
-				line := waitLine(w)
+				// Compare stable facts. Running durations change on every read.
+				untimed := w
+				untimed.Timing = nil
+				line := waitLine(untimed)
+				if w.Timing != nil {
+					line += fmt.Sprintf(" %d", w.Timing.CommandStarts)
+				}
 				if err := observe(w, shown[w.ID] != line); err != nil {
 					return err
 				}
@@ -1458,7 +1482,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {
+	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source, sub.Receipt != ""); err != nil {
 		return err
 	}
 	job, err := c.Submit(ctx, sub.Spec, *target)

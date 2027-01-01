@@ -105,11 +105,12 @@ type Job struct {
 	WaitingSince time.Time `json:"waiting_since"`
 	Front        int       `json:"front"`
 
-	Attempt               int `json:"attempt"`
-	Starts                int `json:"starts"`
-	Losses                int `json:"losses"`
-	InfrastructureRetries int `json:"infrastructure_retries"`
-	PreemptionCount       int `json:"preemption_count"`
+	Attempt               int        `json:"attempt"`
+	Starts                int        `json:"starts"`
+	Losses                int        `json:"losses"`
+	InfrastructureRetries int        `json:"infrastructure_retries"`
+	PreemptionCount       int        `json:"preemption_count"`
+	Timing                *JobTiming `json:"job_timing,omitempty"`
 
 	Machine          string           `json:"machine,omitempty"`
 	Session          string           `json:"session,omitempty"`
@@ -564,10 +565,20 @@ type WaitState struct {
 	Revision        uint64      `json:"revision"`
 	Spec            *WaitSpec   `json:"spec,omitempty"`
 	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	Timing          *JobTiming  `json:"job_timing,omitempty"`
 	Stall           *Stall      `json:"stall,omitempty"`
 
 	CheckpointWarning string           `json:"checkpoint_warning,omitempty"`
 	ResultFiles       *WaitResultFiles `json:"result_files,omitempty"`
+}
+
+// JobTiming is measured at the queue. Elapsed time starts at submission.
+type JobTiming struct {
+	ElapsedSeconds     float64  `json:"elapsed_seconds"`
+	CommandStarts      int      `json:"command_starts"`
+	LastRunSeconds     *float64 `json:"last_run_seconds,omitempty"`
+	InterruptedSeconds *float64 `json:"interrupted_seconds,omitempty"` // after the last accepted save in each interrupted run
+	Preemptions        int      `json:"preemptions"`                   // started commands stopped to make room for higher rank
 }
 
 // WaitResultFiles summarizes accepted outputs without transferring any files.

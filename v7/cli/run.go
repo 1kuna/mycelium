@@ -549,7 +549,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		previewToolHints(ctx, s.err, c, &sub.Spec)
 	}
 	if uploads == nil {
-		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
+		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source, sub.Receipt != "")
 		if err != nil {
 			return err
 		}
@@ -699,7 +699,7 @@ func registerExtension(ctx context.Context, c *client.Client, x *contract.Extens
 
 // upload sends local inputs and the source bundle, naming each in
 // spec.Files. A name the spec already holds must keep the same bytes.
-func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
+func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string, frozen bool) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {
 		if files == nil {
@@ -710,13 +710,29 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 	uploads := map[string]string{}
 	names := slices.Sorted(maps.Keys(files))
 	refs := make([]contract.FileRef, len(names))
+	if frozen {
+		reuseFrozenInputs(ctx, c, names, spec.Files, refs)
+	}
 	// Each file costs several round trips and disk syncs, however small.
 	// Several at once keep the network busy meanwhile.
 	sending, sendCtx := errgroup.WithContext(ctx)
 	sending.SetLimit(4)
 	for i, name := range names {
 		sending.Go(func() (err error) {
-			if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
+			// Preserve the frozen-receipt check even for a file we won't
+			// transfer, including receipts resumed after a client restart.
+			if refs[i].SHA256 != "" {
+				if err := sendCtx.Err(); err != nil {
+					return err
+				}
+				found, err := client.Identify(files[name])
+				if err != nil {
+					return fmt.Errorf("read frozen input %s: %w", name, err)
+				}
+				if found != refs[i] {
+					return fmt.Errorf("upload %s: the file changed after the entry was read", name)
+				}
+			} else if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
 				return fmt.Errorf("upload %s: %w", name, err)
 			}
 			return nil
@@ -736,6 +752,35 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 		spec.Files[name], uploads[name] = ref, ref.SHA256
 	}
 	return uploads, nil
+}
+
+// The receipt already hashes frozen copies. An older queue, a failed
+// retention renewal or a cold/missing blob falls back to the regular upload.
+func reuseFrozenInputs(ctx context.Context, c *client.Client, names []string, manifest contract.FileManifest, refs []contract.FileRef) {
+	for names := range slices.Chunk(names, contract.ReuseFilesLimit) {
+		want := make([]contract.FileRef, 0, len(names))
+		for _, name := range names {
+			if ref, ok := manifest[name]; ok {
+				want = append(want, ref)
+			}
+		}
+		if len(want) > 1 {
+			hits, err := c.ReuseFiles(ctx, want)
+			if err != nil {
+				return
+			}
+			confirmed := make(map[contract.FileRef]bool, len(hits))
+			for _, ref := range hits {
+				confirmed[ref] = true
+			}
+			for i, name := range names {
+				if ref := manifest[name]; confirmed[ref] {
+					refs[i] = ref
+				}
+			}
+		}
+		refs = refs[len(names):]
+	}
 }
 
 func writeJSON(path string, v any) error {
@@ -858,7 +903,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	if err != nil {
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 	}
-	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+	_, err = fmt.Fprintf(s.err, "%s. outputs verified: %d file(s) in %s\n", waitLine(last), n, out)
 	return err
 }
 
@@ -922,7 +967,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		if err != nil {
 			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 		}
-		_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+		_, err = fmt.Fprintf(s.err, "%s. outputs verified: %d file(s) in %s\n", waitLine(last), n, out)
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
