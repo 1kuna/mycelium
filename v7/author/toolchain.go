@@ -525,6 +525,10 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 			return s, err
 		}
 		s.targets, s.namedPlatforms = env.PixiManifestTargets(manifest)
+		// Plain command authoring infers targets only for its supported OS selectors.
+		s.targets = slices.DeleteFunc(s.targets, func(t contract.ExecutionTarget) bool {
+			return t.OS != "linux" && t.OS != "darwin"
+		})
 		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
 			s.addLaunchers(ctx, root, contract.Environment{Backend: "pixi", LockFile: lockFile}, tools, dirs, on)
 		}

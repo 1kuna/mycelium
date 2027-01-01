@@ -319,16 +319,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
-	if production && cmd.OS == "" {
-		// Plain production has no extension parity gate. Keep the explicit OS
-		// requirement for named manifests that did not previously supply targets.
-		if suite.namedPlatforms {
-			return contract.Submission{}, nil, refusal(64, "entry_invalid: "+productionTargets)
-		}
-		// Plain production previously inferred only Linux and macOS targets.
-		suite.targets = slices.DeleteFunc(suite.targets, func(t contract.ExecutionTarget) bool {
-			return t.OS != "linux" && t.OS != "darwin"
-		})
+	// Plain production has no extension parity gate. Keep the explicit OS
+	// requirement for named manifests that did not previously supply targets.
+	if production && cmd.OS == "" && suite.namedPlatforms {
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: "+productionTargets)
 	}
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
