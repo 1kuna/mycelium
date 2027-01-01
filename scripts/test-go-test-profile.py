@@ -50,7 +50,7 @@ class GoTestProfileTests(unittest.TestCase):
         shutil.copy(Path(__file__).with_name('gate.sh'), scripts)
         for helper in ('gate_full_plan.py', 'gate_full_receipts.py'):
             shutil.copy(Path(__file__).with_name(helper), scripts)
-        (scripts / 'gate-expected-skips.txt').touch()
+        (scripts / 'gate-expected-skips.txt').write_text('linux TestNeedsHardware fixture\n')
         (scripts / 'gate-related.py').write_text('import sys\nprint(sys.argv[1])\n')
         (scripts / 'gate-go-cache.py').write_text('raise SystemExit(12)\n')
         (root / '.mycelium').mkdir()
@@ -110,6 +110,8 @@ for name, packages in plan['pieces'].items():
         receipt.clear()
     if result == 'repeated-package' and name == 'checks':
         receipt['mycelium/example'] = {'result': 'pass', 'tests': {'TestExample': 'pass'}}
+    if result == 'unexpected-skip' and 'mycelium/example' in receipt:
+        receipt['mycelium/example']['tests']['TestUnexpected'] = 'skip'
     (folder / 'gate-packages.json').write_text(json.dumps(receipt))
     source = 'b' * 64 if result == 'stale-source' and name == 'checks' else 'a' * 64
     digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
@@ -195,6 +197,7 @@ PYTHON
             ('repeated-package', 'mycelium/example: unexpected in package receipt'),
             ('stale-source', 'checks: receipt belongs to a different source snapshot'),
             ('wrong-plan', 'checks: receipt used a different package plan'),
+            ('unexpected-skip', 'mycelium/example: unlisted skipped test(s): TestUnexpected'),
         ]:
             with self.subTest(result=result):
                 gate = run('full', result=result)
@@ -567,13 +570,13 @@ class GateTestCostTests(unittest.TestCase):
                 ('wrong package', events + [dict(end, Package='mycelium/extra')],
                  'mycelium/extra: expected one package run'),
                 ('all tests skipped', [start, dict(test_pass, Action='skip'), *events[2:]],
-                 'every test skipped, including unlisted TestExample'),
+                 'unlisted skipped test(s): TestExample'),
                 ('all subtests skipped', [start, test_pass,
                                           dict(test_pass, Action='skip', Test='TestExample/child'), *events[2:]],
-                 'every test skipped, including unlisted TestExample/child'),
+                 'unlisted skipped test(s): TestExample/child'),
                 ('slash in subtest name', [start, test_pass,
                                            dict(test_pass, Action='skip', Test='TestExample/group/case'), *events[2:]],
-                 'every test skipped, including unlisted TestExample/group/case'),
+                 'unlisted skipped test(s): TestExample/group/case'),
                 ('expected skip', [start, dict(test_pass, Action='skip', Test='TestOperations'), *events[2:]],
                  ''),
                 ('no tests reported', [start, *events[2:]], 'expected tests with a passing package result'),
