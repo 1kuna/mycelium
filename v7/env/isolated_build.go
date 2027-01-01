@@ -1012,10 +1012,20 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.copyBuildPublication(ctx, req.Share, publish, image, relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
+	rename := os.Rename
 	if backgroundEject && hold != nil {
+		written, err := allocatedBytes(backing)
+		if err != nil {
+			return marker{}, err
+		}
 		// RecoverBuilds can charge a stage whose worker exited after publishing.
 		if err := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600); err != nil {
 			return marker{}, err
+		}
+		rename = func(from, to string) error {
+			return files.PublishWithStagingHold(hold, staging, written, m.Bytes, func() error {
+				return os.Rename(from, to)
+			})
 		}
 	}
 	// The verified copy lives on the worker's disk. The old build volume
@@ -1028,7 +1038,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 		}
 	}
-	if err := c.publishImageTree(ctx, publish, m, logs); err != nil {
+	if err := c.publishImageTreeWithRename(ctx, publish, m, logs, rename); err != nil {
 		return marker{}, err
 	}
 	// Keep learned headroom for transient installer files on future rebuilds.

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -96,7 +97,13 @@ func TestMacDetachIgnoresReusedDeviceForDetachedImage(t *testing.T) {
 		}
 		for _, entry := range entries {
 			if sameBuildVolumePath(entry.Path, image) {
-				return imageMountSources(append(entries, entry), image, mount)
+				entry.Entities = slices.Clone(entry.Entities)
+				for i := range entry.Entities {
+					if entry.Entities[i].Mount != "" {
+						entry.Entities[i].Device = "/dev/nonmatching-source"
+					}
+				}
+				return imageMountSources(append([]diskImageEntry{entry}, entries...), image, mount)
 			}
 		}
 		return nil, errors.New("test image missing from inventory")
@@ -238,10 +245,7 @@ func TestMacBuildPublishesBeforeEject(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), filepath.Join(c.envDir(r.Key), "venv", "bin", "python")).CombinedOutput(); err != nil || string(out) != "usable\n" {
 		t.Fatalf("published environment is unusable: %q %v", out, err)
 	}
-	const competing = lent - probeBytes/2
-	if err := files.CheckHeadroom(t.Context(), sweep, root, competing); !errors.Is(err, files.ErrNoRoom) {
-		t.Fatalf("staging hold was released before eject: %v", err)
-	}
+	assertMacBuildRoom(t, sweep, root, lent-probeBytes-m.Bytes)
 	// Wait for the real eject to unmount the filesystem while the
 	// whole-disk handle still prevents detaching the image.
 	deadline := time.Now().Add(10 * time.Second)
@@ -265,9 +269,7 @@ func TestMacBuildPublishesBeforeEject(t *testing.T) {
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cleanup left its stage: %v", err)
 	}
-	if err := files.CheckHeadroom(t.Context(), sweep, root, competing); err != nil {
-		t.Fatalf("staging hold survived cleanup: %v", err)
-	}
+	assertMacBuildRoom(t, sweep, root, lent-m.Bytes)
 }
 
 func TestMacRecoverBuildsReclaimsHeldStage(t *testing.T) {
@@ -278,9 +280,17 @@ func TestMacRecoverBuildsReclaimsHeldStage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, probeBytes, 10), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sweep := files.NewSweeper(2 * probeBytes)
+	const lent, publishedBytes = 2 * probeBytes, 1 << 20
+	sweep := files.NewSweeper(lent)
 	cache := newCacheWithClock(root, sweep, nil, contract.SystemClock{})
 	t.Cleanup(func() { waitForTestBuildCleanup(t, cache) })
+	publish := filepath.Join(stage, "publish")
+	if err := os.Mkdir(publish, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.public.publishImageTree(t.Context(), publish, marker{Key: key, Bytes: publishedBytes}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
 	disk := openTestBuildDisk(t, v.image)
 	if err := runHdiutil(t.Context(), "detach", v.work); err == nil {
 		t.Fatal("ejected the disk while its test handle was open")
@@ -292,9 +302,7 @@ func TestMacRecoverBuildsReclaimsHeldStage(t *testing.T) {
 	if cache.public.buildStage(key) == stage {
 		t.Fatal("restart did not fence the old stage")
 	}
-	if err := files.CheckHeadroom(t.Context(), sweep, root, 3*probeBytes/2); !errors.Is(err, files.ErrNoRoom) {
-		t.Fatalf("restart lost the staging hold: %v", err)
-	}
+	assertMacBuildRoom(t, sweep, root, lent-probeBytes-publishedBytes)
 	if err := disk.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -302,9 +310,24 @@ func TestMacRecoverBuildsReclaimsHeldStage(t *testing.T) {
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("restart left the stage: %v", err)
 	}
-	if err := files.CheckHeadroom(t.Context(), sweep, root, 3*probeBytes/2); err != nil {
-		t.Fatalf("restart cleanup did not release the hold: %v", err)
+	assertMacBuildRoom(t, sweep, root, lent-publishedBytes)
+}
+
+func assertMacBuildRoom(t *testing.T, sweep contract.Sweeper, root string, want uint64) {
+	t.Helper()
+	write := contract.DiskWrite{Path: filepath.Join(root, "competing-write"), Bytes: want + 1, NoEvict: true}
+	if hold, err := sweep.Reserve(t.Context(), write); !errors.Is(err, files.ErrNoRoom) {
+		if hold != nil {
+			hold.Release()
+		}
+		t.Fatalf("%d bytes should exceed the remaining room: %v", write.Bytes, err)
 	}
+	write.Bytes = want
+	hold, err := sweep.Reserve(t.Context(), write)
+	if err != nil {
+		t.Fatalf("remaining room should be %d bytes, got %d: %v", want, files.ReservationRoom(err, 0), err)
+	}
+	hold.Release()
 }
 
 func TestBuildStageRecoversImageWithoutMountedVolume(t *testing.T) {
