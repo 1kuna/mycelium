@@ -698,6 +698,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		Timing:  &contract.JobTiming{ElapsedSeconds: 20, CommandStarts: 2, LastRunSeconds: &buildSeconds, InterruptedSeconds: &buildSeconds, Preemptions: 1},
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, WorkerStartedAt: &at, FinishedAt: &at, CancelledAt: &at,
 		ExecutionTarget:     &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+		LastWaitReason:      contract.ReasonWaitingForRoom,
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,
 		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
 		ApplicationProgress: &contract.ApplicationProgress{CadenceSeconds: 30, Completed: 3, Total: 4, Unit: "records", Attempt: 2, Machine: "m1", Session: "s1",
