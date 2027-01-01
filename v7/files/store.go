@@ -272,8 +272,12 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return false, ErrIntegrity
 	}
 	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
+	doubtful := f != nil && !s.canReuse(ref.SHA256)
 	if f != nil {
-		return true, f.Close()
+		closeErr := f.Close()
+		if !doubtful || closeErr != nil {
+			return !doubtful, closeErr
+		}
 	}
 	if !gone {
 		// The store handed this file to the machines that keep it. A cold
@@ -283,7 +287,7 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 			return true, nil
 		} else if s.bad(ref.SHA256) {
 			return false, damagedFile()
-		} else if known && err == nil {
+		} else if !doubtful && known && err == nil {
 			return false, unavailable()
 		}
 	}

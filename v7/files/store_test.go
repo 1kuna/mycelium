@@ -238,6 +238,9 @@ func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
 	sound := q.storeBytes(t, []byte("another blob"))
 	writeFile(t, q.store.blobPath(doubtful.SHA256), []byte("badbytes"))
 	q.store.damaged.Store(doubtful.SHA256, damage{of: blobFile(doubtful)})
+	if present, err := q.store.Stat(t.Context(), doubtful); present || err != nil {
+		t.Fatalf("Stat of doubtful copy returned %t, %v", present, err)
+	}
 	head := httptest.NewRequest(http.MethodHead, blobsPath+doubtful.SHA256, nil)
 	headResult := httptest.NewRecorder()
 	q.store.Handler().ServeHTTP(headResult, head)
@@ -264,6 +267,9 @@ func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
 	got, err := os.ReadFile(q.store.blobPath(doubtful.SHA256))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("stored after repair: %q, %v", got, err)
+	}
+	if present, err := q.store.Stat(t.Context(), doubtful); !present || err != nil {
+		t.Fatalf("Stat of repaired copy returned %t, %v", present, err)
 	}
 }
 
