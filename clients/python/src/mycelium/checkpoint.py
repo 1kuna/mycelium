@@ -54,8 +54,7 @@ _PROTOCOL = "checkpoint-local-first-v1"
 _FILES_PROTOCOL = "checkpoint-local-files-v1"
 _TORCH_FILE = "myce-torch.pt"
 _DEFAULT_INTERRUPTION_SECONDS = 2 * 60 * 60
-# Price durable transfer at a reference rate, independent of a worker's local
-# disk. This is an estimate for scheduling, not an upload limit.
+# Reference rate for pricing durable transfer independently of local disk.
 _CHECKPOINT_REFERENCE_BYTES_PER_SECOND = 64 * 2**20
 
 
@@ -102,8 +101,8 @@ class Checkpoint:
         between_interruptions = float(os.environ.get("MYCE_CHECKPOINT_INTERRUPTION_SECONDS", _DEFAULT_INTERRUPTION_SECONDS))
         if not math.isfinite(between_interruptions) or between_interruptions <= 0:
             raise ValueError("MYCE_CHECKPOINT_INTERRUPTION_SECONDS must be positive and finite")
-        # Charge the larger cost in Young's rule. Transfer can run in the
-        # background, so don't add it to the measured blocking save time.
+        # Use the larger of the blocking save and background transfer costs
+        # in Young's rule.
         cost = max(save_seconds, size_bytes / _CHECKPOINT_REFERENCE_BYTES_PER_SECOND)
         return max(cost, math.sqrt(2 * cost * between_interruptions))
 

@@ -440,11 +440,11 @@ the job may resume from an earlier save than its newest. `due()` uses the last
 save's local duration and file sizes, along with the host's measured
 interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`), to pick the interval.
 It prices size at a reference rate of 64 MiB/s. Save explicitly on a stop or at
-completion regardless of `due()`. A save never waits for the previous one's upload. The worker
-publishes the newest save, and the folder keeps only the newest save, the
-newest accepted one and the one being uploaded, so a slow or unreachable
-queue doesn't fill the disk. A planned stop releases host capacity after the
-command exits and the queue confirms release. The attempt can still publish its
+completion regardless of `due()`. A save never waits for the previous one's
+upload. The worker publishes the newest save, and the folder keeps only the
+newest save, the newest accepted one and the one being uploaded, so a slow or
+unreachable queue doesn't fill the disk. A planned stop releases host capacity
+after the command exits and the queue confirms release. The attempt can still publish its
 final save until a newer attempt takes over or the job ends. A sudden loss
 resumes from the newest accepted save. `save(value)` and
 `load()` handle JSON; `format="torch"` handles PyTorch state that resumes on
