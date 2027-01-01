@@ -1243,7 +1243,7 @@ type Estimate struct {
 	CheckoutHost       bool          `json:"-"`                       // RAM was guessed from earlier source
 	HostSource         MemorySource  `json:"-"`
 	CardSource         MemorySource  `json:"-"`
-	LostHost, LostCard uint64        `json:"-"`         // temporary observed floor, capped across compatible routes
+	LostHost, LostCard uint64        `json:"-"`         // temporary observed floor, capped when pricing a route
 	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
 	HostPast           uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
 	KindPast           uint64        `json:"-"`         // one of its kind ran out of memory here at this much, and KindHost is double it

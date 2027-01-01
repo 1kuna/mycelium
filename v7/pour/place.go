@@ -483,6 +483,7 @@ func prefer(a, b *choice) int {
 		falseFirst(x.away, y.away),
 		falseFirst(x.j.v.CarryTo != "" && x.j.v.CarryTo != x.m.v.ID, y.j.v.CarryTo != "" && y.j.v.CarryTo != y.m.v.ID),
 		falseFirst(!x.est.Comparisons.For(a.devs).Matched, !y.est.Comparisons.For(b.devs).Matched),
+		falseFirst(x.lostShort, y.lostShort),
 		falseFirst(!x.v.Prepared(isPrivate(x.j.v, x.v), x.m.v), !y.v.Prepared(isPrivate(y.j.v, y.v), y.m.v)),
 		cmp.Compare(x.est.MissingBytes, y.est.MissingBytes),
 		falseFirst(x.j.v.Spare && len(x.m.queued) > 0, y.j.v.Spare && len(y.m.queued) > 0),

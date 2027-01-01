@@ -34,6 +34,7 @@ type route struct {
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
 	short     bool     // programs there that aren't ours have part of that room now
+	lostShort bool     // its last lost attempt used more than this opening can supply
 	stated    [2]int64 // that size: RAM, and memory on each card
 	leastCard int64    // it cannot work with less on each card
 	width     int
@@ -323,6 +324,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
 	}
 	r.unsized[0] = r.guessed
+	if r.est.LostHost > 0 {
+		r.sizeLostHost(beside(r.est.LostHost))
+	}
 	if v.Cards == 0 {
 		return ""
 	}
@@ -381,6 +385,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	leastCard = (leastCard + int64(width) - 1) / int64(width)
 	r.leastCard = leastCard
 	r.width, r.card, r.stated[1] = width, clamp(share), clamp(share)
+	compatible := r.cards
+	if !unified && r.est.LostCard > 0 && v.Shardable {
+		// A wider opening may use cards too small for the original share.
+		r.cards = slices.Clone(r.cards)
+	}
 	r.cards = slices.DeleteFunc(r.cards, func(c *card) bool { return clamp(c.d.MemoryBytes) < r.card })
 	if (tried(r.est.CardSource) || r.est.CardSource == contract.MemoryDoubled) && r.card == clamp(slices.Max(caps)) && m.empty > 0 {
 		// A driver keeps a few percent of its card, so a job said to need all
@@ -398,6 +407,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		}
 	}
 	if m.fitsEmpty(r) {
+		if !unified && r.est.LostCard > 0 {
+			if !v.Shardable || r.squeezed {
+				compatible = r.cards
+			}
+			p.sizeLostCards(r, compatible)
+		}
 		return ""
 	}
 	if why := r.est.Comparisons.For([]string{r.cards[0].d.ID}).Blocker(r.j.v.VerifiedOnly); why != "" && r.width == 1 {

@@ -58,28 +58,6 @@ func (l ExecutionLane) DeviceFor(v Variant, d Device, pin string) bool {
 	return d.Platform == v.Target.Platform && d.Guest == (l.RAMPool != "") && (pin == "" || d.ID == pin)
 }
 
-// DeviceMemoryCeiling is the largest balanced footprint the variant
-// could get on this machine with no other work running.
-func (i Inventory) DeviceMemoryCeiling(v Variant, pin string) uint64 {
-	lane, _ := i.Lane(v.Target)
-	var capacities []uint64
-	for _, d := range i.Devices {
-		if lane.DeviceFor(v, d, pin) && !d.Unified {
-			capacities = append(capacities, d.MemoryBytes)
-		}
-	}
-	slices.Sort(capacities)
-	var ceiling uint64
-	for index, capacity := range slices.Backward(capacities) {
-		width := uint64(len(capacities) - index)
-		ceiling = max(ceiling, min(capacity, ^uint64(0)/width)*width)
-		if !v.Shardable {
-			break
-		}
-	}
-	return ceiling
-}
-
 // Reach gives live available bytes if the currently sampled managed
 // footprints were released. The static pool ceiling still applies.
 func (p Pool) Reach(readings []AttemptReading) uint64 {

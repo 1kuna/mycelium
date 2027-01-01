@@ -957,7 +957,6 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) map[string][]st
 			}
 		}
 	}
-	lost := make(map[int]bool)
 	for _, m := range s.Machines {
 		var cached map[string]bool
 		for i := range s.Jobs {
@@ -971,9 +970,6 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) map[string][]st
 					v = v.ForInventory(m.Inventory)
 				}
 				e := est.Estimate(input, v, m)
-				if e.LostHost != 0 || e.LostCard != 0 {
-					lost[i] = true
-				}
 				if mac := macTools[j.ID]; len(mac) > 0 {
 					lane, _ := m.Inventory.Lane(v.Target)
 					if !lane.HasMacTools(mac) {
@@ -987,9 +983,6 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) map[string][]st
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}
-	}
-	for i := range lost {
-		applyLostMemory(&s.Jobs[i], s.Machines, s.Policy)
 	}
 	return macTools
 }

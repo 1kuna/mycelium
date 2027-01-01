@@ -874,7 +874,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		}
 	}
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", m.Inventory.DeviceMemoryCeiling(v, ""), 0, device, false)
+		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
 		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil {
 			out.LostCard = w.Floor
 			if out.CardSource == contract.MemoryDoubled {
@@ -986,7 +986,7 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 			return w.Raised, contract.MemoryDoubled
 		}
 		if len(w.Peaks) > 0 {
-			return w.current(), contract.MemoryLearned
+			return w.e(), contract.MemoryLearned
 		}
 	}
 	if work != "" {
@@ -1009,6 +1009,28 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 		}
 	}
 	return reach, contract.MemoryCapacity
+}
+
+// deviceReach caps a failed estimate at the largest balanced footprint the
+// variant could get on this machine, even if its previous run used one card.
+func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
+	lane, _ := m.Inventory.Lane(v.Target)
+	var capacities []uint64
+	for _, d := range m.Inventory.Devices {
+		if lane.DeviceFor(v, d, "") && !d.Unified {
+			capacities = append(capacities, d.MemoryBytes)
+		}
+	}
+	slices.Sort(capacities)
+	var reach uint64
+	for i, capacity := range slices.Backward(capacities) {
+		width := uint64(len(capacities) - i)
+		reach = max(reach, min(capacity, ^uint64(0)/width)*width)
+		if !v.Shardable {
+			break
+		}
+	}
+	return reach
 }
 
 // poolMax is the pool's admission ceiling (capacity less reserve and owners'

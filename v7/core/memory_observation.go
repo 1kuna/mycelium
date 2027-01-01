@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -67,17 +67,17 @@ func (q *Queue) observeMemoryFloor(w *txn, j *store.Job, a *store.Attempt) {
 		if grant := a.Expected[pool]; grant == 0 || bytes <= grant {
 			continue
 		}
-		if floor == nil {
-			floor = make(map[string]uint64, 2)
-		}
 		if pool != "ram" {
 			// The learner quotes a balanced total for this card set.
-			width := uint64(len(a.Devices))
-			if width == 0 {
+			if !slices.Contains(a.Devices, pool) {
 				continue
 			}
+			width := uint64(len(a.Devices))
 			bytes = min(bytes, ^uint64(0)/width) * width
 			pool = "card"
+		}
+		if floor == nil {
+			floor = make(map[string]uint64, 2)
 		}
 		floor[pool] = max(floor[pool], bytes)
 	}
@@ -85,66 +85,6 @@ func (q *Queue) observeMemoryFloor(w *txn, j *store.Job, a *store.Attempt) {
 		w.obs = append(w.obs, contract.Observation{Job: j.ID, MemoryWork: memoryWork(j), At: w.now,
 			Variant: a.VariantKey, Platform: m.rec.Inventory.KindFor(a.Target), MemoryFloor: floor})
 	}
-}
-
-// A measured floor must mean the same thing on each route for the exact
-// variant and layout. Use one compatible machine to cap both pools, so
-// two machines cannot promise a combination neither could hold.
-func applyLostMemory(j *contract.JobView, machines []contract.MachineView, policy contract.Policy) {
-	type family struct{ variant, layout string }
-	floors := map[family]lostMemoryFloor{}
-	for _, m := range machines {
-		if policy.MachineRestriction(j.Project, j.Class, m.ID) != "" {
-			continue
-		}
-		for vi, v := range j.Variants {
-			e := j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}]
-			if e.Refused != "" || e.LostHost == 0 && e.LostCard == 0 {
-				continue
-			}
-			ram, why := pour.StaticFit(j, &v, &m)
-			if why != "" {
-				continue
-			}
-			lane, _ := m.Inventory.Lane(v.Target)
-			ram -= min(ram, lane.GuestRAM)
-			card := m.Inventory.DeviceMemoryCeiling(v, j.PinDevice)
-			floor := lostMemoryFloor{min(e.LostHost, ram), min(e.LostCard, card)}
-			priced := floor.apply(e)
-			if priced.PeakHost > ram && priced.HostSource != contract.MemoryCapacity || priced.PeakCard > card {
-				continue
-			}
-			key := family{contract.VariantKeyOn(v, lane.Kind), lane.Kind.MemoryLayout}
-			best := floors[key]
-			if contract.AddBytes(floor.host, floor.card) > contract.AddBytes(best.host, best.card) {
-				floors[key] = floor
-			}
-		}
-	}
-	for _, m := range machines {
-		for vi, v := range j.Variants {
-			route := contract.RouteKey{Variant: vi, Machine: m.ID}
-			e := j.Estimates[route]
-			if e.LostHost == 0 && e.LostCard == 0 {
-				continue
-			}
-			kind := m.Inventory.KindFor(v.Target)
-			key := family{contract.VariantKeyOn(v, kind), kind.MemoryLayout}
-			j.Estimates[route] = floors[key].apply(e)
-		}
-	}
-}
-
-type lostMemoryFloor struct{ host, card uint64 }
-
-func (f lostMemoryFloor) apply(e contract.Estimate) contract.Estimate {
-	if f.host > 0 && (f.host > e.PeakHost || e.HostSource == contract.MemoryCapacity) {
-		e.PeakHost, e.HostSource, e.CheckoutHost, e.DeclaredHost = f.host, contract.MemoryLearned, false, false
-	}
-	if f.card > e.PeakCard {
-		e.PeakCard, e.CardSource = f.card, contract.MemoryLearned
-	}
-	return e
 }
 
 func checkoutMemoryRecipe(j *store.Job) contract.WorkKey {

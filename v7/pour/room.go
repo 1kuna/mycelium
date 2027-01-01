@@ -172,7 +172,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	}
 	p.account(m)
 	m.dropCopies()
-	m.empty = m.free("ram", func(*hold) bool { return true })
+	m.empty = m.free("ram", emptied)
 	m.base = m.disk
 	m.block, m.refresh = p.blockOf(m)
 	p.brokenSetups(m)
@@ -931,7 +931,7 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 	}
 	free := m.freeFor(r, c.d.ID, g)
 	if r.rest { // nothing says how much it needs: it gets a card to itself until measured
-		return peers == 0 && free >= max(1, r.leastCard)
+		return peers == 0 && free >= max(1, r.leastCard, r.card)
 	}
 	return free >= r.card
 }
