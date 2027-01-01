@@ -442,7 +442,9 @@ func (c *cluster) slowTakeover(l *load, lead, a, b *machine, busy bool) {
 	}
 	start := time.Now()
 	lead.cut()
-	if !l.awaitSubmissions(2 * time.Minute) {
+	// A competing writer shares the same throughput as the copy. Allow for
+	// both the copy and any preceding catch-up without extending the watchdog.
+	if !l.awaitSubmissions(4 * time.Minute) {
 		c.tell()
 		log.Fatal("WRONG no submissions confirmed with the old leader off")
 	}
