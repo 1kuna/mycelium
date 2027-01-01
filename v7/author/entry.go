@@ -361,8 +361,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, contract.KeepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
-	if sent.leftUntracked {
-		cmd.Discovery.Notes = append(cmd.Discovery.Notes, UnstagedNote)
+	if len(sent.unstaged) > 0 {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, names.unstagedNote(sent.unstaged))
 	}
 	if e.pythonDefault {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
@@ -632,7 +632,7 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		}
 	}
 	sub, err := stagedSubmission(dir, r)
-	sub.LeftUntracked = pl.sent != nil && pl.sent.leftUntracked
+	sub.LeftUntracked = pl.sent != nil && len(pl.sent.unstaged) > 0
 	if err != nil {
 		release()
 		return contract.Submission{}, nil, err

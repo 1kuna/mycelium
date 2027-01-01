@@ -26,7 +26,7 @@ type Sent struct {
 	Deleted []string          `json:"deleted,omitempty"`
 	Left    []string          `json:"left_out,omitempty"`
 
-	leftUntracked bool
+	unstaged []string
 }
 
 // Uncommitted reports that the job's files aren't those of the base commit.
@@ -138,7 +138,7 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 		switch {
 		case name == "":
 		case s.trackedOnly && !slices.Contains(s.Paths, name):
-			sent.leftUntracked = true
+			sent.unstaged = append(sent.unstaged, name)
 		case strings.HasSuffix(name, "/"):
 			sent.Left = append(sent.Left, name+" (a separate Git repository)")
 		case holdsCredential(name, filepath.Join(root, name)) || privateKey(filepath.Join(root, name)):

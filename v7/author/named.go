@@ -40,7 +40,8 @@ type named struct {
 	projects   map[string]FileOwner // one entry per source checkout
 	checked    map[string]bool
 
-	trackedOnly bool
+	trackedOnly  bool
+	namedFolders []string
 }
 
 type namedNotice struct {
@@ -538,6 +539,9 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		case info.IsDir():
 			n.wrote(name)
 			n.folder(name)
+			if n.trackedOnly && whole && !output && !slices.Contains(n.namedFolders, name) {
+				n.namedFolders = append(n.namedFolders, name)
+			}
 		case info.Mode().IsRegular() && n.trackedOnly && n.inputs[name] == "":
 			spelled, _ := n.inside(under(filepath.Join(n.root, n.dir), original))
 			if !n.files[n.link(spelled)] || !n.inSnapshot(name, abs) {
@@ -695,6 +699,31 @@ func (n *named) folder(name string) {
 		}
 		return
 	}
+}
+
+// unstagedNote reports omitted children of directories passed as arguments.
+func (n *named) unstagedNote(unstaged []string) string {
+	var omitted []string
+	for _, file := range unstaged {
+		if n.inputs[file] != "" || strings.HasSuffix(file, "/") {
+			continue
+		}
+		if slices.ContainsFunc(n.namedFolders, func(dir string) bool {
+			return dir == "." || strings.HasPrefix(file, dir+"/")
+		}) {
+			omitted = append(omitted, file)
+		}
+	}
+	if len(omitted) == 0 {
+		return UnstagedNote
+	}
+	slices.Sort(omitted)
+	omitted = slices.Compact(omitted)
+	more := ""
+	if len(omitted) > 5 {
+		more = fmt.Sprintf(" and %d more", len(omitted)-5)
+	}
+	return fmt.Sprintf("tracked_only left out unstaged files %q%s. Use git add to include them.", omitted[:min(5, len(omitted))], more)
 }
 
 // protected keeps inferred paths out of the extra-file budget without
