@@ -42,6 +42,7 @@ func TestGitHubStatus(t *testing.T) {
 		{"declared-override", "", "reserved for the saved entry"},
 		{"declared-other-entry", "", "reserved for its saved entry"},
 		{"declared-command", "", "reserved for its saved entry"},
+		{"alternate-declared", "", "reserved for its saved entry"},
 		{"duplicate-status", "", ""},
 		{"invalid-name", "", "short, public suite name"},
 		{"credential", "", "short, public suite name"},
@@ -113,6 +114,10 @@ fi
 				write("job.yaml", "edit")
 			case "no-opt-in":
 				args = args[:1]
+			case "alternate-declared":
+				write(".mycelium/alternate.yaml", "project: example\nentries:\n  report:\n    github_status: unit\n    run: {command: [echo, report]}\n")
+				commitProject(t, ".")
+				args = append(args, "--adapter", ".mycelium/alternate.yaml")
 			case "invalid-name":
 				args[2] = "Suite_private"
 			case "credential":

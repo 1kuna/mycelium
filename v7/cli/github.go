@@ -66,7 +66,7 @@ func (g *githubReport) prepare(ctx context.Context, declared, adapter string, da
 		g.skip(reason)
 	}
 	git := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(probe, "git", args...).Output()
+		return statusGit(probe, args...).Output()
 	}
 	origin, err := git("remote", "get-url", "origin")
 	match := githubOrigin.FindStringSubmatch(strings.TrimSpace(string(origin)))
@@ -155,8 +155,11 @@ func reservedGitHubName(ctx context.Context, name, declared, root, adapter strin
 	if adapter == defaultAdapter {
 		return false
 	}
+	if name == declared {
+		return true
+	}
 	git := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "git", append([]string{"-C", root, "--no-replace-objects"}, args...)...).Output()
+		return statusGit(ctx, append([]string{"-C", root, "--no-replace-objects"}, args...)...).Output()
 	}
 	list, err := git("ls-tree", "--name-only", commit, "--", defaultAdapter)
 	if err != nil || len(list) == 0 {
@@ -170,8 +173,15 @@ func reservedGitHubName(ctx context.Context, name, declared, root, adapter strin
 	return reserved || err != nil
 }
 
+func statusGit(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1")
+	return cmd
+}
+
 func noGitReplacements(ctx context.Context) bool {
-	refs, err := exec.CommandContext(ctx, "git", "replace", "-l").Output()
+	refs, err := statusGit(ctx, "replace", "-l").Output()
 	return err == nil && len(refs) == 0
 }
 
@@ -204,7 +214,7 @@ func (g *githubReport) committedFile(ctx context.Context, name, digest string) b
 	if !filepath.IsLocal(name) {
 		return false
 	}
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "blob", g.commit+":./"+filepath.ToSlash(name))
+	cmd := statusGit(ctx, "cat-file", "blob", g.commit+":./"+filepath.ToSlash(name))
 	hash := sha256.New()
 	cmd.Stdout = hash
 	return cmd.Run() == nil && fmt.Sprintf("%x", hash.Sum(nil)) == digest
