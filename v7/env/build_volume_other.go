@@ -24,3 +24,5 @@ func (v *buildVolume) create(context.Context, uint64) error { return errBuildVol
 func unmountBuildVolume(context.Context, string) error { return errBuildVolumeUnsupported }
 
 func abortBuildVolume(string) error { return nil }
+
+func DetachStoppedMacBuildVolumes(context.Context, string) error { return nil }

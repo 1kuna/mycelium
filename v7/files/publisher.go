@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
+
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -60,12 +62,85 @@ type publisher struct {
 	refused       int64                     // newest generation found invalid; never retried
 	seen          os.FileInfo
 	missingFile   string // a running save waits here before sending anything else
+
+	kept          int64             // newest save confirmed kept, or -1 if unknown
+	keptUncertain bool              // the queue may have kept a newer save
+	pending       *checkpointUpload // current upload, across retries of the same marker
+	abandoned     *checkpointUpload // pending at exit, replaced by the final save
+}
+
+type checkpointUpload struct {
+	generation  int64
+	marker      contract.FileRef
+	files       contract.FileManifest
+	confirmed   map[contract.FileRef]bool
+	unconfirmed bool // a previous worker or a request without a reply may have saved it
+}
+
+// CheckpointNotices reports saves still outstanding after final publication.
+// Count only complete files the transfer confirmed. The contents may still
+// be unreferenced in the store, and a partial blob cannot restore a file.
+func (p *publisher) CheckpointNotices() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.abandoned == nil && p.pending == nil {
+		return nil
+	}
+	var kept string
+	switch {
+	case p.kept > 0 && p.keptUncertain:
+		kept = fmt.Sprintf(" Save %d was the last save confirmed kept.", p.kept)
+	case p.kept > 0:
+		kept = fmt.Sprintf(" Save %d was kept.", p.kept)
+	}
+
+	var notices []string
+	for _, upload := range []*checkpointUpload{p.abandoned, p.pending} {
+		if upload == nil {
+			continue
+		}
+		var stored int
+		var total, confirmed uint64
+		for _, ref := range upload.files {
+			total = contract.AddBytes(total, uint64(ref.SizeBytes))
+			if upload.confirmed[ref] {
+				stored++
+				confirmed = contract.AddBytes(confirmed, uint64(ref.SizeBytes))
+			}
+		}
+		// If only the reply was missing and the queue has since kept a
+		// newer save, the older upload is no longer worth calling out.
+		if upload.unconfirmed && stored == len(upload.files) && p.kept > upload.generation {
+			continue
+		}
+		progress := fmt.Sprintf("%d of %d files, %s of %s confirmed stored", stored, len(upload.files),
+			humanize.Bytes(confirmed), humanize.Bytes(total))
+		var notice string
+		switch {
+		case upload.unconfirmed:
+			notice = fmt.Sprintf("The worker could not confirm whether save %d was kept (%s).", upload.generation, progress)
+		case upload == p.abandoned:
+			notice = fmt.Sprintf("Save %d was not kept. The job ended before its upload finished (%s).", upload.generation, progress)
+		default:
+			notice = fmt.Sprintf("Save %d was not kept. The worker could not finish saving it after the job ended (%s).", upload.generation, progress)
+		}
+		notices = append(notices, notice+kept)
+	}
+	return notices
+}
+
+type checkpointPublishingKey struct{}
+
+// WithCheckpointPublishing reports when the queue is deciding on a save
+// after upload. The call can wait for the queue to make its second copies.
+func WithCheckpointPublishing(ctx context.Context, notify func(bool)) context.Context {
+	return context.WithValue(ctx, checkpointPublishingKey{}, notify)
 }
 
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
 // dir, publishing to api as this machine session.
 func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef) Publisher {
-	return &publisher{t: t, api: api, machine: machine, session: session, dir: dir, ref: ref, poll: markerPoll}
+	return &publisher{t: t, api: api, machine: machine, session: session, dir: dir, ref: ref, poll: markerPoll, kept: -1}
 }
 
 // marker is generation.json.
@@ -127,8 +202,14 @@ func broken(err error) bool {
 // attempt is no longer current (contract.ErrStale), which it returns.
 func (p *publisher) Run(ctx context.Context) error {
 	for {
-		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
+		err := p.publish(ctx, false)
+		if errors.Is(err, contract.ErrStale) {
 			return err
+		}
+		if err == nil {
+			checkpointRefusal(ctx, nil)
+		} else {
+			noteCheckpointRefusal(ctx, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -147,7 +228,9 @@ func (p *publisher) Final(ctx context.Context) error {
 	p.mu.Lock()
 	p.seen = nil
 	p.mu.Unlock()
-	return p.publish(ctx, true)
+	err := p.publish(ctx, true)
+	noteCheckpointRefusal(ctx, err)
+	return err
 }
 
 // Retain moves accepted files into the ordinary cache before the attempt is
@@ -182,6 +265,7 @@ func (p *publisher) Retain(ctx context.Context) {
 func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	ctx = context.WithValue(ctx, localUploadKey{}, true)
 	p.recordAccepted() // what an earlier poll had no room for
 	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
 	switch {
@@ -200,7 +284,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	if p.seen != nil && os.SameFile(info, p.seen) && info.ModTime().Equal(p.seen.ModTime()) && info.Size() == p.seen.Size() {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(mf, markerLimit+1))
+	data, err := io.ReadAll(uploadProgress(ctx, io.LimitReader(mf, markerLimit+1), "prepare:"+mf.Name(), 0))
 	if err != nil {
 		return err
 	}
@@ -223,12 +307,22 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		}
 	}
 	p.missingFile = ""
+	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
+	if p.pending == nil || p.pending.marker != want {
+		// A replacement picked up by Run is routine. Only the handoff
+		// to Final can leave a still-pending older upload worth reporting.
+		if final && p.pending != nil && p.pending.generation < gen {
+			p.abandoned = p.pending
+		}
+		unconfirmed := p.kept < 0 || p.pending != nil && p.pending.generation == gen && p.pending.unconfirmed
+		p.pending = &checkpointUpload{generation: gen, marker: want, files: m.Body.Files,
+			confirmed: make(map[contract.FileRef]bool), unconfirmed: unconfirmed}
+	}
 	if !final {
 		if err := writeAtomicMode(filepath.Join(p.dir, contract.CheckpointSending), data, checkpointStatusMode); err != nil {
 			return err
 		}
 	}
-	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
 	if contract.ProgramCheckpoint(gen, m.Body.Files) {
 		sending := []contract.FileRef{want}
 		for _, r := range m.Body.Files {
@@ -250,6 +344,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	}
 	for name, want := range m.Body.Files {
 		if p.holds[want] {
+			p.pending.confirmed[want] = true
 			continue
 		}
 		got, err := p.put(ctx, name)
@@ -269,16 +364,33 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 			}
 			return err
 		}
+		p.pending.confirmed[want] = true
+	}
+	publishing, _ := ctx.Value(checkpointPublishingKey{}).(func(bool))
+	if publishing != nil {
+		publishing(true)
 	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
 		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files, Needs: m.Body.Needs},
 	})
+	if publishing != nil {
+		publishing(false)
+	}
 	if err != nil || !ack.Accepted && ack.Generation < gen {
 		p.holds = nil // it may have lost one: the next try sends them all
 	}
 	if err != nil {
+		p.pending.unconfirmed = true
+		p.keptUncertain = p.keptUncertain || gen > p.kept
 		return err
+	}
+	p.pending.unconfirmed = false
+	if !ack.Accepted && ack.Generation == gen {
+		// The queue can also return this reply when it withdraws a form.
+		p.keptUncertain = p.keptUncertain || gen > p.kept
+	} else {
+		p.kept, p.keptUncertain = ack.Generation, false
 	}
 	if !ack.Accepted && ack.Generation < gen {
 		return errors.New("the queue did not accept the checkpoint")
@@ -292,6 +404,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		p.acceptedFiles = m.Body.Files
 	}
 	p.acknowledge(gen, markerRef, m.Body.Files)
+	p.pending = nil
 	return nil
 }
 
@@ -414,6 +527,7 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if l.Resume == nil {
+		p.kept = 0
 		return nil
 	}
 	cp := *l.Resume
@@ -462,5 +576,6 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 		return err
 	}
 	p.acceptedFiles = cp.Files
+	p.kept = cp.Generation
 	return p.acknowledge(cp.Generation, markerRef, cp.Files)
 }

@@ -50,8 +50,6 @@ type QueueConfig struct {
 	Retention        time.Duration // file retention, 72 h by default; 0 keeps everything
 	NASRoot          string        // shared inputs, when set
 	Hook             string        // health hook executable
-	Planner          string        // ignored legacy setting
-	Shadow           string        // ignored legacy setting
 	PlanRecordingDir string        // optional private directory for replay inputs
 	NotifyAllow      []string      // receivers besides public HTTPS
 	API              api.Options
@@ -101,13 +99,6 @@ func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 
 func (n *QueueNode) open() error {
 	cfg := n.cfg
-	if cfg.Planner != "" {
-		log.Printf("queue: planner %q is ignored, using pour", cfg.Planner)
-	}
-	if cfg.Shadow != "" {
-		log.Printf("queue: shadow planner %q is ignored", cfg.Shadow)
-	}
-
 	local := filepath.Dir(cfg.DB)
 
 	if err := cfg.FileStore.validate(local); err != nil {
@@ -131,10 +122,16 @@ func (n *QueueNode) open() error {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
+	}), files.KeepLiveFiles(func(sha string) bool {
+		return n.Queue.NeedsLocalFile(sha)
+	}), files.RequireLocalUpload(func(sha string) bool {
+		return n.Queue.CheckpointNeedsUpload(sha)
 	}), files.OnStored(func(ref contract.FileRef) error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.Queue.FileReused(ctx, ref)
+	}), files.OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
+		return n.Queue.ReuseFiles(ctx, refs, present)
 	}))
 	if err != nil {
 		return err
@@ -354,10 +351,13 @@ func (n *QueueNode) Run(ctx context.Context) (err error) {
 			if ctx.Err() == nil {
 				return err
 			}
-		case <-clock.After(tickEvery):
+		case scheduled := <-clock.After(tickEvery):
 			// A tick is periodic and idempotent: a failed one is retried by
 			// the next instead of taking the queue down.
-			if err := n.Queue.Tick(ctx); err != nil && ctx.Err() == nil {
+			if _, real := clock.(contract.SystemClock); !real {
+				scheduled = clock.Now() // deliberate clock advances are not server delays
+			}
+			if err := n.Queue.TickAt(ctx, scheduled); err != nil && ctx.Err() == nil {
 				log.Printf("queue: tick failed, retrying: %v", err)
 			}
 		}
@@ -547,16 +547,22 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	runner := cfg.Runner
 	var native runtime.Config
+	var checkLaunch func(context.Context) error
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, Hide: hidden, Credentials: credentials,
+			Slice: n.Slice, Hide: hidden, Credentials: credentials, WorkerDir: filepath.Join(hidden[0], "worker"),
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
 		if cfg.Installed {
+			if checker, ok := runner.(interface{ CheckLaunch(context.Context) error }); ok {
+				checkLaunch = checker.CheckLaunch
+			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
+		} else {
+			runtime.AwaitSandbox()
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
@@ -614,10 +620,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	runner, environ, prober := lend(ctx, cfg, runner, cache, cfg.Prober, sweeper)
 	wc := worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: prober, Disposable: cfg.disposable,
-		FastCores: runtime.FastCores(),
-		Envs:      environ,
-		Stager:    stager,
-		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		CheckLaunch: checkLaunch,
+		FastCores:   runtime.FastCores(),
+		Envs:        environ,
+		Stager:      stager,
+		Transfer:    cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(stager.WithCache(), cfg.API, n.Host, session, dir, ref)
 		},
@@ -662,4 +669,4 @@ type imageShare struct {
 
 func (i imageShare) Machine() string { return i.machine }
 
-func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.AdoptArchive(ctx, f) }

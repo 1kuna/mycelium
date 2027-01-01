@@ -20,7 +20,9 @@ attempt folders; no shared mount is required. The store is **not a backup**.
   ```
 
   `myce file put FILE` prints that identity; `myce file get --size-bytes N
-  SHA256 DEST` downloads one. For local `inputs`,
+  SHA256 DEST` downloads and verifies it before publishing the destination.
+  If the queue cannot reach a cold copy, putting the original file again
+  can restore a hot copy. For local `inputs`,
   run `myce spec check --resolve --files-from DIR job.yaml` before
   `myce submit --files-from DIR job.yaml`. Both commands resolve the mapped
   paths inside DIR. Omit `--files-from` for uploaded `files` references.
@@ -91,6 +93,10 @@ For a failed command, the worker may still have
 `attempts/JOB_ID-N/work/` under its state directory. See
 [retention](#how-long-files-stay). An omission never fails a job or excuses
 a missing declared output.
+
+If replacing a local file would break hard links, Mycelium keeps the
+returned copy separately and prints its path. For large outputs written to
+your own storage, return a small receipt with the path, size and SHA-256.
 
 ### Folder and glob outputs
 
@@ -418,9 +424,14 @@ if checkpoint.due():
         save_training_state(folder)
 ```
 
-Saves land on local disk. The worker uploads each generation to the queue's
-store and acknowledges a save only after the queue has verified it there. A
-queue with a NAS then copies every file it stores to the NAS, unfinished jobs'
+Saves land on local disk. The worker uploads the newest generation it sees and
+acknowledges it only after the queue has verified its files. Mycelium keeps only
+the newest accepted save for a job. Put finished results in declared `outputs`.
+If a save upload was still pending at exit and did not finish, job status,
+the completion message and the job log say how much reached storage and which
+save the worker could confirm was kept.
+
+A queue with a NAS copies every file it stores to the NAS, unfinished jobs'
 newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).
 A later attempt gets its checkpoint from the queue, which reads whichever copy
 it has. If the queue's disk is lost, the hourly database backup and the NAS

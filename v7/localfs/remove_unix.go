@@ -19,6 +19,59 @@ import (
 // RemoveTree discards a tree without following links or crossing a mount.
 // The tree must be on the same filesystem as its immediate parent.
 func RemoveTree(path string) error {
+	return removeTree(path, "")
+}
+
+// RemoveInstalledTree checks for mounts before deleting any installed
+// state. Keep the lock entry in place until the rest of the state is gone.
+func RemoveInstalledTree(path, lock string) error {
+	if err := CheckRemoveMounts(path); err != nil {
+		return err
+	}
+	last, err := filepath.Rel(path, lock)
+	if lock != "" && err == nil && !filepath.IsLocal(last) {
+		// The queue claim may have resolved an alias such as /var.
+		if root, rootErr := filepath.EvalSymlinks(path); rootErr == nil {
+			last, err = filepath.Rel(root, lock)
+		}
+	}
+	if lock == "" || err != nil || !filepath.IsLocal(last) || last == "." {
+		last = ""
+	}
+	return removeTree(path, last)
+}
+
+// CheckRemoveMounts checks the mount table without entering any mounted
+// filesystem. The descriptor-based removal still checks for late mounts.
+func CheckRemoveMounts(path string) error {
+	if path == "" {
+		return nil
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(parent, filepath.Base(path))
+	mounts, err := removalMountPoints()
+	if err != nil {
+		return err
+	}
+	for _, mount := range mounts {
+		if rel, err := filepath.Rel(root, mount); err == nil && filepath.IsLocal(rel) {
+			return &MountBoundaryError{Path: filepath.Join(path, rel)}
+		}
+	}
+	return nil
+}
+
+func removeTree(path, last string) error {
 	if path == "" {
 		return nil
 	}
@@ -38,16 +91,17 @@ func RemoveTree(path string) error {
 		return err
 	}
 	defer parent.Close()
-	return RemoveTreeAt(context.Background(), parent, name, path, nil)
+	return RemoveTreeAt(context.Background(), parent, name, path, nil, last)
 }
 
 // RemoveTreeAt discards a child of a pinned directory. If expected is supplied,
 // the child must match that identity. path is used only for error messages.
-func RemoveTreeAt(ctx context.Context, parent *os.File, name, path string, expected os.FileInfo) error {
+// lastChild is a relative lock path to remove after the other entries.
+func RemoveTreeAt(ctx context.Context, parent *os.File, name, path string, expected os.FileInfo, lastChild string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
 		return &fs.PathError{Op: "remove", Path: path, Err: unix.EINVAL}
 	}
-	if err := removeTreeEntry(ctx, parent, name, &removalPath{name: path}, expected, false); err != nil {
+	if err := removeTreeEntry(ctx, parent, name, &removalPath{name: path}, expected, false, lastChild); err != nil {
 		return err
 	}
 	if _, err := inspectRemovalEntry(parent, name); !errors.Is(err, fs.ErrNotExist) {
@@ -70,7 +124,7 @@ func (p *removalPath) String() string {
 	return strings.Join(parts, "/")
 }
 
-func removeTreeEntry(ctx context.Context, parent *os.File, name string, path *removalPath, expected os.FileInfo, repairParent bool) (err error) {
+func removeTreeEntry(ctx context.Context, parent *os.File, name string, path *removalPath, expected os.FileInfo, repairParent bool, lastChild string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -118,8 +172,12 @@ func removeTreeEntry(ctx context.Context, parent *os.File, name string, path *re
 			return err
 		}
 		var first error
+		last, below, _ := strings.Cut(lastChild, "/")
 		for _, child := range children {
-			err := removeTreeEntry(ctx, dir, child, &removalPath{parent: path, name: child}, nil, true)
+			if child == last {
+				continue
+			}
+			err := removeTreeEntry(ctx, dir, child, &removalPath{parent: path, name: child}, nil, true, "")
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
@@ -130,6 +188,11 @@ func removeTreeEntry(ctx context.Context, parent *os.File, name string, path *re
 		if first != nil {
 			// Descendants already report their own paths.
 			return first
+		}
+		if slices.Contains(children, last) {
+			if err := removeTreeEntry(ctx, dir, last, &removalPath{parent: path, name: last}, nil, true, below); err != nil {
+				return err
+			}
 		}
 		flags = unix.AT_REMOVEDIR
 	}

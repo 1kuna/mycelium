@@ -1,7 +1,6 @@
 """Select and stage from sealed qualification grids without GPU or queue access."""
 from copy import deepcopy
 import importlib.util
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +13,6 @@ from mycelium.gguf import Refusal
 from mycelium.performance import TurnProfile
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualification_run import _aggregate, _stage
-from mycelium.qualified_gateway import resident_choice, turn_profile
 
 
 class ApprovedServingTests(unittest.TestCase):
@@ -246,22 +244,6 @@ class ApprovedServingTests(unittest.TestCase):
         self.assert_refused("stale_qualification", expected=wide)
         with self.assertRaises(Refusal):
             store.stage_serving_artifacts(wide, paths)
-
-    def test_resident_cost_uses_turn_size_and_post_admission_occupancy(self):
-        wide_route, peer_route = self.select()
-        wide = (SimpleNamespace(route=wide_route), "worker", SimpleNamespace(active=0))
-        peer = (SimpleNamespace(route=peer_route), "peer", SimpleNamespace(active=0))
-        # Equally fast solo turns stay with their workflow. Only a second
-        # large request on the wide replica incurred the measured slowdown.
-        def choose(content):
-            turn = turn_profile(dict(messages=[dict(role="user", content=content)], max_tokens=32))
-            return resident_choice([peer, wide], turn, "worker")
-
-        large = "word " * 8192
-        self.assertIs(choose(large), wide)
-        wide[2].active = 1
-        self.assertIs(choose(large), peer)
-        self.assertIs(choose("short"), wide)
 
     def test_estimate_between_prompt_sizes_uses_only_matching_measurements(self):
         def sample(size, first, **options):

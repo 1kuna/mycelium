@@ -8,7 +8,7 @@ The seed reaches jobs as a digest-pinned shared input. `exec` clones it into
 the attempt's MYCE_SCRATCH_DIR and checks the copy against the tree digest
 `pack` printed, so the job's writes never reach the seed or another job, a
 changed seed never reaches the build, and the copy goes with the attempt.
-Copy this file into the project. Usage: the Mycelium skill's references/go-cache.md.
+Copy this file into the project. See docs/environments.md#warm-go-build-cache.
 """
 import argparse
 import gzip

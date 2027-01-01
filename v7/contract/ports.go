@@ -246,6 +246,8 @@ type CompletionWebhook struct {
 	DiagnosticCode  string       `json:"diagnostic_code,omitempty"`
 	Reason          string       `json:"reason,omitempty"`
 	Next            string       `json:"next,omitempty"`
+
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
 }
 
 // CompletionDelivery names the local receiver and the entire wire payload.
@@ -260,7 +262,7 @@ type CompletionDelivery struct {
 func CompletionID(id string) string { return "job-completion/" + id }
 
 func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDelivery {
-	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
+	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs, CheckpointNotices: j.CheckpointNotices}
 	if j.State == StateFailed {
 		event.Hold, event.PieceHolds = j.Hold, j.PieceHolds
 		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, j.FailureAction()
@@ -403,6 +405,7 @@ type Staged struct {
 	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
 	// Models an ephemeral attempt read from the machine's cache, as REPO@REVISION.
 	SharedModels []string
+	SlowestInput InputSetup
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the
@@ -645,13 +648,14 @@ type Custody struct {
 type Exit struct {
 	Code           int
 	Signaled       bool
-	OOM            bool   // killed by the kernel or sampled memory enforcement
-	MemoryLimitHit bool   // the attempt's own cap caused the kill
-	DiskFull       bool   // supervisor setup could not allocate disk space
-	RAMPeak        uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
-	PutAway        bool   // the command didn't end: its worker asked for it to be saved whole, and it is
-	Cause          *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
-	At             time.Time
+	OOM            bool      // killed by the kernel or sampled memory enforcement
+	MemoryLimitHit bool      // the attempt's own cap caused the kill
+	DiskFull       bool      // supervisor setup could not allocate disk space
+	RAMPeak        uint64    // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	PutAway        bool      // the command didn't end: its worker asked for it to be saved whole, and it is
+	Cause          *Cause    // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
+	At             time.Time // the supervisor reported the tree's exit
+	MainAt         time.Time `json:",omitzero"` // main was observed exited before draining sidecars
 }
 
 // CauseExitUnknown is the host-class cause of an exit no record holds: the
@@ -850,6 +854,7 @@ type Overrides struct {
 	Inputs      map[string]string
 
 	RequireOSReason bool
+	NoToolHints     bool
 }
 
 // FileSweep is the two-stage retention interface for a single writer.

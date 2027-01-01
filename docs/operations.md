@@ -9,6 +9,20 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Send private workflow feedback
+
+```sh
+myce feedback <<'JSON'
+{"outcome":"Retrieve two finished jobs","observed":"I found the single-job result command first","impact":"I checked each job separately"}
+JSON
+```
+
+Use authenticated HTTPS for remote queues or HTTP on loopback. See
+`myce feedback --help` for fields and redaction guidance. A `received`
+receipt confirms queue storage. A `pending` receipt is saved locally and
+can be retried by a later report or `myce feedback flush` from the same
+account and queue profile.
+
 ## Review private workflow feedback
 
 On the queue's storage host, run `myce feedback review` as the queue service
@@ -169,8 +183,9 @@ full member with its own credential. The fleet token stays on the hub, unless
 [other machines may run the queue](#run-the-queue-on-more-than-one-machine): each
 of those has it too. Someone else who gets the line can only ask.
 
-The hub hands out its own program, and every kind in the approved signed release if
-it has one. For a kind it doesn't have, the line prints how to build `myce` there.
+The hub hands out its own program, the programs installed from a
+[source bundle](#build-for-a-mix-of-computers), and the programs in its approved
+signed release if it has one.
 With `myce` already on the new machine, `./myce attach` there finds the hub on the
 local network and prints a code to approve with `myce attach CODE`.
 
@@ -244,14 +259,31 @@ before the app trusts that identity. A relay or lookalike queue can't
 complete the exchange, and a failed proof voids the code. Discovery only finds
 addresses; it grants nothing.
 
-**By hand.** Copy a `myce` binary for the new
-machine and the hub's `~/.local/share/mycelium/queue/credentials.json` to it by
-private means such as `scp`. Build the binary on that machine,
-or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
-myce ./v7/cmd`; build a Mac binary on a Mac). Load the copy there with
-`set -a; . ./credentials.json; set +a`, run `./myce install worker --dry-run`
-and `./myce install worker`, then delete the copy. For later releases use
-[rolling fleet upgrades](#rolling-fleet-upgrades).
+#### Build for a mix of computers
+
+From the source checkout, build the programs the hub offers:
+
+```sh
+./scripts/build-hub.sh
+```
+
+On Linux the script builds for Linux x86-64 and ARM64. For a group that includes
+a Mac, run the script on an Apple Silicon Mac with the Xcode Command Line Tools.
+It builds all three programs there. If the hub is Linux, move the entire
+`artifacts/myce-hub` directory to it.
+
+From the parent directory of the bundle on the hub, run its own program to
+install the queue. For example, on Linux x86-64:
+
+```sh
+./myce-hub/myce-linux-amd64 install queue --attach-programs ./myce-hub
+```
+
+Use `myce-linux-arm64` on ARM64 Linux or `myce-darwin-arm64` on the Mac.
+The hub copies the programs into its local state. Use the matching bundle when
+updating a source-built hub. Run `~/.local/bin/myce attach` on the hub and paste
+the printed line on each newcomer. If a newcomer already has its own `myce`,
+it can also run `./myce attach` and give the hub owner the code it prints.
 
 ### 5. Verify
 
@@ -567,7 +599,10 @@ After that the root helper checks the Mac at every start, every five minutes
 and after each worker update. It keeps:
 
 - automatic login on and the screen lock off;
-- the Mac awake, and starting again after a power cut or a freeze;
+- the Mac and its display awake, and the Mac starting again after a power cut
+  or a freeze;
+- the worker's screen saver and the login window's screen saver off, with
+  automatic logout on inactivity disabled;
 - Remote Login, Screen Sharing and Wi-Fi on;
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
@@ -584,11 +619,18 @@ and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
 
-On a Mac that lists both settings in `pmset -g cap`, the installed manual
-describes `autorestart` as power-loss recovery and `autorestartatconnect` as
-starting when power is connected. Dedicated mode keeps `autorestart` enabled.
-A clean shutdown followed by reconnection is a separate test. Check it on the
-Mac before relying on automatic startup after a move.
+On Macs that list `autorestartatconnect` in `pmset -g cap`, dedicated mode
+sets **Start up when power is connected → Always**. Apple describes this as
+starting when power is reconnected, including after an outage. Macs without
+that option keep **Start up automatically after a power failure**
+(`autorestart`). Before relying on startup after a move, test reconnection
+after a clean shutdown on that Mac.
+[Apple Energy settings](https://support.apple.com/guide/mac-help/change-energy-settings-mchlp1168/mac)
+
+If the helper changes the startup setting, `myce dedicate --undo` restores the
+setting it recorded before the first change. On an existing dedicated Mac
+that switches from power-failure recovery to Always, that first reading is
+the setting in effect just before the switch.
 
 The login password is stored once, in the root-only file macOS itself uses for
 automatic login. Jobs run under other accounts, or under Seatbelt, which can't
@@ -598,7 +640,10 @@ Mac can use it, and its disk isn't encrypted.
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-also restores the sound settings from before.
+also restores the sound settings and any screen saver or inactivity logout
+preferences the helper changed. If a changed preference was originally
+unset, undo removes the value the helper wrote. Run undo before dedicating
+the same Mac under a different account.
 
 ### Enable plain macOS jobs
 
@@ -738,7 +783,9 @@ machine that moves its own jobs.
 
 The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
 donor and find a new donor by themselves. `myce status` shows these jobs like
-any others.
+any others. If a guest fails a PATH probe, the worker retries it. If the
+failure persists, check the guest service from the worker account and
+keep the queued job ID. Placement can resume after a successful probe.
 
 - Before a job starts, its whole environment is on the Mac, and so is whatever
   jobs of its kind used elsewhere. A first job of a new kind may still fetch a
@@ -1275,13 +1322,17 @@ process outside the queue.
 Between transfers, routine cleanup removes the largest eligible local files
 first, regardless of free space. A file qualifies when its NAS copy has been
 checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
-have passed since it was last named or uploaded. A later job can still use
-the NAS copy within its retention window. A checkpoint restore waits and
-reports the file-store outage if it needs a demoted copy while the share is
-unavailable. When local space falls
-below 100 GB or a quarter of a smaller disk, or a job or upload needs more
-room, the queue uses its pressure pass in age order and can demote held
-files or prepare new copies for later. The queue keeps local files for at least 30 minutes after
+have passed since it was last named or uploaded. The queue accepts a
+checkpoint only once each part is on its own disk. It keeps the previous
+generation until the worker uploads every missing local part. When
+the queue keeps refusing checkpoint uploads, job status and `myce wait`
+show the reason and the age of the last accepted save. If a final
+publication stops making progress, the worker releases the attempt
+and uses the last accepted save if the job resumes. A visiting queue
+follows the owners' storage rules. When local space falls below
+100 GB or a quarter of a smaller disk, or a job or upload needs more room,
+the pressure pass can also demote held files outside the live saves, or
+prepare new copies for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold
 file by its final name, reopens it with direct I/O, and checks size and SHA-256
 against the queue index. The hash catches damaged bytes even when the file's
@@ -1418,7 +1469,9 @@ not a read. Ephemeral jobs and machines that keep no data never prefetch. Backgr
 At startup and hourly the worker brings the store back inside the
 reservation, retries outstanding demand and prunes abandoned staging.
 Staging asks the same sweep for room. A build with unresolved process custody
-stays in place.
+stays in place. If a worker reports `installer_stop_failed`, drain it and
+check that the installer processes are gone before clearing the hold. Use
+the machine and attempt IDs in the hold to trace the reservation.
 
 An interrupted uv install starts with an empty environment and reuses
 the finished package downloads. Public registry pins in `requirements.txt`
@@ -1548,10 +1601,24 @@ pending. Binary convergence continues independently.
 
 After the queue and every expected worker reach the release, the deploy
 script runs `myce skill install` with the signed CLI it just built. It uses
-the release account's default agent folders, including `CODEX_HOME`.
+the release account's default agent folders. Codex uses the shared
+`~/.agents/skills` folder, even with a custom `CODEX_HOME`. After a
+successful shared install, unedited managed copies in `~/.codex/skills` and
+`$CODEX_HOME/skills` move to backups. An edited or unmanaged copy or one
+with extra files stays in place, with a reason in the installer output.
+Passing a folder to `myce skill install DIR` acts on that folder alone.
 A warning and `skill_refresh: failed` in the receipt mean the release still
-succeeded. An edited or unmanaged copy can stop the installer before later
-copies are reached. Check all copies after a warning.
+succeeded. The installer tries every default folder, and reports any that
+need attention. The installer stages the complete new bundle before moving
+the old folder into the agent's backup directory under
+`~/.local/share/mycelium/skill-backups/`, outside the skill search path.
+Legacy replacement folders with a valid Mycelium marker move there on
+refresh. Retired pages leave the active copy with the backup. Changed or
+missing bundled files require an explicit `--replace`. Extra files move
+with the old copy to a permanent backup, and the installer prints its path.
+Finder's `.DS_Store` files and Python's `__pycache__` directories do not
+affect refresh or backup retention. The installer keeps the newest automatic
+backup, and backups from explicit replacements stay until you remove them.
 
 Worker updates run under service accounts and leave agent folders alone.
 Check other accounts, computers and custom folders separately.
@@ -1579,6 +1646,13 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 - [Other recovery procedures](#other-recovery-procedures)
 
 ## Foreground and service control
+
+On a Linux computer without a working systemd user session, use
+`myce install queue --foreground` and `myce install worker --foreground` to
+write the local settings. Run the printed queue and worker commands in
+separate terminals, starting the queue first. To uninstall, stop the worker,
+run `myce uninstall` while the queue is still running, then stop the queue
+and run `myce uninstall --role queue`.
 
 `myce join` runs a worker with the installed settings, or those in
 `--config CONFIG`. Stop through the owning service manager or
@@ -1857,7 +1931,8 @@ identity, which it needed to become the queue. To make those useless:
 
 A machine that leaves gets nothing new. It deletes its copy when the queue tells
 it to. One that's cut off keeps the copy as it was then, and while its process
-still runs, the key to that copy.
+still runs, the key. Removing a machine doesn't change the key, so it opens later
+copies too. Step 4 changes it.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it

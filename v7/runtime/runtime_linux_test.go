@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,24 @@ import (
 
 	"mycelium/v7/contract"
 )
+
+func TestLaunchCheckCancelsWaitingForSystemctl(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nexec /bin/sleep 4\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	r := &Runner{cfg: Config{Slice: "myce-worker.service"}}
+	start := time.Now()
+	if err := r.CheckLaunch(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CheckLaunch: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cancel waited %s for systemctl", elapsed)
+	}
+}
 
 func coreCookie(pid int) (uint64, error) {
 	var cookie uint64
@@ -128,6 +147,32 @@ func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
 	}
 	if err := exec.CommandContext(t.Context(), exe).Run(); err != nil {
 		t.Fatalf("execute after the writer released the file: %v", err)
+	}
+}
+
+func TestCgroupKillConfirmsConcurrentRemoval(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ENODEV, syscall.EACCES} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			scans := 0
+			err := waitCgroupEmpty(func(file string) (map[string]uint64, error) {
+				if scans == 0 {
+					return map[string]uint64{"populated": 1}, nil
+				}
+				return nil, &os.PathError{Op: "read", Path: file, Err: errno}
+			}, func() error {
+				scans++
+				return nil
+			})
+			if scans != 1 {
+				t.Fatalf("checked for a stalled drain %d times, want 1", scans)
+			}
+			if errno == syscall.ENODEV && err != nil {
+				t.Fatalf("removed cgroup should prove exit: %v", err)
+			}
+			if errno == syscall.EACCES && !errors.Is(err, errno) {
+				t.Fatalf("unreadable cgroup should retain custody: %v", err)
+			}
+		})
 	}
 }
 

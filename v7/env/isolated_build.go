@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -565,6 +566,33 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// is sealed first, so it can't write unreserved space.
 	defer func() { release() }()
 	var mounted *buildVolume // nil while the build writes to the worker's own disk
+	var usedVolume bool
+	// Attempt-owned caches are removed with the attempt. Their cleanup has
+	// no shared cache recovery to fence a detached-but-still-open image.
+	backgroundEject := runtime.GOOS == "darwin" && !req.AttemptOnly && c.measurements == nil
+	committed := false
+	keepStage := func(rename func() error, bytes uint64) error {
+		written, probeErr := allocatedBytes(backing)
+		if probeErr != nil && mounted != nil {
+			written = mounted.written
+		}
+		// RecoverBuilds restores this allowance after a worker restart.
+		recordErr := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600)
+		if rename != nil {
+			if err := errors.Join(probeErr, recordErr); err != nil {
+				return err
+			}
+			return files.PublishWithStagingHold(hold, staging, written, bytes, rename)
+		}
+		// This copy is on the worker's disk, outside the staged mount.
+		// If it cannot be removed yet, keep it charged as private work.
+		if err := os.RemoveAll(publish); err != nil {
+			files.KeepPrivateHold(hold)
+			return errors.Join(err, recordErr)
+		}
+		files.KeepStagingHold(hold, staging, written)
+		return recordErr
+	}
 	finished := freeOnceCanceled(ctx, stage)
 	defer func() {
 		var pending *BuildCleanupPending
@@ -573,7 +601,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			// free: another build of it works in a folder of its own.
 			done := c.leaveBehind(stage)
 			free := func() {}
-			if mounted == nil {
+			if mounted == nil || runtime.GOOS == "darwin" {
 				free, release = release, free // it may still write what it was granted
 			}
 			pending.cleanup = func(ctx context.Context) error {
@@ -585,18 +613,34 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 				}
 				return err
 			}
-			if mounted == nil {
-				return
+			if mounted != nil {
+				if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
+					log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
+				}
 			}
-			// A stalled volume holds this no longer than its abort takes.
-			if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
-				log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
+		}
+		if runtime.GOOS == "darwin" && hold != nil && !committed {
+			switch {
+			case backgroundEject && usedVolume || pending != nil && mounted != nil:
+				if err := keepStage(nil, 0); err != nil {
+					log.Printf("worker: isolated environment %s: could not settle its staging hold: %.1024q", short(r.Key), err.Error())
+				}
+			case pending != nil:
+				files.KeepPrivateHold(hold) // the late installer can still use its host allowance
 			}
+		}
+		if pending != nil {
 			return // unfinished: its installer may be waiting on the volume
 		}
 		defer finished()
-		// A fresh, bounded detach can finish cleanup after cancellation
-		// interrupted the publication detach.
+		if backgroundEject && usedVolume {
+			free := release
+			release = func() {}
+			c.clearBuildStageLater(context.WithoutCancel(ctx), stage, func(ctx context.Context) error {
+				return removeBuildStage(ctx, stage)
+			}, free)
+			return
+		}
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
 			if ctx.Err() != nil {
 				log.Printf("worker: isolated environment %s: staging cleanup deferred: %.1024q", short(r.Key), cleanup.Error())
@@ -658,6 +702,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildPhase(name)
 		}
 	}
+	defer foregroundBuildPhase(req, "")
 	// The first size is a guess: a lock can leave out the size of its largest
 	// wheels. The volume takes more room from the machine as the installer needs
 	// it, for itself and for the copy it publishes. Near the end of that room,
@@ -686,7 +731,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	step := func(environ map[string]string, args ...string) error {
 		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
@@ -727,6 +771,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 		var err error
+		usedVolume = true
 		if mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.Share); err != nil {
 			if errors.Is(err, syscall.ENOSPC) {
 				return err
@@ -745,14 +790,18 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err := errors.Join(os.RemoveAll(volume), os.RemoveAll(backing)); err != nil {
 			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 		}
+		usedVolume = false
 		release()
 		return reserve()
 	}
 	var installed bool
 	var unpacked uint64 // the most that the archives so far take
 	linked := c.keepsWheels(req) && linkedRequirements(string(r.Files["requirements.txt"]))
-	// Nothing in this install writes more than its archives unpack to, and
-	// uv gets no archive before the machine has reserved that. The worker's
+	wheelOnly := c.keepsWheels(req) && publicPythonRecipe(r)
+	mixedLock := runtime.GOOS == "linux" && c.keepsWheels(req) && !wheelOnly &&
+		publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"], true) && publicWheelIn(r.Files["uv.lock"])
+	// uv gets no archive before the machine has reserved its unpacked
+	// contents and any copy that uv needs to install them. The worker's
 	// own disk takes it then, many times faster than a volume does, and
 	// the image needs no second copy.
 	installWheels := func(built *sourceWheels) error {
@@ -761,29 +810,44 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		budget := &wheelBudget{hold: hold, path: publish, write: write, unsized: staging, held: 2 * staging, total: stagingBase,
 			grew: func(held uint64) { c.recordBytes(sizeKey(r), held/2) }} // a build stopped from here on starts at this size
-		stop := budget.charge(volume, filepath.Join(image, "venv"))
 		err := step(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 		if err == nil {
+			budget.hardlinks = wheelHardlinks(environ)
+			stop := budget.charge(volume, environ["UV_PROJECT_ENVIRONMENT"])
 			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
 				logs: logs, run: step, budget: budget, built: built})
+			stop()
 		}
-		stop()
 		unpacked = budget.total
 		if err == nil && !installed {
 			return again()
 		}
 		return err
 	}
-	if c.keepsWheels(req) && publicPythonRecipe(r) || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
+	if wheelOnly || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
 		err = installWheels(nil)
 	}
-	if err == nil && !installed && linked {
+	if err == nil && !installed && (linked || mixedLock) {
 		// Only the packages without a wheel need the volume, which costs far
 		// more for each file. The rest is most of the image.
 		if err = mount(); err != nil {
 			return marker{}, err
 		}
-		built, failure := buildSourceWheels(ctx, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ, logs: logs, run: run})
+		in := pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ, logs: logs, run: run}
+		if c.sweep != nil {
+			in.reserveSource = func(path string, bytes uint64) (func(), error) {
+				hold, err := c.sweep.Reserve(write, contract.DiskWrite{Path: path, Bytes: bytes, NoEvict: true})
+				if err != nil {
+					return nil, err
+				}
+				return hold.Release, nil
+			}
+		}
+		build := buildSourceWheels
+		if mixedLock {
+			build = buildLockedSourceWheels
+		}
+		built, failure := build(ctx, in)
 		if err = failure; err == nil {
 			if err = again(); err == nil && built != nil {
 				m.CompiledHere = built.compiled
@@ -893,7 +957,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err == nil {
 		var reading contract.AttemptReading
 		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot, compileSeconds}, environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 	}
 	if err != nil {
@@ -982,13 +1045,25 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.copyBuildPublication(ctx, req.Share, publish, image, relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
-	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
-		if canceled := ctx.Err(); canceled != nil {
-			return marker{}, canceled
+	rename := os.Rename
+	if backgroundEject && hold != nil {
+		rename = func(from, to string) error {
+			err := keepStage(func() error { return os.Rename(from, to) }, m.Bytes)
+			committed = err == nil
+			return err
 		}
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
-	if err := c.publishImageTree(ctx, publish, m, logs); err != nil {
+	// The verified copy lives on the worker's disk. The old build volume
+	// cannot change it and can be cleared after publication on macOS.
+	if !backgroundEject {
+		if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
+			if canceled := ctx.Err(); canceled != nil {
+				return marker{}, canceled
+			}
+			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+		}
+	}
+	if err := c.publishImageTreeWithRename(ctx, publish, m, logs, rename); err != nil {
 		return marker{}, err
 	}
 	// Keep learned headroom for transient installer files on future rebuilds.

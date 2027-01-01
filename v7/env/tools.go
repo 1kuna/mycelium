@@ -151,11 +151,11 @@ func (p *ToolProbe) xcodeLauncher(name, path string) bool {
 
 // Activate selects the installed tools for this job. Keep explicit paths
 // first and other attempts independent.
-func (p *ToolProbe) Activate(job map[string]string, tools []string) ToolActivation {
+func (p *ToolProbe) Activate(job map[string]string, tools []string, hints ...string) ToolActivation {
 	var defaultDeveloper string
-	for _, name := range tools {
+	for _, name := range slices.Concat(tools, hints) {
 		if name == "metal" && p.metal != nil {
-			if job["DEVELOPER_DIR"] == "" {
+			if job["DEVELOPER_DIR"] == "" && slices.Contains(tools, name) {
 				defaultDeveloper = p.developer()
 				job["DEVELOPER_DIR"] = defaultDeveloper
 			}

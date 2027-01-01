@@ -61,8 +61,9 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   For failures, stderr gives the same next step as the completion webhook.
 - Fleet `--json` returns compact job and machine rows.
   `--sections jobs,machines` selects those sections and includes detailed
-  current machine rows. Fleet `--history` includes retained compact job rows,
-  the plan, idle slots and detailed machine rows.
+  current machine rows. `release_pending` counts ended or expired attempts
+  that still await confirmed release. Fleet `--history` includes retained
+  compact job rows, the plan, idle slots and detailed machine rows.
 - `myce status JOB_ID --history` prints the job's retained event ledger as
   one JSON document.
 - `myce status JOB_ID --json` includes the submitted start constraints in
@@ -105,6 +106,22 @@ mirror `code` and `deadline`. After expiry, the saved holds describe the
 last wait. The job, batch wait and completion carry recovery guidance in
 the top-level `next` field.
 
+For an `after:` job, compare `dependency.ready_at` with queue and assignment
+times to separate waiting for upstream files from waiting for a worker.
+Read `variant_advice` for possible routes, and use
+[placement preview](scheduling.md#live-portability-advice) to check a change.
+
+- `device_exclusive` describes a granted device. If absent, check for a grant.
+- Cite `extension.digest` for the exact registered extension that ran.
+- For pending model downloads, `hold.detail` can show bytes and an ETA.
+- In `memory_attempts`, `memory_peak` is measured use,
+  `memory_envelope` is the reservation with its source and per-pool GiB,
+  and `stop` gives the reason and readings behind an interruption.
+- For recipe failures use `environment_preparation` and the
+  [installer diagnostics](environments.md#cache-placement-and-failures).
+  A background build can fail before attempt 1. Check `build_seconds` for
+  build time and `started_at` for evidence that the command started.
+
 On a Mac worker, `myce status` also reports a local route failure (for
 example a blocked Local Network permission) even when the queue is down.
 
@@ -118,9 +135,28 @@ a `reason` it is unknown). Mycelium doesn't predict completion.
 `application_progress` echoes what the job wrote to `MYCE_PROGRESS_FILE`
 (stage, counts, `stale`). Checkpoint `progress` counts saved generations, not
 percent. `stall` means a running job has shown no sign of work for far longer
-than finished runs of the same project and name took. The job
-keeps running ([how it is judged](../skills/mycelium/references/waiting-detail.md#stalled-or-slow)).
-Before the command starts, `reason` says what the job is setting up and for how long.
+than finished runs of the same project and name took. The job keeps running.
+Before the command starts, `reason` says what it is setting up and for how long.
+
+### Stalled or slow
+
+Check `myce logs JOB_ID` and the CPU, disk and progress fields. The stall
+signal accounts for CPU, disk and GPU activity, log output and progress
+or checkpoint updates. It needs comparable history, so use an entry or a
+stable `--name` for the workload. Interactive jobs, jobs with logging
+disabled, and GPUs without activity readings cannot report a silence
+stall. A hung command that keeps computing or printing may look active.
+
+Read `quiet_seconds` alongside `cpu.waited_seconds`. A running job
+waiting for CPU can also report a stall when its wait exceeds the
+threshold. A downstream job can report a stall in its upstream job. A
+fan-out parent reports a stall only when every unfinished piece has stalled.
+Setup time appears separately in `reason`. If compact wait
+exits 5 for a stall, use `myce wait --verbose JOB_ID` to keep following it.
+See the [stall contract](v7/spec.md#22-jobs) for thresholds.
+
+### Find the outcome later
+
 `myce status --project PROJECT --since 24h` counts a project's jobs and lists
 what failed or stalled, and the results whose [rebuilt form](scheduling.md#historical-gpu-translation)
 was found wrong later.

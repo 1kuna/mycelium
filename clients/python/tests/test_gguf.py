@@ -1,5 +1,7 @@
 import importlib.util
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -35,7 +37,8 @@ class GGUFTests(unittest.TestCase):
         self.info["siblings"].extend(map(shard, ["model.py", "mtp-Example-Q4_K_M.gguf",
                                                  "mmproj-Example-Q4_K_M.gguf", "Example-Q4_K.gguf"]))
         self.assertEqual(self.model.select(self.info), dict(repo=self.model.repo,
-                                                            revision=self.model.revision, files=self.files))
+                                                            revision=self.model.revision,
+                                                            files=[*self.files, "mmproj-Example-Q4_K_M.gguf"]))
         self.assertEqual(self.model.pins(self.info), dict(repo=self.model.repo, revision=self.model.revision,
                          quantization="Q4_K_M", files=[dict(name=name, size_bytes=100, sha256="a" * 64)
                                                       for name in self.files]))
@@ -43,6 +46,23 @@ class GGUFTests(unittest.TestCase):
         with self.assertRaises(Refusal) as raised:
             Model.parse(self.body).select(self.info)
         self.assertEqual(raised.exception.details["quantizations"], ["Q4_K", "Q4_K_M"])
+
+    def test_projector_prefers_matching_quantization_and_requires_a_pin(self):
+        projectors = [shard("mmproj-Example-F16.gguf"), shard("mmproj-Example-Q4_K_M.gguf")]
+        self.info["siblings"].extend(projectors)
+        self.assertEqual(self.model.select(self.info)["files"][-1], projectors[1]["rfilename"])
+        self.info["siblings"].remove(projectors[1])
+        self.assertEqual(self.model.select(self.info)["files"][-1], projectors[0]["rfilename"])
+        projectors[0]["lfs"] = {}
+        with self.assertRaisesRegex(Refusal, "projector needs a size and SHA-256"):
+            self.model.select(self.info)
+
+    def test_projector_increases_both_budgets(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(llama, "footprint", return_value=(500, 100)):
+            projector = Path(tmp, "mmproj.gguf")
+            projector.write_bytes(b"GGUF")
+            self.assertEqual(llama.reservation([]), (1012, 1124))
+            self.assertEqual(llama.reservation([], projector), (2037, 1637))
 
     def test_pinned_and_verified(self):
         for invalid in (dict(sha="b" * 40), dict(id="elsewhere/Example"), dict(private=True),
@@ -58,8 +78,6 @@ class GGUFTests(unittest.TestCase):
     def test_publisher_encoding_identity_uses_the_pinned_header(self):
         from hashlib import sha256
         import struct
-        import tempfile
-        from pathlib import Path
         from mycelium.qualification import digest
         from mycelium.qualification_gguf import verify_encodings
 
@@ -206,7 +224,6 @@ class GGUFTests(unittest.TestCase):
         unpack.assert_not_called()
 
     def test_runtime_archive_is_removed_after_checksum_failure(self):
-        import tempfile
         from io import BytesIO
         with (tempfile.TemporaryDirectory() as tmp,
               patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_GPU_COUNT="1"),

@@ -190,7 +190,7 @@ func TestUnifiedGPUQueue(t *testing.T) {
 		if h == nil || h.Kind != contract.ReasonWaitingForRoom || h.By != nil {
 			t.Fatalf("hold: %+v", h)
 		}
-		for _, text := range []string{"48.0 GiB of RAM free at once", "9.0 GiB is free", "61.0 GiB more is file cache", a.ID} {
+		for _, text := range []string{"48.0 GiB of RAM free at once", "9.0 GiB is free", "61.0 GiB more is file cache"} {
 			if !strings.Contains(h.Detail, text) {
 				t.Errorf("%q does not say %q", h.Detail, text)
 			}

@@ -948,6 +948,30 @@ func (q *Queue) HeldFiles() map[string]bool {
 	return q.held()
 }
 
+// NeedsLocalFile reports checkpoints an unfinished job can resume from.
+func (q *Queue) NeedsLocalFile(sha string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, j := range q.jobs {
+		if !j.State.Terminal() && slices.ContainsFunc(j.SavedFiles(), func(ref contract.FileRef) bool { return ref.SHA256 == sha }) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckpointNeedsUpload reports a part that a worker was asked to resend.
+func (q *Queue) CheckpointNeedsUpload(sha string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, a := range q.attempts {
+		if a.EndedAt == nil && slices.ContainsFunc(a.Sending, func(ref contract.FileRef) bool { return ref.SHA256 == sha }) {
+			return true
+		}
+	}
+	return false
+}
+
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {
@@ -1092,25 +1116,51 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if q.cfg.Blobs == nil {
 		return false, nil
 	}
+	reused, err := q.ReuseFiles(ctx, []contract.FileRef{ref}, q.cfg.Blobs.Stat)
+	return len(reused) != 0, err
+}
+
+// ReuseFiles renews the retention age of confirmed bytes in one durable
+// decision. The caller supplies the store's presence check, which runs
+// outside the decision lock and must verify the exact file identity.
+func (q *Queue) ReuseFiles(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
 	q.mu.RLock()
 	epoch := q.beginFileCheck()
 	q.mu.RUnlock()
 	defer q.endFileCheck(epoch)
-	ok, err := q.cfg.Blobs.Stat(ctx, ref)
-	if err != nil || !ok {
-		return false, err
+	var reused []contract.FileRef
+	for _, ref := range refs {
+		ok, err := present(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			reused = append(reused, ref)
+		}
+	}
+	if len(reused) == 0 {
+		return nil, nil
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	// A sender asks again when the answer is slow. Committing for each request
 	// it gave up on would make the queue slower still.
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, err
 	}
-	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
-		return false, err
+	for _, ref := range reused {
+		if q.fileFenced(ref, epoch) {
+			return nil, reupload("file", "file", ref)
+		}
 	}
-	return true, q.seeFile(ref, false)
+	err := q.tx(func(w *txn) error {
+		w.nameFor(nil, reused...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return reused, nil
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever

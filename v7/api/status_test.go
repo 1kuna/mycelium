@@ -55,6 +55,28 @@ func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T)
 	}
 }
 
+func TestStatusReportsPackageCapabilities(t *testing.T) {
+	v := statusFixture()
+	machine := &v.Machines[0]
+	machine.Inventory.Fingerprint = "test-worker"
+	machine.Inventory.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
+	m := Status(v, nil).Machines[0]
+	if m.IsolatedPythonBuilds != contract.IsolatedBuildProbePending || m.NPMCacheProtection != "requires bubblewrap (bwrap)" {
+		t.Fatalf("missing package prerequisites: %+v", m)
+	}
+	machine.Inventory.Sandbox = []string{"bwrap"}
+	machine.Inventory.IsolatedEnvironmentBuilds = "ready"
+	m = Status(v, nil).Machines[0]
+	if m.IsolatedPythonBuilds != "ready" || m.NPMCacheProtection != "ready" {
+		t.Fatalf("missing ready capabilities: %+v", m)
+	}
+	machine.Silent = true
+	m = Status(v, nil).Machines[0]
+	if m.IsolatedPythonBuilds != "" || m.NPMCacheProtection != "" {
+		t.Fatalf("reported stale capabilities: %+v", m)
+	}
+}
+
 func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T) {
 	v := statusFixture()
 	v.Machines[1].Version = "v7.0.1"
@@ -158,6 +180,27 @@ func TestJobPriorityVisibleOrder(t *testing.T) {
 		if status.Jobs[i].ID != id || health.Waiting[i].ID != id || health.Waiting[i].Priority != status.Jobs[i].Priority {
 			t.Fatalf("rank %d: %+v %+v", i, status.Jobs, health.Waiting)
 		}
+	}
+}
+
+func TestStatusCountsUnreasonedSystemTargets(t *testing.T) {
+	linux := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "linux", Arch: "arm64"}}
+	for _, tc := range []struct {
+		name string
+		spec contract.Spec
+		want bool
+	}{
+		{"one system across two architectures", contract.Spec{Targets: linux}, true},
+		{"reasoned gate", contract.Spec{Targets: linux, RequirementReasons: map[string]string{"target": "native coverage"}}, false},
+		{"backend only", contract.Spec{Targets: []contract.ExecutionTarget{{Platform: "cpu"}}}, false},
+		{"two systems", contract.Spec{Targets: append(slices.Clone(linux), contract.ExecutionTarget{OS: "darwin"})}, false},
+		{"native extension", contract.Spec{Targets: linux, Extension: "fixture@1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unreasonedPin(tc.spec); got != tc.want {
+				t.Fatalf("unreasoned pin = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 

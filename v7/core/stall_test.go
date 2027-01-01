@@ -102,6 +102,81 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	submit(work)
 	finish(start()[0], 5*time.Second)
 
+	e.blobs.add(ref(1), ref(2), ref(3))
+	short := spec("sh", "-c", "exec sh ./task.sh", "myce-git", "ignored")
+	short.Name, short.Class, short.AuthoringOrigin = "sh", work.Class, "adapter"
+	short.Files = contract.FileManifest{contract.SourceBundle: ref(3), "task.sh": ref(1)}
+	for range 10 {
+		j := submit(short)
+		refs = start()
+		if len(refs) != 1 {
+			t.Fatalf("short run did not start: %+v", e.job(j.ID))
+		}
+		finish(refs[0], 2*time.Second)
+	}
+
+	other := short
+	other.Name = "different-task"
+	other.Files = contract.FileManifest{contract.SourceBundle: ref(3), "task.sh": ref(2)}
+	unrelated := submit(other)
+	refs = start()
+	quiet(time.Minute, refs...)
+	if got := stalls(unrelated.ID)[0]; got != nil {
+		t.Fatalf("another named job supplied stall history: %+v", got)
+	}
+	finish(refs[0], time.Minute)
+
+	for _, tc := range []struct {
+		name, origin string
+		command      []string
+	}{
+		{"", "", []string{"sh", "./task.sh"}},
+		{"command", "adapter", []string{"sh", "-c", "exec \"$@\"", "myce-git", "python3", "a.py"}},
+		{"sh", "command", []string{"sh", "./task.sh"}},
+		{"python3", "command", []string{"/usr/bin/python3", "a.py"}},
+		{"bash", "command", []string{"bash", "./task.sh"}},
+	} {
+		generic := short
+		generic.Name, generic.AuthoringOrigin, generic.Run.Command = tc.name, tc.origin, tc.command
+		submit(generic)
+		finish(start()[0], time.Second)
+
+		generic.Run.Command = slices.Clone(tc.command)
+		generic.Run.Command[len(tc.command)-1] = "other-task"
+		job := submit(generic)
+		refs = start()
+		quiet(time.Minute, refs...)
+		if got := stalls(job.ID)[0]; got != nil {
+			t.Fatalf("shared name %q supplied stall history: %+v", tc.name, got)
+		}
+		finish(refs[0], time.Minute)
+	}
+
+	edited := other
+	edited.Name = short.Name
+	edited.Run.Command = []string{"sh", "-c", "sleep 12", "myce-git", "ignored"}
+	healthy := submit(edited)
+	refs = start()
+	quiet(12*time.Second, refs...)
+	if got := stalls(healthy.ID)[0]; got != nil {
+		t.Fatalf("healthy replacement reported as stalled: %+v", got)
+	}
+	finish(refs[0], 12*time.Second)
+
+	edited.Run.Command = []string{"sh", "-c", "exec sh ./task.sh --seed 2", "myce-git", "ignored"}
+	stuck := submit(edited)
+	refs = start()
+	floor := 2 * contract.SilentPeriods * contract.IdlePeriod
+	quiet(floor, refs...)
+	if got := stalls(stuck.ID)[0]; got != nil {
+		t.Fatalf("stalled at the reporting floor: %+v", got)
+	}
+	quiet(floor+time.Second, refs...)
+	if got := stalls(stuck.ID)[0]; got == nil || got.Runs != 11 {
+		t.Fatalf("edited task lost its history: %+v", got)
+	}
+	finish(refs[0], time.Minute)
+
 	work.Outputs = map[string]string{"out.txt": "out.txt"}
 	hung := submit(work)
 	after := spec("after")
@@ -151,7 +226,10 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	}
 
 	work.Outputs = nil
-	work.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	work.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{
+		{Key: "a", Args: []string{"--seed", "1"}},
+		{Key: "b", Args: []string{"--seed", "2"}},
+	}}
 	parent := submit(work)
 	others := refs
 	refs = start(others...)[2:]

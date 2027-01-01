@@ -907,6 +907,21 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.send()).status, 503 if status == 503 else 400)
                 self.assertEqual(len(self.calls), count)
 
+    async def test_responses_forwards_image_parts_and_text_only_refusal(self):
+        image = "data:image/png;base64,AA=="
+        self.body["input"][0]["content"].append(dict(type="input_image", image_url=image, detail="auto"))
+        self.body["input"][0]["content"].append(dict(type="input_text", text="Read the text."))
+        reply = await self.send()
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(self.calls[-1][1]["messages"][0]["content"], [
+            dict(type="text", text="Find 3"), dict(type="image_url", image_url=dict(url=image)),
+            dict(type="text", text="Read the text."),
+        ])
+        self.status, self.conflict = 422, {"code": "image_unsupported"}
+        reply = await self.send()
+        self.assertEqual(reply.status, 400)
+        self.assertIn("does not support image input", await reply.text())
+
     async def picker(self):
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium import picker
@@ -918,6 +933,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_picker_filters_catalog_and_routes_each_model(self):
         from mycelium import picker
         self.rows.append(dict(model="second", context=64000, on_demand=True, state="not_loaded",
+                              input_modalities=["text", "image"],
                               coverage=[dict(context=64000, features=["chat", "stream"]),
                                         dict(context=32000, features=["chat", "stream", "tools", "reasoning-medium"])]))
         self.rows.append(dict(model="chat-only", context=8192, coverage=[]))
@@ -929,6 +945,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["context_window"] for m in models], [272000, 32000])
         self.assertEqual(models[0]["supported_reasoning_levels"], [])
         self.assertEqual(models[1]["default_reasoning_level"], "medium")
+        self.assertEqual([m["input_modalities"] for m in models], [["text"], ["text", "image"]])
         home = self.root / "dedicated"
         picker.setup(home, 12345, models)
         self.assertEqual(json.loads((home / "models.json").read_text())["models"], models)

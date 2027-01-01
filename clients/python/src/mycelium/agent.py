@@ -85,6 +85,21 @@ def chat_tools(body):
     return list(tools.values()), names
 
 
+def chat_content(parts):
+    if not any(part.get("type") == "input_image" for part in parts):
+        return "\n".join(part["text"] for part in parts)
+    content = []
+    for part in parts:
+        if part.get("type") == "input_image":
+            url = part.get("image_url")
+            if not isinstance(url, str):
+                raise ValueError("Send images as base64 image data URLs.")
+            content.append(dict(type="image_url", image_url=dict(url=url)))
+        else:
+            content.append(dict(type="text", text=part["text"]))
+    return content
+
+
 def chat_request(body, model, context, *, map_effort=True):
     if body["model"] != model:
         raise ValueError(f"This session requires model alias {model!r}.")
@@ -96,11 +111,12 @@ def chat_request(body, model, context, *, map_effort=True):
         kind = item["type"]
         if kind == "message":
             role = "system" if item["role"] == "developer" else item["role"]
-            text = "\n".join(part["text"] for part in item["content"])
-            if role == "system" and messages and messages[-1]["role"] == role:
-                messages[-1]["content"] += "\n" + text
+            content = chat_content(item["content"])
+            if (role == "system" and isinstance(content, str) and messages and messages[-1]["role"] == role
+                    and isinstance(messages[-1]["content"], str)):
+                messages[-1]["content"] += "\n" + content
             else:
-                messages.append(dict(role=role, content=text))
+                messages.append(dict(role=role, content=content))
         elif kind == "reasoning":
             continue  # Responses reasoning items are not Chat messages.
         elif kind in ("function_call", "tool_search_call"):
@@ -116,7 +132,7 @@ def chat_request(body, model, context, *, map_effort=True):
         elif kind in ("function_call_output", "tool_search_output"):
             output = json.dumps(item["tools"]) if kind == "tool_search_output" else item["output"]
             if isinstance(output, list):
-                output = "\n".join(part["text"] for part in output)
+                output = chat_content(output)
             messages.append(dict(role="tool", tool_call_id=item["call_id"], content=output))
         else:
             raise ValueError("Unsupported input: " + kind)
@@ -364,9 +380,9 @@ def session_window(row, config):
     return window
 
 
-def catalog_entry(model, context, levels):
+def catalog_entry(model, context, levels, *, vision=False):
     return dict(
-        slug=model, display_name=model, context_window=context, input_modalities=["text"],
+        slug=model, display_name=model, context_window=context, input_modalities=["text", "image"] if vision else ["text"],
         supported_reasoning_levels=levels,
         shell_type="unified_exec", visibility="list", supported_in_api=True, priority=0,
         support_verbosity=False, truncation_policy=dict(mode="tokens", limit=10000),
@@ -376,7 +392,7 @@ def catalog_entry(model, context, levels):
     )
 
 
-def configure(home, source, servers, address, auth_file, model=MODEL, context=CONTEXT, *, max_turn_seconds=0):
+def configure(home, source, servers, address, auth_file, model=MODEL, context=CONTEXT, *, max_turn_seconds=0, vision=False):
     """Snapshot user settings. Codex alone loads project config and resolves trust."""
     config = source / "config.toml"
     settings = tomllib.loads(config.read_text()) if config.is_file() else {}
@@ -404,7 +420,7 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
         dict(effort=level, description=f"Uses {target}" if model == MODEL and level != target else level.title())
         for level, target in EFFORTS.items()
     ]
-    entry = catalog_entry(model, context, levels)
+    entry = catalog_entry(model, context, levels, vision=vision)
     catalog.write_text(json.dumps(dict(models=[entry])))
     auth = dict(command="/bin/cat", args=[str(auth_file)], refresh_interval_ms=0)
     provider = dict(name="Mycelium", base_url=address, wire_api="responses",
@@ -421,7 +437,7 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
         "-c", f"model_context_window={context}",
         "-c", f"model_catalog_json={json.dumps(str(catalog))}",
         "-c", 'web_search="disabled"',
-        "-c", "features.view_image=false", "-c", "features.image_generation=false",
+        "-c", f"features.view_image={str(vision).lower()}", "-c", "features.image_generation=false",
     ]
 
 
@@ -514,7 +530,7 @@ async def launch(args, home, lock):
                 auth_file.write(token.encode())
                 auth_file.flush()
                 flags = configure(home, source, args.mcp, address, auth_file.name, args.model, context,
-                                  max_turn_seconds=turn_seconds)
+                                  max_turn_seconds=turn_seconds, vision="image" in row.get("input_modalities", ()))
                 cmd = ["codex", "--no-daemon", *flags]
                 if args.config:
                     cmd.extend(["-c", args.config])

@@ -330,7 +330,7 @@ func init() {
 	allow[contract.Inventory]("Forms", formKind)
 	allow[contract.Inventory]("FormVersion", opaque)
 	allow[contract.Inventory]("IsolatedEnvironmentBuilds", oneOf("ready", contract.IsolatedBuildProbePending, contract.IsolatedViewsPending))
-	allow[contract.Inventory]("WheelImageViewFailure", present)
+	allow[contract.Inventory]("WheelImageViewFailure DarwinPlainJobFailure", present)
 	allow[contract.ExecutionLane]("From", machineID)
 	allow[contract.ExecutionLane]("RAMPool", resource)
 	allow[contract.ExecutionLane]("Tools ToolsAsked ToolVersions Features", opaque)

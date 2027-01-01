@@ -1062,12 +1062,19 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 		t.Fatalf("normal work for idle time only: %v", err)
 	}
 	s.Preemptible, s.ReplicaSpare = false, false
-	s.JobPriority = "low"
+	s.Class, s.Priority = s.EffectiveClass(), "low"
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_priority_invalid" {
 		t.Fatalf("unsafe low: %v", err)
 	}
 	s.Preemptible, s.ReplicaSpare = true, true
 	j := e.submit(s)
+	if j.Spec.Class != s.Class || j.Spec.JobPriority != "low" {
+		t.Fatalf("scheduling spelling changed class or priority: %+v", j.Spec)
+	}
+	s.Priority, s.JobPriority = "", "low"
+	if got := e.submit(s); got.ID != j.ID {
+		t.Fatalf("canonical spelling created a second job: %s != %s", got.ID, j.ID)
+	}
 	req := contract.PriorityRequest{Project: "other", Priority: "urgent"}
 	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); code(err) != "job_project_mismatch" {
 		t.Fatalf("wrong owner: %v", err)
@@ -1136,11 +1143,16 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	if d == nil || !d.Save {
 		t.Fatal("yield did not stop with save")
 	}
-	if err := e.complete("m1", "s1", r, false, contract.OutcomePlanned, nil); err != nil {
-		t.Fatal(err)
-	}
+	notice := "Save 1 was not kept."
+	must(t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1",
+		Chunks: []contract.LogChunk{{Ref: r, Text: notice}}}))
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: r, Machine: "m1", Session: "s1",
+		Outcome: contract.OutcomePlanned, Released: true, CheckpointNotices: []string{notice}}))
 	e.tick() // publish a plan that includes the pause
 	paused := e.job(j.ID)
+	if !slices.Equal(paused.CheckpointNotices, []string{notice}) {
+		t.Fatalf("paused checkpoint notices = %v", paused.CheckpointNotices)
+	}
 	if paused.State != contract.StatePaused || paused.Losses != 0 || paused.Hold == nil || paused.Hold.Detail != "owner" {
 		t.Fatalf("after yield: %+v", paused)
 	}
@@ -1152,6 +1164,15 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	got := e.job(j.ID)
 	if got.State != contract.StateRunning || next.Attempt != r.Attempt+1 || got.Hold != nil || got.Pause != nil || got.Reason != "" {
 		t.Fatalf("after the next grant: %+v", got)
+	}
+	must(t, e.complete("m1", "s1", next, true, contract.OutcomeAccepted, nil))
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || len(got.CheckpointNotices) != 0 {
+		t.Fatalf("successful retry has state %s and notices %v", got.State, got.CheckpointNotices)
+	}
+	rows, err := e.q.Logs(e.ctx, j.ID, 0)
+	must(t, err)
+	if !slices.ContainsFunc(rows, func(row contract.Log) bool { return row.Attempt == r.Attempt && row.Text == notice }) {
+		t.Fatalf("original attempt notice missing from logs: %v", rows)
 	}
 }
 
@@ -1360,6 +1381,67 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	must(t, err)
 	if slices.Contains(gone, ref(7)) {
 		t.Fatal("swept a dependent's input")
+	}
+}
+
+func TestDirectoryOutputKeepsProducerResult(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	producer := spec("report")
+	producer.Outputs = map[string]string{"report": "results"}
+	producer.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	e.blobs.add(ref(1))
+	p := e.submit(producer)
+	complete := func(attempt contract.AttemptRef) {
+		t.Helper()
+		must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+	}
+	first := e.start("m1", "s1")
+	complete(first)
+	pieces := []string{"a", "b"}
+	if first.Job == p.FanOut.Children[1] {
+		pieces = []string{"b", "a"}
+	}
+
+	pieceUse := spec("use-piece")
+	pieceUse.After = &contract.PieceDependency{Job: p.ID, Piece: pieces[0], Outputs: map[string]string{"input": "report"}}
+	checkFailedBinding := func(id string) {
+		t.Helper()
+		got := e.job(id)
+		if got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" || got.Starts != 0 ||
+			!strings.Contains(got.Reason, "producer has no accepted file") {
+			t.Fatalf("file binding to a directory: %+v", got)
+		}
+	}
+	checkFailedBinding(e.submit(pieceUse).ID)
+
+	gather := spec("gather")
+	gather.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"first": "a/report", "second": "b/report"}}
+	waiting := e.submit(gather)
+	complete(e.start("m1", "s1"))
+	checkFailedBinding(waiting.ID)
+
+	got := e.job(p.ID)
+	if got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 ||
+		got.OutputRefs["a/report/summary"] != ref(1) || got.OutputRefs["b/report/summary"] != ref(1) {
+		t.Fatalf("producer folders were not kept: %+v", got)
+	}
+}
+
+func TestDirectoryOutputDoesNotMatchFileReference(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	producer := spec("report")
+	producer.Outputs = map[string]string{"report": "results"}
+	producer.Reference = contract.FileManifest{"report": ref(2)}
+	e.blobs.add(ref(1), ref(2))
+	p := e.submit(producer)
+	attempt := e.start("m1", "s1")
+	must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+	got := e.job(p.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "reference_mismatch" ||
+		!strings.Contains(got.Reason, `project reference requires a file at "report"`) || len(got.OutputRefs) != 0 {
+		t.Fatalf("file reference to a directory: %+v", got)
 	}
 }
 
@@ -3041,6 +3123,144 @@ func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 	if got := e.job(j.ID); got.Attempt != 1 || got.Starts != 0 || got.Losses != 0 || !got.ReleaseConfirmed {
 		t.Fatalf("unsafe grant not retired cleanly: %+v", got)
 	}
+}
+
+func TestEnvironmentCoverageAcrossPlacement(t *testing.T) {
+	t.Parallel()
+	linux := inventory
+	mac := inventory
+	mac.Kind.OS, mac.Kind.Arch, mac.Sandbox = "darwin", "arm64", []string{"seatbelt"}
+	for _, tc := range []struct {
+		name           string
+		backend, lock  string
+		files          map[string][]byte
+		linuxOK, macOK bool
+	}{
+		{"uv", "uv", "uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\nsupported-markers = [\"sys_platform == 'darwin' and platform_machine == 'arm64'\"]"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1.0'"),
+		}, false, true},
+		{"unknown uv", "uv", "uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\nsupported-markers = [\"python_version >= '3.12'\"]"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1.0'"),
+		}, true, true},
+		{"pixi", "pixi", "pixi.lock", map[string][]byte{
+			"pixi.toml": []byte("[workspace]\nplatforms = ['linux-64']"),
+			"pixi.lock": []byte("version: 7\nenvironments: {}\npackages: []"),
+		}, true, false},
+		{"node", "npm", "package-lock.json", map[string][]byte{
+			"package.json":      []byte("{}"),
+			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+			"pixi.toml":         []byte("[workspace]"),
+			"pixi.lock":         []byte("version: 7\nenvironments: {default: {packages: {linux-64: []}}}\npackages: []"),
+		}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec("true")
+			s.Environment = contract.Environment{Backend: tc.backend, LockFile: tc.lock, Files: tc.files}
+			if tc.backend == "uv" {
+				s.Environment.Python = "3.12"
+			}
+			variants, err := buildenv.Variants(s, nil)
+			must(t, err)
+			buildenv.ApplyLockTargets(variants, buildenv.FrozenLockTargets(s))
+			j := contract.JobView{ID: "job", Project: s.Project, Class: s.EffectiveClass(), State: contract.StateQueued,
+				Ready: true, Queued: t0, Variants: variants, Work: "fixture"}
+			for _, laptop := range []struct {
+				inv  contract.Inventory
+				want bool
+			}{{linux, tc.linuxOK}, {mac, tc.macOK}} {
+				t.Run(laptop.inv.Kind.OS, func(t *testing.T) {
+					m := contract.MachineView{ID: "laptop", Inventory: laptop.inv, Fresh: true, Lending: true, Role: "node",
+						Sample: contract.Sample{At: t0, FreeCPUs: 8,
+							Pools: []contract.Pool{{Name: "ram", CapacityBytes: laptop.inv.RAMBytes, FreeBytes: 30 << 30}}}}
+					snapshot := contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}}
+					preview := previewSpec(t, contract.View{At: t0, Machines: snapshot.Machines}, s)
+					if len(preview.Targets) != 1 || preview.Targets[0].Eligible != laptop.want {
+						t.Fatalf("preview: %+v", preview)
+					}
+					planner := pour.New()
+					plan := planner.Plan(snapshot)
+					if (len(plan.Starts) == 1) != laptop.want {
+						t.Fatalf("plan starts: %+v, reasons: %+v", plan.Starts, plan.Reasons)
+					}
+					if got := allowsEnvironment(&m.Inventory, variants[0]); got != laptop.want {
+						t.Fatalf("environment admission = %v, want %v", got, laptop.want)
+					}
+					start := contract.Start{Job: j.ID, Variant: 0, Machine: m.ID}
+					if laptop.want {
+						start = plan.Starts[0]
+					}
+					delivery := planner.(contract.Deliverer).Delivery(t0, snapshot.Policy, m, snapshot.Jobs)
+					if reason, _ := delivery.Check(start); (reason == "") != laptop.want ||
+						!laptop.want && reason != preview.Targets[0].Reason {
+						t.Fatalf("delivery %q disagreed with preview %q", reason, preview.Targets[0].Reason)
+					}
+
+					// Check the same route when it needs an isolated build
+					// before a grant and the worker can prepare it.
+					cold := j
+					cold.Variants = slices.Clone(variants)
+					image := *cold.Variants[0].Environment
+					image.ImageKey = image.Key
+					cold.Variants[0].Environment = &image
+					m.Inventory.IsolatedEnvironmentBuilds = "ready"
+					m.Prewarm, m.SetupPermits = true, 1
+					m.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+						TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 80 << 30, LentBytes: 100 << 30}}
+					snapshot.Machines[0], snapshot.Jobs[0] = m, cold
+					coldPlan := planner.Plan(snapshot)
+					delivery = planner.(contract.Deliverer).Delivery(t0, snapshot.Policy, m, snapshot.Jobs)
+					if built, staged := coldPlan.Build(m.ID, image.Key) != nil, delivery.CanStage(cold, image.Key); built != laptop.want || staged != laptop.want {
+						t.Fatalf("preparation planned=%v deliverable=%v, want %v", built, staged, laptop.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := spec("true")
+	s.Environment = contract.Environment{Backend: "pixi", LockFile: "pixi.lock", Files: map[string][]byte{
+		"pixi.toml": []byte("[workspace]\nplatforms = ['osx-arm64']"),
+		"pixi.lock": []byte("version: 7\nenvironments: {}\npackages: []"),
+	}}
+	oldSpec, err := s.PrepareJob()
+	must(t, err)
+	old := &store.Job{ID: "before-upgrade", Spec: oldSpec, State: contract.StateQueued, Queued: t0, WaitingSince: t0}
+	must(t, e.q.write(func(tx *store.Tx) error { return tx.PutJob(old) }))
+	e.cfg.Variants = buildenv.Variants
+	e.reopen()
+
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	s.SubmissionKey = "platform-coverage"
+	job := e.submit(s)
+	linux := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	check := func() {
+		t.Helper()
+		e.q.mu.RLock()
+		defer e.q.mu.RUnlock()
+		for _, id := range append([]string{job.ID}, e.q.jobs[job.ID].Children...) {
+			vs := e.q.variants[id]
+			if len(vs) != 1 || vs[0].EnvironmentBlocker(linux) == "" || vs[0].EnvironmentBlocker(mac) != "" {
+				t.Fatalf("wrong frozen coverage for %s: %+v", id, vs)
+			}
+		}
+		vs := e.q.variants[old.ID]
+		if len(vs) != 1 || vs[0].EnvironmentBlocker(linux) != "" || vs[0].EnvironmentBlocker(mac) != "" {
+			t.Fatalf("legacy job eligibility changed: %+v", vs)
+		}
+	}
+	check()
+	e.reopen()
+	if retry := e.submit(s); retry.ID != job.ID {
+		t.Fatalf("restored submission key changed %s to %s", job.ID, retry.ID)
+	}
+	check()
 }
 
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
@@ -4950,6 +5170,12 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if d := find(reply, contract.ActStart); d != nil {
 		t.Fatalf("successor received a start without a RAM reading: %+v", d)
 	}
+	reply, err = e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", SupportsSharedHost: true,
+		Sample: contract.Sample{At: e.clock.Now(), LauncherPending: true, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+	if err != nil || find(reply, contract.ActStart) != nil {
+		t.Fatalf("queue offered a grant before the launcher was ready: %+v, %v", reply, err)
+	}
 	reply = e.checkin("m1", "s2")
 	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
 		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
@@ -6500,6 +6726,46 @@ func TestOptInTranslationRechecksResidency(t *testing.T) {
 			e.tick()
 			if d := checkin(); d == nil || d.Ref.Job != j.ID || d.Launch.Variant.Form == nil || d.Launch.Variant.Form.Kind != contract.FormCUDAOnMetal {
 				t.Fatalf("expected a translated launch after lifting the restriction, got %+v", d)
+			}
+		})
+	}
+}
+
+func TestDarwinStorageFailureWithdrawsStartOffers(t *testing.T) {
+	for _, resend := range []bool{false, true} {
+		t.Run(fmt.Sprint("resend=", resend), func(t *testing.T) {
+			e := darwinEnv(t)
+			inv := inventory
+			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+			inv.DarwinJobSlots = 2
+			check := func() *contract.Directive {
+				t.Helper()
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+					Machine: "mac", Session: "session", Ledger: "ledger", LedgerComplete: true, Inventory: &inv,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
+				})
+				must(t, err)
+				return find(reply, contract.ActStart)
+			}
+			check()
+			j := e.submit(spec("plain Mac job"))
+			e.tick()
+			ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+			if resend {
+				if start := check(); start == nil || start.Ref != ref {
+					t.Fatalf("missing original offer: %+v", start)
+				}
+			}
+			if !custodyHeld(e, ref) {
+				t.Fatal("missing grant before storage failed")
+			}
+			inv.DarwinPlainJobFailure = "unsafe worker storage"
+			if start := check(); start != nil {
+				t.Fatalf("offered a job after the worker reported unsafe storage: %+v", start)
+			}
+			if custodyHeld(e, ref) {
+				t.Fatal("complete worker ledger still holds the withdrawn grant")
 			}
 		})
 	}

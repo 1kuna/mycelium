@@ -113,7 +113,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	if len(m.disk.vols) > 0 && !m.disk.fits(r.writes, true) {
-		r.never = "its files need more disk than this machine lends"
+		r.never = m.disk.lendingShort(r.writes, m.v.Sample.Disk)
 		return r
 	}
 	p.takes(r)
@@ -155,7 +155,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 		return r, lane, ""
 	}
 	lane, _ = m.v.Inventory.Lane(v.Target)
-	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
+	r.slot = m.v.NeedsDarwinJobSlot(v, lane, j.v.Extension)
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.Refusals.Disk(m.v.ID).Missing(m.v))
@@ -275,12 +275,10 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	kind := beside(r.est.KindHost)
 	r.ram = beside(r.est.PeakHost)
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
-		r.guessed = true
 		if r.est.CheckoutHost {
-			r.ram = max(r.ram, min(size, kind))
-		} else {
-			r.ram = kind // others of its kind have needed this much
+			kind = max(r.ram, kind)
 		}
+		r.ram, r.guessed = kind, true // others of its kind have needed this much
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
@@ -460,7 +458,7 @@ func (m *machine) fitsEmpty(r *route) bool {
 	var walk func(int) bool
 	walk = func(from int) bool {
 		if len(set) == r.width {
-			return r.allows(slices.Sorted(slices.Values(set)))
+			return r.allows(set) // size keeps cards in the machine's device ID order
 		}
 		for i := from; i <= len(r.cards)-(r.width-len(set)); i++ {
 			set = append(set, r.cards[i].d.ID)
@@ -498,6 +496,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	if m.block != nil {
 		return m.block
+	}
+	if failure := m.v.Inventory.DarwinPlainJobFailure; r.slot && failure != "" {
+		x := say(contract.ReasonLaunchFailure, nil, failure)
+		x.Clears = "the worker confirms its macOS job storage is private"
+		x.Next = "repair the worker storage permissions in the reported path"
+		return x
 	}
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
@@ -607,6 +611,9 @@ func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
+	case v.Sample.LauncherPending:
+		r = p.reason(contract.ReasonLaunchFailure, v.ID, nil, "waiting for the job launcher")
+		r.Clears, r.Next = "the job launcher passes its startup check", "check the worker's startup log if the launcher keeps failing"
 	case v.Sample.DiskStale:
 		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")

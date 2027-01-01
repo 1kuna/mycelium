@@ -7,9 +7,10 @@ type JobPortabilityFunc func(Job, []Variant, *Extension, View) *JobPortability
 // JobPortability describes actionable gaps in the job's coverage of the
 // registered fleet available to its project under operator policy.
 type JobPortability struct {
-	Comparisons []string `json:"comparisons,omitempty"`
-	HostPeak    uint64   `json:"host_peak_bytes,omitempty"`
-	DevicePeak  uint64   `json:"device_peak_bytes,omitempty"`
+	Comparisons  []string `json:"comparisons,omitempty"`
+	HostPeak     uint64   `json:"host_peak_bytes,omitempty"`
+	DevicePeak   uint64   `json:"device_peak_bytes,omitempty"`
+	MissingTools []string `json:"missing_tools,omitempty"` // confirmed missing on otherwise matching workers when none qualify
 
 	FleetMachines    int                `json:"fleet_machines"`
 	EligibleMachines int                `json:"eligible_machines"`

@@ -684,13 +684,16 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 	return err
 }
 
-// readCopy reads the share's copy of file whole. It is the only way a copy
+// readCopy flushes the share's copy and reads it whole. It is the only way a copy
 // found there comes to count, and a copy that fails stops counting before
 // anything else happens.
 func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile, t *turn) (fs.FileInfo, error) {
 	before, err := c.shared(root, file)
 	if err == nil && before == nil {
 		err = fs.ErrNotExist
+	}
+	if err == nil {
+		err = c.flush(root, file.path())
 	}
 	if err == nil {
 		err = c.verify(root, file.path(), file.FileRef, ctx, t)

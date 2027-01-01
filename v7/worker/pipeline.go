@@ -432,7 +432,7 @@ func legacyPipelineQueue(err error) bool {
 
 func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (contract.FileManifest, error) {
 	out := contract.FileManifest{}
-	names, err := files.Collect(filepath.Join(a.dirs.Root, rel), contract.Launch{Outputs: a.launch.Pipeline.Outputs})
+	names, err := files.Collect(filepath.Join(a.dirs.Root, rel), contract.Launch{Outputs: a.launch.Pipeline.Outputs, Pipeline: a.launch.Pipeline})
 	if err != nil {
 		if cause, ok := files.CauseOf(err); ok && cause.Reason != "" {
 			return nil, errors.New(cause.Reason)

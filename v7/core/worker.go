@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"iter"
 	"log"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/slowlog"
 	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
@@ -221,6 +223,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if c.Round != 0 && q.moved != nil {
 		return q.answerMoved(c)
 	}
+	waiting := q.clock.Now()
 	q.mu.state.Lock()
 	if q.overtaken(c) {
 		q.mu.state.Unlock()
@@ -239,6 +242,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		// rolls back. Never send a directive from the speculative pass.
 		q.mu.wait(&q.mu.checkins)
 	}
+	q.mu.begin(waiting)
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
@@ -769,6 +773,7 @@ func (q *Queue) liveTools() []string {
 	for id := range q.jobs {
 		for _, v := range q.variants[id] {
 			out = append(out, v.Tools...)
+			out = append(out, v.ToolHints...)
 		}
 	}
 	slices.Sort(out)
@@ -1001,6 +1006,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		a = wa
 	}
+	refusal := ""
+	if r.Phase == contract.PhaseRunning && r.Cause != nil && r.Cause.Code == contract.CauseCheckpointRefused {
+		refusal = r.Cause.Reason
+	}
+	if a.CheckpointRefusal != refusal {
+		a = w.attempt(id)
+		a.CheckpointRefusal = refusal
+		w.job(a.Ref.Job) // wake waiters on the change
+	}
 	// A draining resident can be replaced before Complete arrives. Fence
 	// that placement after started clears the previous attempt's holds.
 	if r.Stopping && r.Refused != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
@@ -1192,6 +1206,9 @@ func roomChanged(a, b contract.Sample, scratch uint64, cores int) bool {
 		return true
 	}
 	aMeasured, bMeasured := a.MeasuredCPUs(cores), b.MeasuredCPUs(cores)
+	if a.LauncherPending != b.LauncherPending {
+		return true
+	}
 	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) ||
 		(aMeasured != a.FreeCPUs || bMeasured != b.FreeCPUs) && aMeasured != bMeasured || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
@@ -1355,6 +1372,9 @@ func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.Machi
 		return contract.CauseQualificationFailed
 	}
 	lane, _ := m.Inventory.Lane(v.Target)
+	if m.Inventory.DarwinPlainJobFailure != "" && m.NeedsDarwinJobSlot(v, lane, job.Extension) {
+		return "plain macOS job storage is unsafe"
+	}
 	for _, id := range l.Devices {
 		i := slices.IndexFunc(m.Inventory.Devices, func(d contract.Device) bool { return d.ID == id })
 		if i < 0 || m.DevicesOff[id] != "" {
@@ -1391,7 +1411,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// An incomplete round can still provide current capacity for planning.
 	// Delivery needs its own complete evidence. Keep the grant for that
 	// round so republishing evidence does not withdraw and replan it.
-	if c.Incomplete || len(starts) == 0 && len(builds) == 0 {
+	if c.Incomplete || sample.LauncherPending || len(starts) == 0 && len(builds) == 0 {
 		return nil
 	}
 	var heads []string
@@ -1599,24 +1619,40 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 	return contract.ErrStale
 }
 
+var slowCompletions slowlog.Logger
+
 // Complete accepts an attempt's result. Outputs are verified in the store
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
+	received := q.clock.Now()
 	q.mu.Lock()
+	firstWait := q.clock.Now().Sub(received)
 	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.beginFileCheck(), q.specOf(r.Ref.Job)
 	q.mu.Unlock()
 	defer q.endFileCheck(epoch)
 	if err != nil {
 		return err
 	}
+	verify := q.clock.Now()
 	files := resultFiles(r)
 	statErr := q.checkHeld(ctx, "outputs", spec, files)
+	publish := q.clock.Now()
+	var finalWait time.Duration
+	defer func() {
+		now := q.clock.Now()
+		if elapsed := now.Sub(received); elapsed >= slowlog.Threshold {
+			slowCompletions.Printf("queue: slow complete elapsed=%s turn_wait=%s verify=%s publish=%s",
+				elapsed.Round(time.Millisecond), (firstWait + finalWait).Round(time.Millisecond),
+				publish.Sub(verify).Round(time.Millisecond), (now.Sub(publish) - finalWait).Round(time.Millisecond))
+		}
+	}()
 	q.mu.Lock()
+	finalWait = q.clock.Now().Sub(publish)
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
 		return err
 	}
-	return q.complete(r, epoch, files, statErr)
+	return q.complete(r, epoch, files, statErr, received)
 }
 
 func resultFiles(r contract.AttemptResult) contract.FileManifest {
@@ -1630,7 +1666,7 @@ func resultFiles(r contract.AttemptResult) contract.FileManifest {
 	return files
 }
 
-func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.FileManifest, statErr error) error {
+func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.FileManifest, statErr error, received time.Time) error {
 	if err := q.fenced("outputs", epoch, files); err != nil {
 		return err
 	}
@@ -1652,6 +1688,17 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		j := w.job(r.Ref.Job)
 		w.name(j.Spec, refs(r.Kept)...)
 		a.ResultTransferred = true
+		if !r.ExitedAt.IsZero() && r.Upload >= 0 && r.AfterExit >= r.Upload {
+			a.ResultTiming = &contract.ResultTiming{
+				UploadSeconds:       r.Upload.Seconds(),
+				WorkerFinishSeconds: (r.AfterExit - r.Upload).Seconds(),
+				QueueFinishSeconds:  max(0, w.now.Sub(received)).Seconds(),
+			}
+			if r.StartedAt != nil && r.Command != nil && *r.Command >= 0 {
+				seconds := r.Command.Seconds()
+				a.ResultTiming.CommandSeconds = &seconds
+			}
+		}
 		outcome := r.Outcome
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt {
 			outcome = sidecarOutcome(j, a, &r)
@@ -1659,11 +1706,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
-		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
+		case r.Success && checkReference(j.Spec.Reference, &r):
 			outcome = contract.OutcomeJobFault
-			r.Success, r.ExitCode = false, nil
-			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
-				Reason: "result differs from the project reference, check the command, inputs and expected output"}
 		case r.Success && q.formWithdrawn(j, a):
 			outcome = contract.OutcomePlanned // it finished before its stop arrived, so it runs again as written
 			r.Success, r.Outputs = false, nil
@@ -1685,14 +1729,21 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 }
 
 // Complete has verified these output identities outside the transaction.
-// Comparing the named refs never opens files under the queue lock.
-func matchesReference(want, got contract.FileManifest) bool {
+func checkReference(want contract.FileManifest, r *contract.AttemptResult) bool {
 	for name, ref := range want {
-		if !got[name].SameBytes(ref) {
-			return false
+		got, exists := r.Outputs[name]
+		if got.SameBytes(ref) {
+			continue
 		}
+		reason := "result differs from the project reference, check the command, inputs and expected output"
+		if !exists {
+			reason = fmt.Sprintf("project reference requires a file at %q; for a folder output, declare and reference a specific file inside it", name)
+		}
+		r.Success, r.ExitCode = false, nil
+		r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch", Reason: reason}
+		return true
 	}
-	return true
+	return false
 }
 
 // Complete can release the attempt before its reply reaches the worker.
@@ -1777,7 +1828,7 @@ func verifiedDeletion(d *contract.DeletionReceipt, machine string) bool {
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,
-// above the accepted generation, after every file is in the store.
+// above the accepted generation, after every file is safe to restore.
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
@@ -1797,7 +1848,13 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		return ack, err
 	}
 	files := checkpointFiles(p)
-	statErr := q.checkHeld(ctx, "checkpoint", spec, files)
+	release, absent, statErr := q.holdLocal(ctx, spec, files)
+	if release != nil {
+		defer release()
+	}
+	if statErr == nil && len(absent) == 0 {
+		statErr = q.checkHeld(ctx, "checkpoint", spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1808,6 +1865,24 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	if statErr != nil {
 		return contract.CheckpointAck{}, statErr
+	}
+	if len(absent) != 0 {
+		// An older worker clears its holds after this reply. Its next
+		// presence checks must also ask for local copies of these parts.
+		if err := q.tx(func(w *txn) error {
+			a := w.attempt(store.AttemptID(p.Ref))
+			a.Sending = slices.Clone(a.Sending)
+			for _, f := range absent {
+				if !slices.Contains(a.Sending, f) {
+					a.Sending = append(a.Sending, f)
+				}
+			}
+			return nil
+		}); err != nil {
+			return contract.CheckpointAck{}, err
+		}
+		return contract.CheckpointAck{}, &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy,
+			Field: "checkpoint", Message: "some checkpoint parts are not stored locally; upload them again"}
 	}
 	return q.acceptCheckpoint(p, files)
 }
@@ -2051,7 +2126,10 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 	}
 	j := w.job(a.Ref.Job)
 	j.CutOff = false
-	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
+	if j.StartWait != nil {
+		q.endStartWait(j, w.now)
+	}
+	late := j.Starts == 0 && j.StartBy != nil && at.After(*j.StartBy)
 	if j.Attempt == a.Ref.Attempt {
 		j.Opening = nil
 	}
@@ -2075,21 +2153,27 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
-	q.mu.Lock()
-	id, standing := standbyJob(r.Job)
-	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
-		q.mu.Unlock()
+	q.mu.RLock()
+	// An event can expose the commit before its changes are installed.
+	// A reader after that event must not see the previous authorization.
+	if w := q.pending; w != nil && w.baseSeq < q.eventCursor() {
+		q.mu.RUnlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
-	spec, dep := j.Spec, j.Dependency
-	if standing {
-		inputs := standbyInputs(j)
-		q.mu.Unlock()
-		return inputs, nil
+	id, standing := standbyJob(r.Job)
+	m, j := q.machines[r.Machine], q.jobs[id]
+	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) ||
+		standing && (j == nil || !j.Checkpoint.Whole() || j.Checkpoint != q.standbySaves[id]) ||
+		!standing && !q.prefetchable(j, r.Machine) {
+		q.mu.RUnlock()
+		return contract.PrefetchInputs{}, contract.ErrStale
 	}
+	spec, dep, save := j.Spec, j.Dependency, j.Checkpoint
 	publicOnly := q.plan.PublicModelsOnly[r.Machine]
-	q.mu.Unlock()
+	q.mu.RUnlock()
+	if standing {
+		return standbyInputs(spec, dep, save), nil
+	}
 	inputs := launchInputs(spec, dep)
 	inputs.AllowGatedModels = !publicOnly
 	return inputs, nil
@@ -2119,6 +2203,9 @@ func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.Prefe
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	v = v.ForInventory(mv.Inventory)
+	// Only activate optional tools that this grant's lane verified.
+	lane, _ := mv.Inventory.Lane(a.Target)
+	v.ToolHints = slices.DeleteFunc(slices.Clone(v.ToolHints), func(tool string) bool { return !slices.Contains(lane.Tools, tool) })
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{

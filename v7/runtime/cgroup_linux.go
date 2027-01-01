@@ -55,9 +55,9 @@ type taskTime struct{ ran, waited int64 }
 // setupSlice prepares the delegated slice: the worker moves itself into a
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
-func setupSlice(slice string) (string, error) {
+func setupSlice(ctx context.Context, slice string) (string, error) {
 	if isUnit(slice) {
-		group, err := jobsGroup(slice)
+		group, err := jobsGroup(ctx, slice)
 		if err != nil {
 			return "", err
 		}
@@ -151,11 +151,25 @@ func isUnit(slice string) bool {
 // kernel refuses while the jobs' controllers are on there: the worker stays
 // down. Later releases first turn those controllers off, and the jobs lose
 // their limits. A holder keeps the unit alive while no job runs.
-func jobsGroup(unit string) (string, error) {
-	out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit).Output()
+func jobsGroup(ctx context.Context, unit string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=ControlGroup", "--value", unit)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	worker := strings.TrimSpace(string(out))
-	if err != nil || worker == "" {
-		return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", unit, err)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		var failure *exec.ExitError
+		if errors.As(err, &failure) && len(failure.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(failure.Stderr)))
+		}
+		return "", fmt.Errorf("could not read the cgroup for %s with systemctl --user: %w. Start the worker with its user service or use foreground settings with an empty slice", unit, err)
+	}
+	if worker == "" {
+		return "", fmt.Errorf("systemd has no active cgroup for %s. Start the worker with its user service or use foreground settings with an empty slice", unit)
 	}
 	parent, jobs := filepath.Dir(worker), contract.JobsUnit(unit)
 	group := filepath.Join(cgroupRoot, parent, jobs)
@@ -163,11 +177,16 @@ func jobsGroup(unit string) (string, error) {
 	if _, err := os.Stat(group); err == nil {
 		return group, settleHolder(group)
 	}
-	if out, err := exec.Command("systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
+	cmd = exec.CommandContext(ctx, "systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
 		"--description=Mycelium jobs, which outlive their worker",
 		"--property=Type=exec", // it is in its cgroup once this returns
 		"--property=Delegate=memory cpu io", "--property=KillMode=process",
-		"sleep", "infinity").CombinedOutput(); err != nil {
+		"sleep", "infinity")
+	cmd.WaitDelay = 100 * time.Millisecond
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return "", fmt.Errorf("runtime: start %s: %w: %s", jobs, err, strings.TrimSpace(string(out)))
 	}
 	return group, settleHolder(group)
@@ -289,7 +308,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		err = os.Mkdir(g.path, 0o755)
 	} else if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
 		// The holder was killed, and the group went with its last job.
-		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
+		if _, err = setupSlice(context.Background(), filepath.Base(unit)+".service"); err == nil {
 			err = os.Mkdir(g.path, 0o755)
 		}
 	}
@@ -548,7 +567,8 @@ func (r *Runner) checkManagedCgroup() error {
 	if err != nil {
 		return err
 	}
-	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) && workerUnit(r.cfg.Slice, self) == "" {
+	slice := WorkerSlice(r.cfg.Slice)
+	if slice == "" || slice == cgroupRoot || !within(slice, self) && workerUnit(slice, self) == "" {
 		return errors.New("proof of an earlier exit requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t
@@ -653,7 +673,7 @@ func (g *cgroupGroup) members() ([]int, error) {
 
 func (g *cgroupGroup) pids(file string) ([]int, error) {
 	data, err := os.ReadFile(filepath.Join(g.path, file))
-	if os.IsNotExist(err) {
+	if cgroupRemoved(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -668,29 +688,32 @@ func (g *cgroupGroup) pids(file string) ([]int, error) {
 	return out, nil
 }
 
-// waitEvent waits until cgroup.events shows key at want. The kernel updates
-// it asynchronously after a kill request.
-func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) error {
+// An open cgroup file returns ENODEV if the kernel deactivates it before I/O.
+// The kernel only lets the watcher remove an empty cgroup.
+func cgroupRemoved(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENODEV)
+}
+
+// The kernel updates populated asynchronously after a kill request.
+func waitCgroupEmpty(read func(string) (map[string]uint64, error), stalled func() error) error {
 	pause := time.Millisecond
 	for {
-		ev, err := g.keyed("cgroup.events")
-		if os.IsNotExist(err) {
+		ev, err := read("cgroup.events")
+		if cgroupRemoved(err) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		value, ok := ev[key]
+		value, ok := ev["populated"]
 		if !ok {
-			return fmt.Errorf("runtime: cgroup.events has no %s counter", key)
+			return errors.New("runtime: cgroup.events has no populated counter")
 		}
-		if value == want {
+		if value == 0 {
 			return nil
 		}
-		if stalled != nil {
-			if err := stalled(); err != nil {
-				return err
-			}
+		if err := stalled(); err != nil {
+			return err
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
@@ -703,8 +726,8 @@ func (g *cgroupGroup) background(bool, float64) error { return nil }
 
 func (g *cgroupGroup) kill() error {
 	err := g.write("cgroup.kill", "1")
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
-		return nil // removed already, which the kernel allows only once it is empty
+	if cgroupRemoved(err) {
+		return nil
 	}
 	if err != nil {
 		return err
@@ -722,7 +745,7 @@ const drainPatience = time.Second
 func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 	var previous map[int]string
 	var since time.Time
-	return g.waitEvent("populated", 0, func() error {
+	return waitCgroupEmpty(g.keyed, func() error {
 		threads, err := g.pids("cgroup.threads")
 		if err != nil {
 			return err
@@ -760,7 +783,9 @@ func (g *cgroupGroup) usage() (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
+	// A memory-limit leaf has no I/O controller. The attempt group records
+	// I/O for the whole subtree, including stalls.
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.attemptPath()),
 		// The time in which every task that could run waited for a processor.
 		waited: groupPressure(g.path, "cpu", "full")}
 	g.delays(&u)

@@ -11,6 +11,28 @@ import (
 
 const removalRead = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
+func removalMountPoints() ([]string, error) {
+	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		table := make([]unix.Statfs_t, count+16)
+		count, err = unix.Getfsstat(table, unix.MNT_NOWAIT)
+		if err != nil {
+			return nil, err
+		}
+		if count >= len(table) {
+			continue
+		}
+		points := make([]string, count)
+		for i, mount := range table[:count] {
+			points[i] = unix.ByteSliceToString(mount.Mntonname[:])
+		}
+		return points, nil
+	}
+}
+
 func inspectRemovalEntry(parent *os.File, name string) (st unix.Stat_t, err error) {
 	err = unix.Fstatat(int(parent.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	return st, err

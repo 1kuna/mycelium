@@ -93,8 +93,12 @@ func TestLaunchesShareTheRoom(t *testing.T) {
 		for i := range c.n {
 			line = append(line, job(fmt.Sprint(i), "test", 14))
 		}
-		if why := Refuses(box(32, c.free, line...), "", nil, now); (why == "") != c.ok {
+		why, short := Refuses(box(32, c.free, line...), "", nil, now)
+		if (why == "") != c.ok {
 			t.Errorf("%d launches of 14 GiB with %d free, 2 of it the reserve: %q", c.n, c.free, why)
+		}
+		if want := uint64(max(0, 2+14*c.n-int(c.free))) * gb; short != want {
+			t.Errorf("%d launches with %d GiB free: short %d bytes, want %d", c.n, c.free, short, want)
 		}
 	}
 }
@@ -145,7 +149,7 @@ func TestGrantsFitBesideProduction(t *testing.T) {
 				m.Sample.Pools[0].FreeBytes -= min(m.Sample.Pools[0].FreeBytes, foot*gb)
 			}
 		}
-		if Refuses(m, "", nil, now) != "" || !InFull(m) {
+		if why, _ := Refuses(m, "", nil, now); why != "" || !InFull(m) {
 			continue
 		}
 		if seen++; sum > size {
@@ -172,7 +176,7 @@ func TestASharedCardNeedsItsRAMAtOnce(t *testing.T) {
 		if got := Short(m, c.devices, now); got != c.short*gb {
 			t.Errorf("%v with %d GiB of cache: %.1f GiB short, want %d", c.devices, c.cache, float64(got)/gb, c.short)
 		}
-		if why := Refuses(m, "", c.devices, now); (why == "") != (c.short == 0) {
+		if why, hostShort := Refuses(m, "", c.devices, now); (why == "") != (c.short == 0) || hostShort != 0 {
 			t.Errorf("%v with %d GiB of cache: %q", c.devices, c.cache, why)
 		}
 	}

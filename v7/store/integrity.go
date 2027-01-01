@@ -507,7 +507,7 @@ func lockDatabase(path string) (*localfs.HeldLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := localfs.TryLock(lock); err != nil {
+	if err := localfs.TryLockCurrent(lock); err != nil {
 		lock.Close()
 		if localfs.LockBusy(err) {
 			return nil, fmt.Errorf("%w: %s", ErrInUse, path)

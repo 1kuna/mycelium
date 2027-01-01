@@ -58,6 +58,21 @@ func (s Setup) checkWorkerIdle(ctx context.Context) error {
 	return err
 }
 
+func (s Setup) checkInstallIdle(ctx context.Context, foreground bool) error {
+	if !foreground {
+		return s.checkWorkerIdle(ctx)
+	}
+	if s.Role != "worker" || s.Root != "" {
+		return nil
+	}
+	if _, err := os.Stat(s.Config()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return installProbe.executableIdle(ctx, s.Layout, "exe")
+}
+
 var installProbe = workerProbe{
 	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, name, args...).Output()
@@ -239,9 +254,9 @@ func (l Layout) requireMacWorkerOwner(uid, euid int) error {
 
 // A retry may find the service already unloaded. Check the same explicit
 // target bootout uses, then verify its GUI domain is accessible.
-func (l Layout) macWorkerUnloaded(ctx context.Context) (unloaded, noSession bool) {
+func (l Layout) macServiceUnloaded(ctx context.Context) (unloaded, noSession bool) {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_, err := installProbe.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium.worker")
+	_, err := installProbe.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium."+l.Role)
 	const (
 		domainNotFound  = 112
 		serviceNotFound = 113

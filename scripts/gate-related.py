@@ -111,9 +111,6 @@ def pr_suites(paths):
         if path.startswith("skills/mycelium/") and not any(
                 part.startswith((".", "_")) for part in path.split("/")):
             sources.add("skills")
-            if path in {"skills/mycelium/references/quickstart.md",
-                        "skills/mycelium/references/submit.md"}:
-                tests.add("@python-client")
         elif directory == "docs/schemas" and path.endswith(".schema.json"):
             sources.add("docs/schemas")
             tests.update(("v7/api", "v7/contract", "v7/scenario"))
@@ -139,6 +136,8 @@ def pr_suites(paths):
             # The quick gate already checks the Markdown links.
             if path == "docs/v7/pipelines.md":
                 tests.add("v7/author")
+            if path in {"docs/START-HERE.md", "docs/environments.md"}:
+                tests.add("@python-client")
         elif path == "docs/assets/how-it-works.svg":
             continue
         elif path.endswith(".go"):
@@ -218,13 +217,14 @@ def select(base):
     for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):
         selection[package] = "."
     if (any(path.startswith(("clients/python/", "skills/")) for path in paths)
-            or paths & {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
+            or paths & {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt",
+                        "docs/START-HERE.md", "docs/environments.md"}):
         selection["@python-client"] = "."
     if "docs/v7/pipelines.md" in paths:
         selection["v7/author"] = "."
     if paths & {"scripts/dev.py", "scripts/dev.sh", "scripts/test-dev.py"}:
         selection["@dev"] = "."
-    if paths & {"skills/mycelium/scripts/go-cache-seed.py", "scripts/test-go-cache-seed.py"}:
+    if paths & {"docs/environments.md", "skills/mycelium/scripts/go-cache-seed.py", "scripts/test-go-cache-seed.py"}:
         selection["@go-cache-seed"] = "."
     return sorted(selection.items())
 

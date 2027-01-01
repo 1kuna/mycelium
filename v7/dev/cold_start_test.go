@@ -24,6 +24,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 )
@@ -34,8 +35,25 @@ type sharedDiskProbe struct {
 	volume contract.DiskVolume
 }
 
+// The cold tier announces that it finished a pass when it arms its next
+// timer. Advance only after the timer is registered, even if disk I/O stalls.
+type coldPassClock struct {
+	*contract.FakeClock
+	ctx    context.Context
+	waited chan time.Duration
+}
+
+func (c coldPassClock) After(d time.Duration) <-chan time.Time {
+	timer := c.FakeClock.After(d)
+	select {
+	case c.waited <- d:
+	case <-c.ctx.Done():
+	}
+	return timer
+}
+
 func TestDevCanSubmitAnUploadAfterIdleDemotionAndRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := testhost.Context(t)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -44,15 +62,15 @@ func TestDevCanSubmitAnUploadAfterIdleDemotionAndRestart(t *testing.T) {
 		}
 	}
 	root, share, work := t.TempDir(), t.TempDir(), t.TempDir()
-	clock := &Clock{}
+	clock := contract.NewFakeClock(time.Now())
 	opts := api.Options{Token: "test"}
 	cfg := QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock, API: opts, Retention: core.DefaultFileRetention}
-	open := func() (*QueueNode, *client.Client, func()) {
+	open := func(coldClock contract.Clock) (*QueueNode, *client.Client, func()) {
 		t.Helper()
 		n, err := NewQueue(cfg)
 		must(err)
 		files.WithDiskUsage(func(string) (uint64, uint64, error) { return 150 << 30, 200 << 30, nil })(n.store)
-		n.cold = n.store.WithColdTier(share, "", 1, n.Queue, clock, nil)
+		n.cold = n.store.WithColdTier(share, "", 1, n.Queue, coldClock, nil)
 		srv := httptest.NewServer(n.Handler)
 		c, err := client.New(client.Config{Queue: srv.URL, Token: opts.Token})
 		must(err)
@@ -65,35 +83,38 @@ func TestDevCanSubmitAnUploadAfterIdleDemotionAndRestart(t *testing.T) {
 	input := filepath.Join(work, "upload")
 	must(os.WriteFile(input, []byte(payload), 0600))
 	ref := func() contract.FileRef {
-		n, c, closeQueue := open()
+		run, stop := context.WithCancel(ctx)
+		defer stop()
+		coldClock := coldPassClock{FakeClock: clock, ctx: run, waited: make(chan time.Duration)}
+		n, c, closeQueue := open(coldClock)
 		defer closeQueue()
 		ref, err := c.PutPath(ctx, input)
 		must(err)
-		run, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); n.cold.Run(run, func() bool { return false }) }()
 		defer func() { stop(); <-done }()
 		wait := func(predicate func(*contract.FileCopyCounts) bool) {
 			t.Helper()
-			ticker := time.NewTicker(20 * time.Millisecond)
-			defer ticker.Stop()
-			for {
+			for range 10 {
+				var next time.Duration
+				select {
+				case next = <-coldClock.waited:
+				case <-done:
+					t.Fatal("cold tier stopped before reaching expected state")
+				}
 				if counts := n.cold.Health().Counts; counts != nil && predicate(counts) {
 					return
 				}
-				select {
-				case <-ctx.Done():
-					t.Fatalf("cold tier did not reach expected state: %+v", n.cold.Health())
-				case <-ticker.C:
-				}
+				clock.Advance(next)
 			}
+			t.Fatalf("cold tier did not reach expected state: %+v", n.cold.Health())
 		}
 		wait(func(c *contract.FileCopyCounts) bool { return c.Files == 1 && c.OneCopy == 0 })
 		clock.Advance(time.Hour)
 		wait(func(c *contract.FileCopyCounts) bool { return c.NASOnly == 1 })
 		return ref
 	}()
-	_, c, stop := open()
+	_, c, stop := open(clock)
 	defer stop()
 	_, err := c.Submit(ctx, contract.Spec{
 		Name: "consume upload", Project: "test", Run: contract.RunSpec{Command: []string{"true"}},

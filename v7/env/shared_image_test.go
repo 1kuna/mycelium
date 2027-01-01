@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,11 +149,16 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	admission := &sweeper{}
 	peer.public.sweep = admission
 	logs := &bytes.Buffer{}
-	act, err := peer.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: logs})
+	var phases []string
+	act, err := peer.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: logs,
+		BuildPhase: func(phase string) { phases = append(phases, phase) }})
 	if err != nil {
 		t.Fatalf("prepare: %v\n%s", err, logs)
 	}
 	defer peer.public.Release(act.Key)
+	if !slices.Equal(phases, []string{"wait", "", "install", "publish", ""}) {
+		t.Fatalf("peer image phases = %q", phases)
+	}
 	if len(run.starts) != 0 {
 		t.Fatalf("peer ran installer steps %v", run.starts)
 	}

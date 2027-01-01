@@ -254,7 +254,7 @@ func Start(c Config) (*Node, error) {
 	n.disk.Go(func() { n.follow(ctx) })
 	n.disk.Go(func() { n.prove(ctx) })
 	if n.link != nil {
-		go n.link.giveKey(n.Servers, c.Key)
+		go n.link.answer(n.roll, n.Servers, c.Key)
 	}
 	if c.Started != nil {
 		c.Started(n)
@@ -605,12 +605,8 @@ func (c Config) heard() (servers []raft.Server) {
 		return servers
 	}
 	defer logs.Close()
-	var i uint64
-	var e raft.Log
-	err = logs.db.QueryRow("SELECT i FROM log WHERE kind=? ORDER BY i DESC LIMIT 1", raft.LogConfiguration).Scan(&i)
-	if err == nil && logs.GetLog(i, &e) == nil {
-		add(raft.DecodeConfiguration(e.Data).Servers)
-	}
+	last, _, _ := logs.changed()
+	add(last)
 	return servers
 }
 

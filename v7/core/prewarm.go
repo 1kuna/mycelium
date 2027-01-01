@@ -15,11 +15,11 @@ func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
 		return false
 	}
-	if !v.UsesLockedNPM() {
+	if !v.UsesLockedNPM() && (v.Environment == nil || len(v.Environment.LockTargets) == 0) {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	return ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
+	return ok && v.EnvironmentBlocker(v.Target.On(lane.Kind)) == "" && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
 // settlePreparations records each failure report on its own receipt once, or
@@ -225,7 +225,7 @@ func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
 	if !q.currentTransferPlan() || !m.Inventory.RetainsData(m.InteractiveReserveGB) || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
-		c.Sample.DiskStale || c.BuildRAM > 0 {
+		c.Sample.DiskStale || c.Sample.LauncherPending || c.BuildRAM > 0 {
 		return nil
 	}
 	var builds []*contract.Build

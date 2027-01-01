@@ -35,6 +35,10 @@ import (
 const (
 	recoveryPeriod = time.Second
 	maxRetransmit  = 60 * time.Second
+
+	// Upload decisions can wait for durable storage without moving bytes.
+	// Give them the control client's initial four-period response window.
+	uploadDecisionWindow = 4 * recoveryPeriod
 )
 
 type transfer struct {
@@ -71,6 +75,61 @@ func WithFileStoreWait(ctx context.Context, notify func()) context.Context {
 	return context.WithValue(ctx, storeWaitKey{}, notify)
 }
 
+type checkpointRefusalKey struct{}
+
+// WithCheckpointRefusal observes storage refusals even while Put is retrying.
+// A nil refusal means the running publisher made it through publication.
+func WithCheckpointRefusal(ctx context.Context, notify func(*contract.APIError)) context.Context {
+	return context.WithValue(ctx, checkpointRefusalKey{}, notify)
+}
+
+func checkpointRefusal(ctx context.Context, api *contract.APIError) {
+	if notify, ok := ctx.Value(checkpointRefusalKey{}).(func(*contract.APIError)); ok {
+		notify(api)
+	}
+}
+
+func noteCheckpointRefusal(ctx context.Context, err error) {
+	var api *contract.APIError
+	if errors.As(err, &api) {
+		switch api.Code {
+		case contract.CodeFileStoreCapacity, contract.CodeFileStoreUnavailable, contract.CodeFileStaysHome:
+			checkpointRefusal(ctx, api)
+		}
+	}
+}
+
+type uploadProgressKey struct{}
+
+// WithUploadProgress observes offsets reached while hashing and sending
+// upload bodies. Retried reads can report the same offsets again.
+func WithUploadProgress(ctx context.Context, progress func(file string, offset int64)) context.Context {
+	return context.WithValue(ctx, uploadProgressKey{}, progress)
+}
+
+func uploadProgress(ctx context.Context, r io.Reader, file string, offset int64) io.Reader {
+	progress, ok := ctx.Value(uploadProgressKey{}).(func(string, int64))
+	if !ok {
+		return r
+	}
+	return &countedUpload{r: r, offset: offset, report: func(offset int64) { progress(file, offset) }}
+}
+
+type countedUpload struct {
+	r      io.Reader
+	offset int64
+	report func(int64)
+}
+
+func (r *countedUpload) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.offset += int64(n)
+		r.report(r.offset)
+	}
+	return n, err
+}
+
 func (t *transfer) queue() source { return source{base: t.base, hc: t.hc} }
 
 // NewTransfer returns the client- and worker-side transfer over a queue's
@@ -92,18 +151,18 @@ func newTransfer(base, token string, hc *http.Client) *transfer {
 // pace is one Put or Get's evidence: answered service time, abandonments,
 // and consecutive failures with no progress between them.
 type pace struct {
-	service   time.Duration
-	abandoned int
-	failures  int
+	service           time.Duration
+	abandoned         int
+	failures          int
+	decisionAbandoned int
 }
 
-func (p *pace) window() time.Duration {
-	w := max(recoveryPeriod, 4*p.service)
-	b := w
-	for i := 0; i < p.abandoned && b < maxRetransmit; i++ {
-		b *= 2
+func retransmitWindow(initial time.Duration, abandoned int) time.Duration {
+	window := initial
+	for i := 0; i < abandoned && window < maxRetransmit; i++ {
+		window *= 2
 	}
-	return max(w, min(b, maxRetransmit))
+	return max(initial, min(window, maxRetransmit))
 }
 
 // wait pauses before retrying a failure that made no progress: Retry-After
@@ -167,7 +226,13 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 }
 
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
-	window := p.window()
+	decision := src.peer == nil && body == nil && (method == http.MethodPost && path == uploadsPath ||
+		method == http.MethodHead && (strings.HasPrefix(path, blobsPath) || strings.HasPrefix(path, uploadsPath)))
+	initial, abandoned := max(recoveryPeriod, 4*p.service), &p.abandoned
+	if decision {
+		initial, abandoned = uploadDecisionWindow, &p.decisionAbandoned
+	}
+	window := retransmitWindow(initial, *abandoned)
 	ctx, cancel, timer := progressTimer(ctx, window)
 	tick := func() { timer.Reset(window) }
 	stop := func() {
@@ -188,6 +253,16 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if body != nil {
 		req.ContentLength = size
 	}
+	if method == http.MethodPatch {
+		// Once the body is on the wire, the store may be syncing and
+		// publishing it. Keep the streaming watchdog until that point.
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil && ctx.Err() == nil {
+				timer.Reset(max(window, uploadDecisionWindow))
+			}
+		}}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	}
 	key := t.token
 	if src.peer != nil {
 		key = cmp.Or(src.peer.Key, t.token)
@@ -204,12 +279,12 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if err != nil {
 		stop()
 		if context.Cause(ctx) == errStalled {
-			p.abandoned++
+			(*abandoned)++
 			err = errStalled
 		}
 		return nil, nil, err
 	}
-	if body == nil {
+	if !decision && body == nil {
 		p.service = max(p.service, time.Since(started))
 	}
 	if method == http.MethodGet {
@@ -376,7 +451,8 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 }
 
 func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (contract.FileRef, error) {
-	ref, err := hashContent(contextReader{ctx, io.NewSectionReader(f, 0, math.MaxInt64)})
+	source := contextReader{ctx, io.NewSectionReader(f, 0, math.MaxInt64)}
+	ref, err := hashContent(uploadProgress(ctx, source, "hash:"+f.Name(), 0))
 	if err == nil {
 		err = t.putRef(ctx, f, ref, waitForCapacity)
 	}
@@ -394,6 +470,7 @@ func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		noteCheckpointRefusal(ctx, err)
 		if !retryable(err) {
 			return err
 		}
@@ -403,6 +480,7 @@ func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef,
 		}
 		if offset > accepted {
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
+			p.decisionAbandoned = 0
 			continue
 		}
 		if p.failures == 1 && t.say != nil {
@@ -478,7 +556,7 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 			tus["Expect"] = "100-continue"
 		}
 	}
-	body, size := io.Reader(io.NewSectionReader(f, offset, length-offset)), length-offset
+	body, size := uploadProgress(ctx, io.NewSectionReader(f, offset, length-offset), "send:"+ref.SHA256, offset), length-offset
 	if compress && size > 0 {
 		if body, err = newCompressed(body); err != nil {
 			return offset, err
@@ -515,9 +593,15 @@ func (t *transfer) sessionGone(ctx context.Context, p *pace, ref contract.FileRe
 	return offset, errPending
 }
 
+type localUploadKey struct{}
+
 // stored asks whether the queue holds the exact bytes.
 func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (bool, error) {
-	res, done, err := t.do(ctx, p, http.MethodHead, blobsPath+ref.SHA256, nil, 0, nil)
+	var headers map[string]string
+	if ctx.Value(localUploadKey{}) == true {
+		headers = map[string]string{localBlobHeader: "1"}
+	}
+	res, done, err := t.do(ctx, p, http.MethodHead, blobsPath+ref.SHA256, nil, 0, headers)
 	if err != nil {
 		return false, err
 	}

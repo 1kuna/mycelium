@@ -19,6 +19,7 @@ _QUANT = r"(?:I?Q[1-8](?:_[A-Z0-9]+)*|BF16|FP?16|F32)"
 _WEIGHT = re.compile(
     rf"(?P<base>[a-z0-9][a-z0-9_.-]*[-.](?P<quant>{_QUANT}))"
     r"(?:-(?P<index>\d{5})-of-(?P<count>\d{5}))?\.gguf", re.ASCII | re.IGNORECASE)
+_PROJECTOR = re.compile(r"mmproj(?:[-_.][a-z0-9_.-]+)?\.gguf", re.ASCII | re.IGNORECASE)
 MAX_SLOTS = 64
 TARGETS = [
     {"os": "darwin", "arch": "arm64", "platform": "metal"},
@@ -99,7 +100,24 @@ class Model:
 
     def select(self, info):
         source = self.pins(info, check_context=True)
-        return {"repo": self.repo, "revision": self.revision, "files": [p["name"] for p in source["files"]]}
+        files = [p["name"] for p in source["files"]]
+        projectors = [item for item in info["siblings"] if isinstance(item, dict)
+                      and isinstance(item.get("rfilename"), str) and _PROJECTOR.fullmatch(item["rfilename"])]
+        if projectors:
+            # Prefer the projector with the same quantization, as llama.cpp
+            # does for its Hub downloads. Otherwise prefer a common full-
+            # precision variant, then use a stable name order.
+            def rank(item):
+                name = item["rfilename"].upper()
+                same_quant = name.endswith("-" + source["quantization"] + ".GGUF")
+                full_precision = name.endswith(("-F16.GGUF", "-FP16.GGUF", "-BF16.GGUF", "-F32.GGUF"))
+                return not same_quant, not full_precision, name
+
+            projector = min(projectors, key=rank)
+            if not verified_file(projector):
+                raise Refusal(422, "unverified_projector", "the GGUF projector needs a size and SHA-256")
+            files.append(projector["rfilename"])
+        return {"repo": self.repo, "revision": self.revision, "files": files}
 
     def pins(self, info, *, check_context=False):
         """Resolve publisher file identities independently of the Hub's estimated window."""
@@ -117,7 +135,7 @@ class Model:
         groups = {}
         for item in info["siblings"]:
             name = item.get("rfilename") if isinstance(item, dict) else None
-            if not isinstance(name, str) or name.lower().startswith(("mtp-", "mmproj-", "imatrix-")):
+            if not isinstance(name, str) or (name.lower().startswith(("mtp-", "imatrix-")) or _PROJECTOR.fullmatch(name)):
                 continue
             match = _WEIGHT.fullmatch(name)
             if match:
@@ -137,14 +155,22 @@ class Model:
         except ValueError as exc:
             raise Refusal(422, "incomplete_weights", str(exc)) from exc
         for _, item in parts:
-            lfs = item.get("lfs")
-            if (not isinstance(lfs, dict) or type(lfs.get("size")) is not int or lfs["size"] <= 0
-                    or lfs["size"] != item.get("size") or not isinstance(lfs.get("sha256"), str)
-                    or not re.fullmatch("[0-9a-f]{64}", lfs["sha256"])):
+            if not verified_file(item):
                 raise Refusal(422, "unverified_weights", "every GGUF shard needs a size and SHA-256")
         return dict(repo=self.repo, revision=self.revision, quantization=parts[0][0]["quant"].upper(),
                     files=[dict(name=item["rfilename"], size_bytes=item["lfs"]["size"],
                                 sha256=item["lfs"]["sha256"]) for _, item in parts])
+
+
+def verified_file(item):
+    lfs = item.get("lfs")
+    return (isinstance(lfs, dict) and type(lfs.get("size")) is int and lfs["size"] > 0
+            and lfs["size"] == item.get("size") and isinstance(lfs.get("sha256"), str)
+            and re.fullmatch("[0-9a-f]{64}", lfs["sha256"]) is not None)
+
+
+def projector_args(snapshot):
+    return next((["--mmproj", name] for name in snapshot["files"] if _PROJECTOR.fullmatch(name)), [])
 
 
 def pool_room(sample):

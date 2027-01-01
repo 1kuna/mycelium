@@ -10,10 +10,24 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func serviceManager(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return Service(ctx, "systemctl", "--user", "show-environment") == nil
+}
+
+func (l Layout) checkServiceManager(ctx context.Context) error {
+	if l.OS == "linux" && l.Root == "" && !serviceManager(ctx) {
+		return errors.New("Mycelium can't reach this user's systemd service manager. Run myce install " + l.Role + " --foreground to set it up for running in a terminal")
+	}
+	return nil
+}
 
 func workerUnitCmd(ctx context.Context, l Layout, dry bool, stdout io.Writer) error {
 	if !dry {
@@ -110,6 +124,8 @@ func WorkerService(n contract.NodeConfig, config, exe string) string {
 	}
 	got, err := os.ReadFile(l.Unit())
 	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "unmanaged"
 	case err != nil:
 		return "unknown: unit unreadable"
 	case string(got) != (Setup{Layout: l, Node: n}).UnitText():

@@ -180,11 +180,11 @@ func reportLog(log string) string {
 // bytes, or what explains a failure.
 func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int) (head, detail, note string) {
 	ok := j.State == contract.StateSucceeded
-	head = j.ID + " " + displayState(j.State)
-	if code := reportedExit(j); code != nil && *code != 0 {
-		head += fmt.Sprintf(" with exit code %d", *code)
-	}
-	if started := j.StartedAt; started != nil && j.FinishedAt != nil {
+	head = j.ID + " " + jobVerdict(j.State, reportedExit(j))
+	timing := timingText(j.State, j.Machine, j.Timing)
+	if timing != "" {
+		head += " " + timing
+	} else if started := j.StartedAt; started != nil && j.FinishedAt != nil {
 		// The queue hears of a short command's start late, sometimes only with
 		// its result. The worker noted when it really began.
 		if at := j.WorkerStartedAt; at != nil && at.Before(*started) && j.AssignedAt != nil && at.After(*j.AssignedAt) {
@@ -192,11 +192,11 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		head += " in " + j.FinishedAt.Sub(*started).Round(time.Second).String()
 	}
-	if j.Machine != "" {
+	if timing == "" && j.Machine != "" {
 		head += " on " + j.Machine
-		if t := j.ExecutionTarget; t != nil {
-			head += fmt.Sprintf(" (%s/%s/%s)", t.OS, t.Arch, t.Platform)
-		}
+	}
+	if t := j.ExecutionTarget; j.Machine != "" && t != nil {
+		head += fmt.Sprintf(" (%s/%s/%s)", t.OS, t.Arch, t.Platform)
 	}
 	for _, rebuilt := range j.RebuiltBy {
 		if strings.HasSuffix(rebuilt.Form, "/"+contract.FormCUDAOnMetal+"-from-cuda") {
@@ -235,12 +235,12 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
 		command, _ := author.JobCommand(j.ID)
 		if argv := unwrapCommand(command); len(argv) > 0 {
-			return head, clauses("\n", detail, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))), note
+			return head, clauses("\n", detail, retryLine(c, file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))), note
 		}
 	}
 	if missingModule.MatchString(log) {
 		command, lock := author.JobCommand(j.ID)
-		if next := moduleRetry(log, command, lock); next != "" {
+		if next := moduleRetry(c, log, command, lock); next != "" {
 			return head, clauses("\n", detail, next), note
 		}
 	}
@@ -506,7 +506,7 @@ func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job,
 	}
 	head, output, note := commandOutcome(ctx, c, j, limit)
 	detail = clauses("\n", output, note)
-	if !single { // leave out times, so one shared cause is said once
+	if !single && timingText(j.State, j.Machine, j.Timing) == "" { // group otherwise identical failures
 		head = j.ID + " " + displayState(j.State)
 		if code != nil && *code != 0 {
 			head += fmt.Sprintf(" with exit code %d", *code)
@@ -568,7 +568,7 @@ var simpleWord = regexp.MustCompile(`^[a-zA-Z0-9_./+-]+$`)
 
 // Suggest only known distribution names. An import is never permission to
 // install a package of the same name, especially for private modules.
-func moduleRetry(log string, command []string, lock string) string {
+func moduleRetry(c *client.Client, log string, command []string, lock string) string {
 	m := missingModule.FindStringSubmatch(log)
 	if m == nil {
 		return ""
@@ -586,7 +586,7 @@ func moduleRetry(log string, command []string, lock string) string {
 		args = append(args, "--lock", "none")
 	}
 	args = append(args, "--", "uv", "run", "--with", pkg)
-	return retryLine("Missing "+m[1]+".", append(args, command...))
+	return retryLine(c, "Missing "+m[1]+".", append(args, command...))
 }
 
 func unwrapCommand(command []string) []string {
@@ -602,11 +602,21 @@ func unwrapCommand(command []string) []string {
 	}
 	return command
 }
-func retryLine(problem string, command []string) string {
-	if args := shellWords(command); args != "" {
+func retryLine(c *client.Client, problem string, command []string) string {
+	if args := safeRetryWords(c, command); args != "" {
 		return problem + " Try " + args
 	}
 	return ""
+}
+
+// Check raw words before shell quoting can split a credential across quotes.
+func safeRetryWords(c *client.Client, command []string) string {
+	if author.CheckCredentialArgs(command) != nil || slices.ContainsFunc(command, func(arg string) bool {
+		return redact(arg) != arg || c != nil && c.Redact(arg) != arg
+	}) {
+		return ""
+	}
+	return shellWords(command)
 }
 
 func shellWords(command []string) string {

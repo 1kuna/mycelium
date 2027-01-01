@@ -66,10 +66,12 @@ finished command with the same files returns its saved result. Add a new
   uses the worker's own tools, for a command that needs none of the project's
   packages. Without `--lock`, tools like `uv run` can create a lockfile and send
   it back as a new file.
-- **Tools.** A `pixi.lock` in the root, or the only one in the script's folder,
+- <a name="tools"></a>**Tools.** A `pixi.lock` in the root, or the only one in the script's folder,
   supplies its tools. Otherwise Mycelium supplies the tools the command names,
   itself or in the shell scripts it runs, such as ffmpeg, Node, Go or uv.
-  Declare tools the command doesn't show with `--needs '{tools: [rg, zstd]}'`.
+  Ask Mycelium to supply tools an unlocked portable command doesn't show with
+  `--needs '{tools: [rg, zstd]}'`. A second `--needs` replaces the first.
+  To require the worker's own copy, use `--lock none` with `--needs`.
   Placement requires the worker to have any declared tool the job's environment
   doesn't supply, such as `make` or `xcodebuild`. The
   project's own file sets the version, such as `go.mod`, `.nvmrc`,
@@ -317,3 +319,7 @@ To put many items through one loaded model, use a
 - `myce quiet 20m` slows uploads that get in the way here, and `myce quiet off`
   ends it. Keep submitting.
 - `myce watch` shows the computers at work.
+
+## GitHub test results
+
+Use `--github-status SUITE` on attached runs, or declare `github_status: SUITE` on an entry in the checkout’s `.mycelium/adapter.yaml` to report its unmodified runs. Add the field only after updating the Mycelium clients that read the adapter. Mycelium uses local `gh` to report completed results for clean snapshots of the exact head of an open PR from the same repository. Keep these statuses advisory.

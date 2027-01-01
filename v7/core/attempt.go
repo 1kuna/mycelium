@@ -157,7 +157,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.fenceMemoryStop(w, a, stoppedAt)
 	}
 	if outcome == contract.OutcomeAccepted {
-		o.Name = workName(j) // stalls are judged against these runs only
+		o.Name = q.stallWorkName(j) // stalls are judged against these runs only
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -180,6 +180,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				StagingSeconds:     res.Staging.Seconds(),
 				PreparationSeconds: (res.Setup - res.Staging).Seconds(),
 				StagedBytes:        res.StagedBytes,
+				Phases:             res.SetupPhases,
 			}
 		}
 		if len(a.Devices) == 1 && !a.Whole && res.DeviceOverlap != nil &&
@@ -233,6 +234,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
+	}
+	if outcome == contract.OutcomePlanned && cause != nil {
+		switch cause.DetailCode {
+		case contract.CodeFileStoreCapacity, contract.CodeFileStoreUnavailable, contract.CodeFileStaysHome:
+			j.Cause = cause
+		}
+	}
+	if res != nil {
+		j.CheckpointNotices = res.CheckpointNotices
 	}
 	switch {
 	case a.StartedAt == nil || ramProbeKilled:
@@ -356,7 +366,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedCache, Reason: cause.Reason, Worker: w.workerOf(a)})
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
-			// Nothing to wait for but the next reading: see RAMFloor.
+			// RAMFloor fences the refused reading. Pause the production window
+			// in this transaction, even if a tick or restart beats the next plan.
+			if j.Spec.Class == "production" && j.Starts == 0 && j.CancelledAt == nil &&
+				j.Spec.StartBy == nil && j.StartBy != nil && j.StartWait == nil && !w.now.After(*j.StartBy) {
+				j.StartWait = tptr(w.now)
+			}
 		} else if headroom {
 			var read *contract.Refusal
 			if refusal != nil {
@@ -788,6 +803,7 @@ func retainedJobFiles(j *store.Job, inputs contract.FileManifest) []contract.Fil
 // finish moves a job to a terminal state and keeps its files for retention.
 func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
 	j.Opening = nil
+	j.LostOverRAM = false
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
 	inputs := j.OwnInputs
@@ -1022,8 +1038,6 @@ func (a *accepted) count(c *store.Job) {
 	a.n++
 }
 
-const missingOutput = "producer has no accepted output "
-
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -1073,7 +1087,8 @@ func (q *Queue) resolve(w *txn, id string) {
 		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed",
+				fmt.Sprintf("producer has no accepted file %q; for a folder output, declare and bind a specific file inside it", source))
 			return
 		}
 		files[local] = ref

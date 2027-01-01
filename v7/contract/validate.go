@@ -168,6 +168,11 @@ func (s *Spec) ValidateJob() error {
 			findings = append(findings, foldErr("job_platform_invalid", "needs.tools", "each required tool must have a name"))
 		}
 	}
+	if len(s.ToolHints) > 24 || slices.ContainsFunc(s.ToolHints, func(tool string) bool {
+		return tool == "" || len(tool) > 80 || strings.ContainsAny(tool, "\x00\r\n/\\;:")
+	}) {
+		findings = append(findings, foldErr("job_platform_invalid", "tool_hints", "expected up to 24 executable names"))
+	}
 	if field, message := s.Needs.GPU.Invalid(); field != "" {
 		findings = append(findings, foldErr("gpu_selector_invalid", "needs.gpu."+field, message))
 	}

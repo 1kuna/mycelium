@@ -739,12 +739,13 @@ else:
     def spec(self, command, **extra):
         return {"name": "python-test", "project": "test", "priority": "experiment", "run": {"command": command}, "needs": {"memory_gb": 1, "platform": ["fake"]}, "resumable": False, **extra}
 
-    def test_consumer_skill_examples(self):
+    def test_start_here_examples(self):
         # The guide's ladder, executed as written in one Git project against the
         # real dev API: one command, files back, myce init, then the entry's whole
         # trip. The YAML block is the entry after adding outputs; the Python
         # example then reruns that entry and adopts the same job.
-        guide = (ROOT / "skills/mycelium/references/quickstart.md").read_text()
+        guide = (ROOT / "docs/START-HERE.md").read_text()
+        guide = guide.split("## 3. Run a first real job", 1)[1].split("## Where to go next", 1)[0]
         blocks = re.findall(r"^```sh\n(.*?)^```$", guide, re.M | re.S)
         self.assertEqual(len(blocks), 4, "consumer guide CLI ladder changed shape")
         entry = re.findall(r"^```yaml\n(project: .*?)^```$", guide, re.M | re.S)
@@ -789,13 +790,13 @@ else:
                                     capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_consumer_skill_relative_pixi_lock(self):
-        # The submit reference's relative Pixi lock example: the CLI uploads the
+    def test_environments_relative_pixi_lock(self):
+        # The environments guide's relative Pixi lock example: the CLI uploads the
         # project's lock and manifest, so the queue never reads env/pixi.lock.
-        guide = ROOT / "skills/mycelium/references/submit.md"
+        guide = ROOT / "docs/environments.md"
         blocks = [b for b in re.findall(r"^```sh\n(.*?)^```$", guide.read_text(), re.M | re.S)
                   if "lock_file: env/pixi.lock" in b]
-        self.assertEqual(len(blocks), 1, "submit reference must keep its relative Pixi lock example")
+        self.assertEqual(len(blocks), 1, "environments guide must keep its relative Pixi lock example")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, text in {"source/README.txt": "fixture\n",

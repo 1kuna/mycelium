@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -358,6 +359,71 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	t.Run("retained install", func(t *testing.T) { checkPreparedRestart(t, true) })
 }
 
+func TestPreparedProductionStartEndsStartWait(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, x)
+		vs[0].Environment = &contract.EnvironmentRecipe{Key: "uncached", Backend: "uv"}
+		return vs, err
+	}
+	e.reopen()
+	s := spec("compute")
+	s.Class, s.StartWindow = "production", "30s"
+	j := e.submit(s)
+	e.checkin("m1", "s1")
+	e.tick()
+	d := find(e.checkin("m1", "s1"), contract.ActStart)
+	if d == nil || d.Launch.StartBy != nil {
+		t.Fatalf("expected a grant that can prepare past the original cutoff: %+v", d)
+	}
+	e.clock.Advance(time.Second)
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhasePreparing})
+	e.tick()
+	preparing := e.stored(j.ID)
+	if preparing.StartWait == nil {
+		t.Fatal("the start window did not pause during preparation")
+	}
+	e.clock.Advance(40 * time.Second)
+	began := e.clock.Now()
+	want := preparing.StartBy.Add(began.Sub(*preparing.StartWait))
+	report := running(d.Ref)
+	report.StartedAt = &began
+	e.checkin("m1", "s1", report)
+	if got := e.stored(j.ID); got.Starts != 1 {
+		t.Fatalf("prepared command start was not recorded: %d starts, %s", got.Starts, got.State)
+	}
+
+	e.reopen()
+	e.clock.Advance(time.Minute)
+	e.checkin("m1", "s1", report)
+	reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{j.ID}})
+	must(t, err)
+	if got := reply.Jobs[0].Spec.StartBy; got == nil || !got.Equal(want) {
+		t.Errorf("start deadline after queue restart = %v, want fixed deadline %v", got, want)
+	}
+	if got := e.stored(j.ID); got.StartWait != nil {
+		t.Error("confirmed start left a pause in storage")
+	}
+
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1",
+		Released: true, Outcome: contract.OutcomeHostFault}))
+	e.checkin("m1", "s1")
+	e.tick()
+	retry := find(e.checkin("m1", "s1"), contract.ActStart)
+	if retry == nil || retry.Ref.Job != j.ID || retry.Ref.Attempt <= d.Ref.Attempt || retry.Launch.StartBy != nil {
+		t.Fatalf("expected a retry without a first-start deadline: %+v", retry)
+	}
+	retryBegan := e.clock.Now()
+	retryReport := running(retry.Ref)
+	retryReport.StartedAt = &retryBegan
+	e.checkin("m1", "s1", retryReport)
+	if got := e.stored(j.ID); got.Starts != 2 || got.State != contract.StateRunning {
+		t.Fatalf("retry did not start after the first-start deadline: %d starts, %s", got.Starts, got.State)
+	}
+}
+
 func checkPreparedRestart(t *testing.T, retained bool) {
 	e := newEnv(t)
 	if retained {
@@ -417,6 +483,99 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	a := s.Machines[0].Running[0]
 	if !a.Launching || !a.ForecastStart.Equal(a.StartedAt.Add(30*time.Second)) {
 		t.Fatalf("lost grant-time forecast: %+v", a)
+	}
+}
+
+func TestPlacementUsesToolHintsWithoutExcludingRoutes(t *testing.T) {
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+		ToolHints: []string{"bundled-tool"}}
+	j := contract.JobView{ID: "job", Project: "p", Work: "job", Ready: true, State: contract.StateQueued,
+		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
+	a.Inventory.ToolsAsked = []string{"bundled-tool"}
+	b := a
+	b.ID = "b"
+	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a, b}}
+	var history []contract.Observation
+	check := func(want string) {
+		t.Helper()
+		fillEstimates(&s, learn.Build(nil, history, t0))
+		p := pour.New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Machine != want {
+			t.Fatalf("want start on %s, got %+v, reasons %+v", want, p.Starts, p.Reasons)
+		}
+	}
+	check("a") // Neither has it. The command can bring its own.
+	s.Machines[1].Inventory.Tools = []string{"bundled-tool"}
+	check("b") // Prefer the verified worker even though a sorts first.
+	s.Machines[1].Off = "off"
+	check("a") // A known matching worker going away must not cause a hold.
+	s.Machines[1].Off = ""
+	for i, run := range []time.Duration{10 * time.Second, 25 * time.Second} {
+		history = append(history, contract.Observation{Work: j.Work, Machine: s.Machines[i].ID, Platform: inventory.Kind,
+			Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0, Run: run})
+	}
+	check("a") // The slower match must not displace measured speed.
+}
+
+func TestToolHintsKeepFallbackLaunchUnchanged(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		r := liveRig(t)
+		worker := r.station("worker")
+		const tool = "bundled-tool"
+		worker.Inventory.ToolsAsked = []string{tool}
+		if installed {
+			worker.Inventory.Tools = []string{tool}
+		}
+		worker.send(t)
+		s := spec("./install-and-run.sh")
+		s.ToolHints = []string{tool}
+		r.queue(t, s)
+		r.plan(t)
+		reply := worker.report(t)
+		d := find(reply, contract.ActStart)
+		if d == nil || d.Launch == nil {
+			t.Fatalf("no launch with installed=%v", installed)
+		}
+		if slices.Contains(d.Launch.Variant.ToolHints, tool) != installed || len(d.Launch.Variant.Tools) != 0 {
+			t.Fatalf("installed=%v, got launch variant %+v", installed, d.Launch.Variant)
+		}
+	}
+}
+
+func TestInferredXcodeWaitsForAnAllowedMac(t *testing.T) {
+	r := liveRig(t)
+	mac, linux := r.station("mac"), r.station("linux")
+	mac.Inventory.Kind.OS = "darwin"
+	mac.Inventory.DarwinJobSlots = 1
+	mac.Inventory.Tools = []string{"xcodebuild"}
+	mac.Sample.DarwinJobsTaken = 1
+	mac.send(t)
+	linux.Inventory.ToolsAsked = []string{"xcodebuild"}
+	linux.send(t)
+
+	build := spec("./build.sh")
+	build.ToolHints = []string{"xcodebuild", "optional-tool"}
+	j := r.queue(t, build)
+	r.plan(t)
+	linux.idle(t)
+	mac.idle(t)
+	if got := r.read(t, j.ID); got.State != contract.StateQueued || got.Hold == nil ||
+		!strings.Contains(got.Hold.Detail, "xcodebuild") || !strings.Contains(got.Hold.Next, "--no-tool-hints") {
+		t.Fatalf("expected a queued job with a tool explanation, got %+v", got)
+	}
+	// An explicit restriction that excludes the Mac leaves the normal route open.
+	build.AllowedMachines = []string{"linux"}
+	fallback := r.queue(t, build)
+	r.plan(t)
+	if got := linux.start(t); got.Job != fallback.ID {
+		t.Fatalf("expected the job without an allowed Mac, got %+v", got)
+	}
+	mac.Sample.DarwinJobsTaken = 0
+	mac.report(t)
+	r.plan(t)
+	if got := mac.start(t); got.Job != j.ID {
+		t.Fatalf("expected the Xcode job on the Mac, got %+v", got)
 	}
 }
 
@@ -482,8 +641,15 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.Wait.DeferredMachine != a.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
-					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
+				if r.Machine != b.ID || r.Wait.DeferredMachine != a.ID {
+					t.Fatalf("expected a wait on the faster route: %+v, starts %+v", r, p.Starts)
+				}
+				if p.Openings[job.ID] != nil {
+					if r.Code != contract.ReasonFasterElsewhere || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
+						t.Fatalf("expected a bounded wait for the reservation holder: %+v", r)
+					}
+				} else if r.Code != contract.ReasonWaitingForRoom || r.By != nil || !strings.Contains(r.Detail, "has the next reserved opening") {
+					t.Fatalf("expected the current blocker without a forecast: %+v", r)
 				}
 			}
 			pair.Now = t0.Add(wait)

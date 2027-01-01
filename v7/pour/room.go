@@ -441,26 +441,112 @@ func (m *machine) freeFor(r *route, name string, g gone) int64 {
 	return n
 }
 
-// fit says whether r has room on its machine once the work g marks has left,
-// and on which cards. Memory is a cliff, so it has to fit. Cores are not: see
-// gains.
+type roomLimit uint8
+
+const (
+	roomFits roomLimit = iota
+	roomRAM
+	roomPriorRAM
+	roomGuestRAM
+	roomHost
+	roomHostInUse
+	roomService
+	roomMacSlots
+	roomConcurrency
+	roomCPU
+	roomCUDALaunch
+	roomGrowth
+	roomReadings
+	roomCardRAM
+	roomCardBusy
+	roomCardExclusive
+	roomCardBatch
+	roomCards
+	roomCardSet
+	roomDisk
+	roomReplicaDrain
+	roomSetupRetry
+	roomPressure
+	roomGPUServer
+	roomSetupSlots
+	roomClaim
+)
+
+type roomReading struct {
+	free   int64
+	growth contract.GrowthWait
+	owner  *job
+	card   *card
+	holder *hold
+}
+
+// fit says whether r has room once the work g marks has left.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
+	devs, limit := m.roomFor(r, g, nil)
+	return devs, limit == roomFits
+}
+
+// roomFor checks the physical limits in the same order for admission and
+// reporting. A caller that needs to explain a refusal can retain its reading.
+func (m *machine) roomFor(r *route, g gone, reading *roomReading) ([]string, roomLimit) {
 	ram := m.pools["ram"]
-	if ram == nil || m.freeFor(r, "ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.freeFor(r, r.guest, g) < r.ram {
-		return nil, false
+	opening := min(r.opening, m.empty)
+	free := m.freeFor(r, "ram", g)
+	if ram == nil || free < max(r.ram, opening) {
+		if reading != nil {
+			reading.free = free
+		}
+		if opening > 0 && free < opening {
+			return nil, roomPriorRAM
+		}
+		return nil, roomRAM
+	}
+	if r.guest != "" {
+		if free := m.freeFor(r, r.guest, g); free < r.ram {
+			if reading != nil {
+				reading.free = free
+			}
+			return nil, roomGuestRAM
+		}
 	}
 	if r.build {
-		return nil, true
+		return nil, roomFits
 	}
-	if holder, slots, owner := m.hostRoom(r, g); holder != nil || r.slot && slots < 1 || owner != nil ||
-		!m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
-		return nil, false
+	holder, slots, owner := m.hostRoom(r, g)
+	switch {
+	case holder != nil && r.host:
+		return nil, roomHost
+	case holder != nil && holder.host:
+		return nil, roomHostInUse
+	case holder != nil:
+		return nil, roomService
+	case r.slot && slots < 1:
+		return nil, roomMacSlots
+	case owner != nil:
+		if reading != nil {
+			reading.owner = owner
+		}
+		return nil, roomConcurrency
+	case !m.gains(r, g):
+		return nil, roomCPU
+	case m.crowdsLaunch(r, g):
+		return nil, roomCUDALaunch
+	}
+	if !m.agreed {
+		if fits, growth := m.growthRoom(r, g); !fits {
+			if reading != nil {
+				reading.growth = growth
+			}
+			return nil, roomGrowth
+		}
+		if !m.widens(r, g) {
+			return nil, roomReadings
+		}
 	}
 	if r.width == 0 {
-		return nil, true
+		return nil, roomFits
 	}
-	devs := m.chooseCards(r, g)
-	return devs, devs != nil
+	return m.chooseCards(r, g, reading)
 }
 
 // hostRoom returns a holder that can't share with r, the free account slots,
@@ -897,8 +983,8 @@ func (m *machine) peers(c *card, g gone) int {
 	return n
 }
 
-// cardFits says whether r can use c beside what stays on it.
-func (m *machine) cardFits(c *card, r *route, g gone) bool {
+// cardRoom says whether r can use c beside what stays on it.
+func (m *machine) cardRoom(c *card, r *route, g gone) (roomLimit, *hold) {
 	peers, risk, customers, serves := 0, r.run, r.j.v.Class == "production", false
 	for _, h := range m.holds {
 		if !slices.Contains(h.devs, c.d.ID) || g != nil && g(h) {
@@ -907,33 +993,58 @@ func (m *machine) cardFits(c *card, r *route, g gone) bool {
 		risk += max(0, h.end.Sub(h.start))
 		customers = customers || h.a != nil && h.a.Class == "production" || h.j != nil && h.j.v.Class == "production"
 		serves = serves || h.serves()
-		if peers++; !contract.SharesDevice(h.whole, r.whole) || h.r != nil && !h.r.sharesWell() {
-			return false
+		peers++
+		if c.d.Unified && r.waitsForBatch(h) {
+			return roomCardBatch, h
+		}
+		if !contract.SharesDevice(h.whole, r.whole) {
+			return roomCardExclusive, nil
+		}
+		if h.r != nil && !h.r.sharesWell() {
+			return roomCardBusy, nil
 		}
 	}
 	if peers > 0 {
 		if r.guessed && (c.d.Platform == "xpu" || serves && c.pool != nil) {
-			return false // one that runs out of memory there can take the others with it
+			return roomCardBusy, nil // one that runs out of memory there can take the others with it
 		}
 		// A fault takes everything on the card with it, so sharing has to
 		// gain more than that loses. Production shares until a shared run has
 		// faulted more than runs alone do, and then waits for proof.
 		s := r.est.Sharing
 		if customers && s.Loss() > 0 && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
-			return false
+			return roomCardBusy, nil
 		}
-		if c.full || !r.sharesWell() || c.d.UnifiedCUDA() && m.atOnce(r, g) < r.ram {
-			return false
+		if c.full || !r.sharesWell() {
+			return roomCardBusy, nil
+		}
+		if c.d.UnifiedCUDA() && m.atOnce(r, g) < r.ram {
+			return roomCUDALaunch, nil
 		}
 	}
 	if c.pool == nil {
-		return c.d.Unified
+		if c.d.Unified {
+			return roomFits, nil
+		}
+		return roomCards, nil
 	}
 	free := m.freeFor(r, c.d.ID, g)
 	if r.rest { // nothing says how much it needs: it gets a card to itself until measured
-		return peers == 0 && free >= max(1, r.leastCard)
+		if peers == 0 && free >= max(1, r.leastCard) {
+			return roomFits, nil
+		}
+		return roomCards, nil
 	}
-	return free >= r.card
+	if free < r.card {
+		return roomCardRAM, nil
+	}
+	return roomFits, nil
+}
+
+// waitsForBatch applies on a shared card after one job lost its worker
+// while over its RAM grant. Either batch job can have the recorded loss.
+func (r *route) waitsForBatch(h *hold) bool {
+	return h.j != nil && (r.j.v.LostOverRAM || h.j.v.LostOverRAM) && !serves(r.j.v) && !serves(h.j.v)
 }
 
 // sharesWell is false once measured runs show that two at a time on one card
@@ -944,7 +1055,7 @@ func (r *route) sharesWell() bool {
 }
 
 // chooseCards prefers a card no bigger job is waiting for, then the first to be free, then the least busy, then the tightest that fits.
-func (m *machine) chooseCards(r *route, g gone) []string {
+func (m *machine) chooseCards(r *route, g gone, reading *roomReading) ([]string, roomLimit) {
 	type choice struct {
 		id     string
 		wanted bool
@@ -953,8 +1064,18 @@ func (m *machine) chooseCards(r *route, g gone) []string {
 		free   int64
 	}
 	var fits []choice
+	var limit roomLimit
+	var failed *card
+	var batch *hold
 	for _, c := range r.cards {
-		if c.off == "" && m.cardFits(c, r, g) {
+		if c.off != "" {
+			continue
+		}
+		need, holder := m.cardRoom(c, r, g)
+		if batch == nil {
+			batch = holder
+		}
+		if need == roomFits {
 			wanted := slices.ContainsFunc(m.claims, func(cl *claim) bool { return slices.Contains(cl.devs, c.d.ID) })
 			var at time.Time
 			for _, h := range m.holds {
@@ -963,10 +1084,27 @@ func (m *machine) chooseCards(r *route, g gone) []string {
 				}
 			}
 			fits = append(fits, choice{c.d.ID, wanted, at, m.peers(c, g), m.freeFor(r, c.d.ID, g)})
+		} else if limit == roomFits {
+			limit = need
+			failed = c
+		} else if limit != need {
+			limit = roomCards
 		}
 	}
 	if len(fits) < r.width {
-		return nil
+		if batch != nil {
+			if reading != nil {
+				reading.holder = batch
+			}
+			return nil, roomCardBatch
+		}
+		if limit == roomFits || r.width > 1 {
+			limit = roomCards
+		}
+		if reading != nil && limit == roomCardRAM {
+			reading.card = failed
+		}
+		return nil, limit
 	}
 	slices.SortStableFunc(fits, func(a, b choice) int {
 		return cmp.Or(falseFirst(a.wanted, b.wanted), a.at.Compare(b.at), cmp.Compare(a.peers, b.peers), cmp.Compare(a.free, b.free))
@@ -990,7 +1128,10 @@ func (m *machine) chooseCards(r *route, g gone) []string {
 		}
 		return nil
 	}
-	return walk(0)
+	if devs := walk(0); devs != nil {
+		return devs, roomFits
+	}
+	return nil, roomCardSet
 }
 
 func falseFirst(a, b bool) int {

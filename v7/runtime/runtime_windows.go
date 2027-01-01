@@ -27,6 +27,7 @@ import (
 // Config retains the Unix assembly's runtime configuration. Windows confines
 // each command under the local runner account and a kernel Job Object.
 type Config struct {
+	WorkerDir               string // installed worker control directory, outside its state tree
 	StateRoot, Slice        string
 	PublicImages            string
 	PrivateWheelCache       string
@@ -47,6 +48,7 @@ type Runner struct{ config Config }
 
 func New(config Config) contract.Runner { return &Runner{config: config} }
 func Sandboxes() []string               { return nil }
+func AwaitSandbox()                     {}
 func WorkerSlice(string) string         { return "" }
 func ReapInheritedChildren() error      { return nil }
 

@@ -218,6 +218,13 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if c.ReleasePending != 0 {
 		detail = append(detail, fmt.Sprintf("pending release (%d)", c.ReleasePending))
 	}
+	if m.Sample.LauncherPending {
+		detail = append(detail, "waiting for the job launcher. See the worker's startup log")
+	}
+	c.DarwinPlainJobFailure = m.Inventory.DarwinPlainJobFailure
+	if c.DarwinPlainJobFailure != "" {
+		detail = append(detail, "plain macOS jobs: "+c.DarwinPlainJobFailure)
+	}
 	viewFailure := m.Inventory.WheelImageViewFailure
 	c.WheelImageViewFailure = viewFailure
 	if viewFailure != "" {
@@ -225,6 +232,24 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	}
 	if reason := m.Inventory.IsolatedEnvironmentBuilds; reason != "" && reason != "ready" && reason != viewFailure {
 		detail = append(detail, "isolated builds: "+reason)
+	}
+	if m.Fresh && !m.Silent && m.Off == "" {
+		c.IsolatedPythonBuilds = cmp.Or(m.Inventory.IsolatedEnvironmentBuilds, "not reported")
+		c.NPMCacheProtection = "not reported"
+		if m.Inventory.Fingerprint != "" {
+			if lane, ok := m.Inventory.Lane(contract.ExecutionTarget{OS: k.OS, Arch: k.Arch, Platform: "cpu"}); ok {
+				switch {
+				case lane.SupportsReadOnlyCache():
+					c.NPMCacheProtection = "ready"
+				case k.OS == "linux":
+					c.NPMCacheProtection = "requires bubblewrap (bwrap)"
+				case k.OS == "darwin":
+					c.NPMCacheProtection = "requires Seatbelt"
+				default:
+					c.NPMCacheProtection = "unavailable on " + k.OS
+				}
+			}
+		}
 	}
 	if lacks := m.Inventory.GuestKernel; lacks != "" {
 		detail = append(detail, "guests: "+lacks)
@@ -343,7 +368,16 @@ func unreasonedPin(s contract.Spec) bool {
 	if a := s.Advanced; a != nil && a.Pin != nil && (a.Pin.Host != "" || a.Pin.Device != "") && strings.TrimSpace(a.Pin.Reason) == "" {
 		return true
 	}
-	return len(s.AllowedMachines) > 0 && !s.HasPlacementReason("allowed_machines")
+	if len(s.AllowedMachines) > 0 && !s.HasPlacementReason("allowed_machines") {
+		return true
+	}
+	if s.Extension != "" || s.ExtensionDigest != "" || len(s.Targets) == 0 || s.HasPlacementReason("targets") {
+		return false
+	}
+	system := s.Targets[0].OS
+	return system != "" && !slices.ContainsFunc(s.Targets, func(t contract.ExecutionTarget) bool {
+		return t.OS != system
+	})
 }
 
 type spell struct {

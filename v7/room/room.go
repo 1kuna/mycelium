@@ -174,22 +174,23 @@ func Short(m *contract.MachineView, devices []string, now time.Time) uint64 {
 }
 
 // Refuses says why a launch on devices, which m.Running has too, can't go ahead
-// now, or "". An OS warning only holds back new grants.
-func Refuses(m *contract.MachineView, guestRAM string, devices []string, now time.Time) string {
+// now, or "". It also reports the byte shortfall when host reservations cannot
+// fit. An OS warning only holds back new grants.
+func Refuses(m *contract.MachineView, guestRAM string, devices []string, now time.Time) (reason string, hostShort uint64) {
 	pools := Left(m, now)
 	ram := pools["ram"]
 	switch {
 	case ram == nil:
-		return "the worker has no host RAM reading"
+		return "the worker has no host RAM reading", 0
 	case slices.ContainsFunc(m.Sample.Pools, contract.Pool.AtAdmissionReserve):
-		return "available RAM is at or below the launch reserve"
+		return "available RAM is at or below the launch reserve", 0
 	case ram.Free < 0:
-		return "host RAM reservations no longer fit above the launch reserve"
+		return "host RAM reservations no longer fit above the launch reserve", uint64(-(ram.Free + 1)) + 1
 	case Short(m, devices, now) > 0:
-		return "shared CUDA reservations exceed immediately available RAM"
+		return "shared CUDA reservations exceed immediately available RAM", 0
 	}
 	if guest := pools[guestRAM]; guestRAM != "" && (guest == nil || guest.Free < 0) {
-		return "the guest RAM reading cannot confirm its reservations"
+		return "the guest RAM reading cannot confirm its reservations", 0
 	}
-	return ""
+	return "", 0
 }

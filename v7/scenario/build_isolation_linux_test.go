@@ -48,7 +48,7 @@ func TestPackageBuildCannotReadRunningJobFiles(t *testing.T) {
 		return false
 	})
 
-	resident := command("sh", "-ec", "printf synthetic > live-input; while [ ! -f finish ]; do sleep 0.05; done", l.marker)
+	resident := sized(command("sh", "-ec", "printf synthetic > live-input; while [ ! -f finish ]; do sleep 0.05; done", l.marker), 1)
 	resident.AllowedMachines = []string{machine}
 	running := l.submit(resident)
 	work := filepath.Join(l.workers[machine].node.StateRoot, "attempts", running.ID+"-1", "work")
@@ -101,7 +101,7 @@ def build_wheel(*args, **kwargs):
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := command("true")
+	s := sized(command("true"), 1)
 	s.AllowedMachines = []string{machine}
 	s.Environment = contract.Environment{Backend: "uv", LockFile: "requirements.txt", Python: strings.TrimSpace(string(version)),
 		Files: map[string][]byte{"requirements.txt": fmt.Appendf(nil, "fixture @ %s/fixture-1.0.tar.gz --hash=sha256:%s\n", srv.URL, refOf(string(archive)).SHA256)}}

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -277,6 +278,16 @@ func (k *Keeper) drop(sha string) {
 // waiting job reads the file, so it can run here without fetching it.
 // Adopt returns the cached content identity, or a zero reference on a miss.
 func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.FileRef {
+	return s.adopt(ctx, f, wanted, false)
+}
+
+// AdoptArchive caches a completed worker-owned environment archive. The
+// caller keeps the archive immutable and removes its temporary name.
+func (s *Stager) AdoptArchive(ctx context.Context, f *os.File) {
+	s.adopt(ctx, f, false, runtime.GOOS != "windows")
+}
+
+func (s *Stager) adopt(ctx context.Context, f *os.File, wanted, archive bool) contract.FileRef {
 	info, err := f.Stat()
 	if !wanted && (s.keeper == nil || s.keeper.lent() == 0) || err != nil || !info.Mode().IsRegular() {
 		return contract.FileRef{}
@@ -293,16 +304,30 @@ func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.Fi
 	}
 	defer os.RemoveAll(work)
 	tmp := filepath.Join(work, "data")
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
-	if err != nil {
+	source := contextReader{ctx, io.NewSectionReader(f, 0, info.Size())}
+	var ref contract.FileRef
+	if archive && s.link(f.Name(), tmp) == nil {
+		// The named inode must be the archive opened by the caller.
+		got, statErr := os.Lstat(tmp)
+		if statErr != nil || !os.SameFile(info, got) || f.Chmod(0o444) != nil || f.Sync() != nil {
+			return contract.FileRef{}
+		}
+		ref, err = hashContent(source)
+	} else {
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
+		if err != nil {
+			return contract.FileRef{}
+		}
+		h := sha256.New()
+		n, err := io.Copy(io.MultiWriter(out, h), source)
+		if err := errors.Join(err, out.Sync(), out.Close()); err != nil {
+			return contract.FileRef{}
+		}
+		ref = contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}
+	}
+	if err != nil || ref.SizeBytes != info.Size() {
 		return contract.FileRef{}
 	}
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, h), io.NewSectionReader(f, 0, info.Size()))
-	if err := errors.Join(err, out.Sync(), out.Close()); err != nil || n != info.Size() {
-		return contract.FileRef{}
-	}
-	ref := contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}
 	key := contract.FileKey(ref)
 	lock := s.keyLock(key)
 	if lock.Acquire(ctx, 1) != nil {

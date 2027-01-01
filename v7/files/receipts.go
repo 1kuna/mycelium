@@ -73,6 +73,7 @@ func SampleWrites(sweep contract.Sweeper, volumes []contract.DiskVolume) []contr
 				continue
 			}
 			v.FreeBytes, v.TotalBytes = free, total
+			v.ReserveBytes = Floor(total)
 			v.RoomBytes, v.LentBytes, v.OverBytes = s.roomLocked(dev, free, total)
 			if s.counted {
 				idle := func(files idleFiles) uint64 {

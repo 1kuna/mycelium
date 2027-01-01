@@ -381,6 +381,26 @@ func TestTrackedOnlyImportAdviceFromSubfolder(t *testing.T) {
 	}
 }
 
+func TestSubfolderInputMissingFromSnapshot(t *testing.T) {
+	root, _ := checkout(t, map[string]string{".gitignore": "data.txt\n", "sub/report.sh": "cat \"$1\"\n"})
+	writeFiles(t, root, map[string]string{"sub/data.txt": "local data\n"})
+	t.Chdir(filepath.Join(root, "sub"))
+	cmd := PortableOptions{Command: []string{"sh", "report.sh", "data.txt"}, Lock: "none", Resolve: true}
+	_, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err == nil || !strings.Contains(err.Error(), `"data.txt" is missing from the Git snapshot`) ||
+		!strings.Contains(err.Error(), `--input "data.txt"`) {
+		t.Fatalf("expected advice for an input missing from the snapshot, got %v", err)
+	}
+	cmd.Files = []string{"data.txt"}
+	sub, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Spec.Files["sub/data.txt"].SizeBytes == 0 {
+		t.Fatal("explicit input was not sent")
+	}
+}
+
 func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "scripts", "one-off")
@@ -514,7 +534,7 @@ func TestSuiteTools(t *testing.T) {
 	t.Run("portable declared tools", func(t *testing.T) {
 		t.Chdir(bare)
 		d := &Discovery{}
-		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, deno, zstd, xcodebuild]}"}, contract.Overrides{})
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"rg", "deno", "zstd", "xcodebuild"}}}}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -527,7 +547,7 @@ func TestSuiteTools(t *testing.T) {
 		var supplied, declared Discovery
 		for _, cmd := range []PortableOptions{
 			{Command: []string{"jq", "--version"}, Discovery: &supplied},
-			{Command: []string{"sh", "-c", "true"}, Discovery: &declared, Needs: "{tools: [jq]}"},
+			{Command: []string{"sh", "-c", "true"}, Discovery: &declared, Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"jq"}}}},
 		} {
 			cmd.Project, cmd.Resolve = "p", true
 			if _, _, err := Portable(t.Context(), cmd, contract.Overrides{}); err != nil {
@@ -561,7 +581,7 @@ func TestSuiteTools(t *testing.T) {
 			t.Setenv("PATH", tools)
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
 			d := &Discovery{}
-			sub, _, err := Portable(t.Context(), PortableOptions{Command: strings.Fields(tc.command), Needs: "{tools: [node]}", Project: "p", OS: "macos", Discovery: d, Resolve: true}, contract.Overrides{})
+			sub, _, err := Portable(t.Context(), PortableOptions{Command: strings.Fields(tc.command), Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"node"}}}, Project: "p", OS: "macos", Discovery: d, Resolve: true}, contract.Overrides{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -673,7 +693,7 @@ func TestSuiteTools(t *testing.T) {
 			})
 			t.Chdir(dir)
 			d := &Discovery{}
-			sub, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, OS: "linux", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, xcodebuild]}"}, contract.Overrides{})
+			sub, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, OS: "linux", Project: "p", Discovery: d, Resolve: true, Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"rg", "xcodebuild"}}}}, contract.Overrides{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -687,6 +707,59 @@ func TestSuiteTools(t *testing.T) {
 				t.Fatalf("supplied %v, host tools %v, notes %v", d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes)
 			}
 		})
+	}
+}
+
+func TestPortableNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64', macos = '13.3'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
+	if !slices.Equal(sub.Spec.Targets, want) || !strings.Contains(sub.Spec.RequirementReasons["target"], "Mycelium inferred") {
+		t.Fatalf("targets: %+v, reasons: %v", sub.Spec.Targets, sub.Spec.RequirementReasons)
+	}
+	opts.OS = "linux"
+	sub, _, err = Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil || !slices.Equal(sub.Spec.Targets, want[:1]) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("legacy OS selection: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+}
+
+func TestPlainProductionNamedPixiTargets(t *testing.T) {
+	root, _ := checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts := PortableOptions{Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true}
+	class := "production"
+	overrides := contract.Overrides{Class: &class}
+	if _, _, err := Portable(t.Context(), opts, overrides); err == nil || !strings.Contains(err.Error(), productionTargets) {
+		t.Fatalf("expected plain production without explicit targets to be refused, got %v", err)
+	}
+	opts.OS = "linux"
+	sub, _, err := Portable(t.Context(), opts, overrides)
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) || sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("plain production targets: %+v, reasons: %v, error: %v", sub.Spec.Targets, sub.Spec.RequirementReasons, err)
+	}
+
+	root, _ = checkout(t, map[string]string{
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', 'win-64', 'linux-ppc64le']\n",
+		"pixi.lock": "version: 7\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(root)
+	opts.OS = ""
+	sub, _, err = Portable(t.Context(), opts, overrides)
+	if err != nil || !slices.Equal(sub.Spec.Targets, want) {
+		t.Fatalf("plain production with string platforms: %+v, error: %v", sub.Spec.Targets, err)
 	}
 }
 
@@ -851,7 +924,7 @@ func TestNameFiles(t *testing.T) {
 		command    []string
 		want       string
 	}{
-		{command: []string{"python", "local-only/broken.py"}, want: "Add --input local-only/helper.py"},
+		{command: []string{"python", "local-only/broken.py"}, want: "outside the Git snapshot. To send the imports, add --input local-only/helper.py"},
 		{command: []string{"python", other + "/set"}, want: "add --input " + other + "/set"},
 		{command: []string{"cat", ".env.local"}, want: "looks like a credential"},
 		{bare: []string{".env.local"}, command: []string{"true"}, want: "looks like a credential"},
@@ -860,7 +933,7 @@ func TestNameFiles(t *testing.T) {
 		{command: []string{"cat", other + "/home/prod.env"}, want: "--input prod.env="},
 		{command: []string{"cat", other + "/home/openai_api_key.txt"}, want: "credentials stay"},
 		{command: []string{"cat", other + "/home/id_rsa_work"}, want: "credentials stay"},
-		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
+		{production: true, command: []string{"python", "local-only/try.py"}, want: `"local-only/try.py" is missing from the Git snapshot`},
 		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},
 	} {
 		if _, _, err := name(tc.production, tc.inputs, tc.bare, tc.command...); err == nil || !strings.Contains(err.Error(), tc.want) {

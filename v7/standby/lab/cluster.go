@@ -647,6 +647,22 @@ func cuts(fs *flag.FlagSet, args []string) error {
 		{"stall-home-with-two-left", func(lead, a, b *machine) {
 			c.twoLeft(l, lead, a, b, func(_, home *machine) { home.disk.Process.Signal(syscall.SIGHUP); pause(15500, 17000) })
 		}},
+		{"restart-while-home-has-no-vote", func(lead, a, b *machine) { // and no NAS keeps the key
+			c.twoLeft(l, lead, a, b, func(away, home *machine) {
+				home.disk.Process.Signal(syscall.SIGHUP)
+				for start := time.Now(); !slices.Equal(away.state().Votes, []string{away.name()}); time.Sleep(20 * time.Millisecond) {
+					if time.Since(start) > 30*time.Second {
+						c.tell()
+						l.say("home keeps its vote, although its disk stalls")
+						return
+					}
+				}
+				away.mu.Lock()
+				away.node.Process.Kill()
+				away.mu.Unlock()
+				pause(3000, 6000)
+			})
+		}},
 		{"home-differs-with-two-left", func(lead, a, b *machine) {
 			c.twoLeft(l, lead, a, b, func(_, home *machine) {
 				home.cut()

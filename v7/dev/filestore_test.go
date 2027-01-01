@@ -1,7 +1,6 @@
 package dev
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -19,7 +18,7 @@ import (
 )
 
 func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	local := t.TempDir()
 	db := filepath.Join(local, "queue.db")
 	shared := t.TempDir()
@@ -109,9 +108,7 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 			}
 			defer f.Close()
 			ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.data))), SizeBytes: int64(len(tc.data))}
-			uploadCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(uploadCtx, f); err != nil || got != ref {
+			if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(t.Context(), f); err != nil || got != ref {
 				t.Fatalf("upload during outage: %v, %v", got, err)
 			}
 			hot := filepath.Join(local, "blobs", ref.SHA256[:2], ref.SHA256)
@@ -129,20 +126,5 @@ func TestQueueFileStoreRefusesNegativeNASCopyBudget(t *testing.T) {
 	}
 	if _, err := ReadFileStoreConfig(filepath.Join(dir, "queue.db")); err == nil {
 		t.Fatal("accepted a negative NAS copy budget")
-	}
-}
-
-func TestLegacyPlannerSettingsIgnored(t *testing.T) {
-	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: contract.NewFakeClock(time.Now()), Planner: "plan", Shadow: "plan"}
-	n, err := NewQueue(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Close()
-	if err := n.Queue.Tick(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(cfg.DB), "shadow.jsonl")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("shadow output: %v", err)
 	}
 }

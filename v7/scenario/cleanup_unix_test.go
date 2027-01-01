@@ -62,7 +62,7 @@ func checkMountedCleanup(t *testing.T, mountVolume func(*testing.T, string) func
 		})
 	})
 	defer release()
-	s := command("true")
+	s := sized(command("true"), 1)
 	s.AllowedMachines = []string{"fake-1"}
 	s.WorkerData = contract.WorkerDataEphemeral
 	j := l.submit(s)
@@ -102,7 +102,7 @@ func checkMountedCleanup(t *testing.T, mountVolume func(*testing.T, string) func
 	if j := l.job(j.ID); j.WorkerDataDeletions[1].Verified {
 		t.Fatal("queue recorded deletion with a mounted filesystem still present")
 	}
-	s = command("true")
+	s = sized(command("true"), 1)
 	s.AllowedMachines = []string{"fake-1"}
 	other := l.submit(s)
 	l.finishes(other.ID)

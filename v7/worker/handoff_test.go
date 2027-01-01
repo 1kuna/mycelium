@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/internal/launch"
+	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
 
@@ -1218,6 +1219,84 @@ func TestRAMDuringCustodySync(t *testing.T) {
 	})
 }
 
+type incompleteRAMReading struct {
+	contract.Process
+	ref     contract.AttemptRef
+	bytes   uint64
+	started bool
+}
+
+func (p incompleteRAMReading) Started() (time.Time, bool) {
+	return time.Time{}, p.started
+}
+
+func (p incompleteRAMReading) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{
+		Ref: p.ref, Footprint: map[string]uint64{"ram": p.bytes},
+	}, errors.New("incomplete RAM reading")
+}
+
+func TestFakeRAMDuringCustodySync(t *testing.T) {
+	const gib = 1 << 30
+	prober := probe.Fake(1, 8, nil)
+	running := contract.AttemptRef{Job: "already-running", Attempt: 1}
+	for _, tc := range []struct {
+		name       string
+		launchRAM  uint64
+		overcommit bool
+	}{
+		{name: "exact fit", launchRAM: 8 * gib},
+		{name: "running command over its grant", launchRAM: 4 * gib, overcommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools[0].CapacityBytes, s.Pools[0].FreeBytes, s.Pools[0].ReserveBytes = 8*gib, 8*gib, 0
+				})
+				h.w.observe(h.ctx, false)
+				attempts := []contract.Process{incompleteRAMReading{ref: ref1, bytes: 7 << 20}}
+				if tc.overcommit {
+					api.push(contract.CheckinReply{Directives: []contract.Directive{start(running, func(l *contract.Launch) {
+						l.Expected["ram"] = 2 * gib
+					})}})
+					h.cycle()
+					synctest.Wait()
+					if !h.phase(running, contract.PhaseRunning)() {
+						t.Fatal("the incumbent command did not start")
+					}
+					attempts = append(attempts, incompleteRAMReading{ref: running, bytes: 6 * gib, started: true})
+				}
+				sample, err := prober.Memory(h.ctx, attempts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sample.At = h.clock.Now()
+				duringSupervisorCustodySync(h, func() {
+					h.w.mu.Lock()
+					defer h.w.mu.Unlock()
+					h.w.applyLocked(sample, 0)
+				})
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+					l.Expected["ram"] = tc.launchRAM
+				})}})
+				h.cycle()
+				synctest.Wait()
+				if !tc.overcommit {
+					if h.runner.count() != 1 || !h.phase(ref1, contract.PhaseRunning)() {
+						t.Fatal("an incomplete supervisor reading prevented an exact-fit launch")
+					}
+					return
+				}
+				h.cycle()
+				r, ok := h.report(ref1)
+				if !ok || r.Started || r.Phase != contract.PhaseRefused || !r.Cause.ReservationSuperseded() || h.runner.count() != 1 {
+					t.Fatalf("incomplete reading from a running command did not stop the launch: %+v", r)
+				}
+			})
+		})
+	}
+}
+
 func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		startBy := h.clock.Now().Add(time.Minute)
@@ -1531,7 +1610,7 @@ func TestRefusalRefresh(t *testing.T) {
 		logEntered := make(chan struct{})
 		h.api.logEntered = logEntered
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 1 << 30 })
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3 << 29 })
 			h.w.observe(h.ctx, false) // no room is left for the grant
 			r.Directives = []contract.Directive{start(ref1)}
 		}

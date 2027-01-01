@@ -505,11 +505,9 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		if err := localfs.Writable(filepath.Dir(src.Name())); err != nil {
 			return false, false, err
 		}
-		err := c.flush(root, path)
-		switch {
-		case err == nil && checkPressure == nil:
+		if checkPressure == nil {
 			_, err = c.readCopy(ctx, root, file, nil)
-		case err == nil:
+		} else {
 			between := func() error {
 				if err := checkPressure(); err != nil {
 					return interruption{err}
@@ -520,8 +518,6 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			t := newTurn(ctx, c.clock, nil, at)
 			_, err = c.readCopy(ctx, root, file, t)
 			t.end()
-		case ctx.Err() == nil:
-			c.copies.distrust(file, current)
 		}
 		if err == nil {
 			if checkPressure != nil {
@@ -556,7 +552,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			if !known || !latest.checked || c.clock.Now().Before(latest.ready) || !sameCopy(latest.info, after) {
 				return false, false, nil
 			}
-			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused, idleBefore)
+			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused, idleBefore, visiting)
 			return false, removed, err
 		}
 		if interrupted(ctx, err) || c.ends(ctx, root, err) {
@@ -748,7 +744,7 @@ func flushColdFile(root *os.Root, path string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
-func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, original fs.FileInfo, paused func() bool, idleBefore time.Time) (bool, error) {
+func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, original fs.FileInfo, paused func() bool, idleBefore time.Time, visiting bool) (bool, error) {
 	lock := s.placement(ref.SHA256)
 	lock.Lock()
 	defer lock.Unlock()
@@ -764,6 +760,9 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 	}
 	defer f.Close()
 	if !os.SameFile(original, current) {
+		return false, nil
+	}
+	if s.locallyHeld(ref.SHA256, visiting || !idleBefore.IsZero()) {
 		return false, nil
 	}
 	if !idleBefore.IsZero() {

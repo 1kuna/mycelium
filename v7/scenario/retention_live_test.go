@@ -66,7 +66,8 @@ func TestWorkerReusesResultBytesWhileTheOldJobExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := command("sh", "-ec", "printf shared > result.txt", l.marker)
+	// The fake worker also accounts for its own memory before launch.
+	s := sized(command("sh", "-ec", "printf shared > result.txt", l.marker), 1)
 	s.AllowedMachines = []string{"fake-1"}
 	s.Outputs = map[string]string{"result.txt": "result.txt"}
 	first := l.submit(s)
@@ -105,7 +106,7 @@ func TestWorkerReusesResultBytesWhileTheOldJobExpires(t *testing.T) {
 	if got.State != contract.StateSucceeded || got.Starts != 1 || !got.OutputRefs["result.txt"].SameBytes(ref) {
 		t.Fatalf("second producer did not settle its reused result: %s, %d starts, refs %v", got.State, got.Starts, got.OutputRefs)
 	}
-	s = command("sh", "-ec", "cat input > result.txt", l.marker)
+	s = sized(command("sh", "-ec", "cat input > result.txt", l.marker), 1)
 	s.AllowedMachines = []string{"fake-1"}
 	s.Files = contract.FileManifest{"input": ref}
 	s.Outputs = map[string]string{"result.txt": "result.txt"}

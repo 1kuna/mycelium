@@ -2,10 +2,14 @@
 any TestOperations a GPU and a Python with PyTorch
 any TestRemoveTreeMountAfterInspection an opt-in isolated mount namespace or disposable disk image
 any TestRemoveTreeMountBoundary an opt-in isolated mount namespace or disposable disk image
+any TestLandReturnedCaseAliases a disk that takes two names for one file
 darwin TestCandidate a release binary and a spare Mac
+darwin TestInstallWithoutLinuxUserManager systemd
 darwin TestRunningInstallGainsTheRestartRule systemd
 darwin TestRunningInstallRetriesFailedReload systemd
 darwin TestWorkerServiceReportsFailedLimitQuery systemd
+darwin TestWheelBudgetReservesOnlyTheUnpackedTreesUVNeeds/different_mounts a second mount at /dev/shm
+darwin TestSkillRefreshAcrossFilesystems a second mount at /dev/shm
 linux TestKeepSigningIdentifier macOS code signing
 linux TestMemoryBox a container of its own that it may fill
 linux TestMemoryBoxAnotherProgram a container of its own that it may fill
@@ -41,3 +45,50 @@ linux TestEngineSeparation disposable Docker engine
 linux TestEngineCUDA requires an isolated CUDA engine and image
 linux TestProjectWheelUploadAndReuse requires uv
 linux TestCachedPartIsCopiedBeforeUse a volume that can clone files
+
+# The native Linux package checks run these with root.
+linux TestADeadMountNobodyUses root to mount the fault-test filesystems
+linux TestAFailedDiskIsNoticed root to mount the fault-test filesystems
+linux TestAFileLooksAsAtHome root to mount the fault-test filesystems
+linux TestAGroupsFileStaysHome root to mount the fault-test filesystems
+linux TestAJobSeesHomeAndChangesNothingThere root to mount the fault-test filesystems
+linux TestAJobThatReachesFurtherIsNoticed root to mount the fault-test filesystems
+linux TestAnyFaultLeavesTheRightResultOrNone root to mount the fault-test filesystems
+linux TestFaultsUnderTheViewEndTheJob root to mount the fault-test filesystems
+linux TestFilesStayThemselvesAfterAMove root to mount the fault-test filesystems
+linux TestHealthyJobsAreNotRefused root to mount the fault-test filesystems
+linux TestWhatAJobClosesStaysClosed root to mount the fault-test filesystems
+linux TestWhatIsKeptBackEndsTheJob root to mount the fault-test filesystems
+
+# The native Linux environment check can use fusermount.
+linux TestABusyBuildVolumeIsDetachedOnceItIsFree FUSE build volumes unavailable under NoNewPrivs
+linux TestBuildThatFilledItsVolumeRetriesMuchLarger FUSE build volumes unavailable under NoNewPrivs
+linux TestBuildVolumeAbortFreesAStalledCall FUSE build volumes unavailable under NoNewPrivs
+linux TestBuildVolumeAllowsGitPackCreation FUSE build volumes unavailable under NoNewPrivs
+linux TestBuildVolumeImageCreatedByHelper FUSE build volumes unavailable under NoNewPrivs
+linux TestCapableWorkerSharesPublicImageAcrossProjects FUSE build volumes unavailable under NoNewPrivs
+linux TestInterruptedIsolatedInstallKeepsDownloadedBytes FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildCleansStageAfterLateExit FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildGitLockExcludesSecondOpen FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildGrowsItsCopyReservation FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildGrowsUnderRunningInstaller FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildGrowthKeepsWaitingInputs FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildHoldsDiskHeadroomDuringInstaller FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildPreservesPublicationCancellation FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildPreservesVerificationCancellation FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildProbeCleansUpWhenCanceledBeforeAttach FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildProbeWaitsForSlowMount FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildRejectsLinksOutsideWheelCache FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildStatusRejectsSandboxLaunchFailure FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildVolumeWaitsForBusyDetach FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedBuildsGrowWithinOneReservation FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedFilteredBuildRecoversAtAllPlatformBudget FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedFilteredRetryWithinLoan FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedInstallNeedsNoRoomBeyondItsReservation FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedInstallReservesBeforeUnpacking FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedStagingCannotExceedDiskBudget FUSE build volumes unavailable under NoNewPrivs
+linux TestIsolatedWheelInstallHoldsRoomUntilLateExit FUSE build volumes unavailable under NoNewPrivs
+linux TestStoppedCompileKeepsTheInstall FUSE build volumes unavailable under NoNewPrivs
+
+# The native Linux build-volume check runs this with mount access.
+linux TestPackageBuildCannotReadRunningJobFiles a sandbox that allows package build volumes to mount

@@ -97,6 +97,7 @@ type attempt struct {
 	check           quiet // of the extension's check that runs now
 	checking        bool
 	checkpoint      *contract.FileCheckpoint
+	saveRefusal     string
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
 	settled         bool // the queue has the result
@@ -134,6 +135,9 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	if r.Cause == nil && a.saveRefusal != "" && a.phase == contract.PhaseRunning {
+		r.Cause = &contract.Cause{Class: "host", Operation: "checkpoint", Code: contract.CauseCheckpointRefused, Reason: a.saveRefusal}
+	}
 	r.CanMove, r.StaysWhy = a.leaving()
 	if a.live() && a.stop == nil {
 		r.Priority = cmp.Or(a.priority, "normal")
@@ -771,7 +775,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := errors.Join(findings...); err != nil {
 		return w.refuse(a, causeOf(err, "staging_failed"), err)
 	}
-	result, lateViewErr := w.prepareAndStart(a, st, staged, staging, wd, devices, "")
+	phases := contract.SetupPhases{SlowestInput: st.SlowestInput}
+	result, lateViewErr := w.prepareAndStart(a, st, staged, staging, wd, devices, "", &phases)
 	if lateViewErr == nil {
 		return result
 	}
@@ -792,13 +797,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		return w.refuseViewFallback(a, "the worker could not verify that the previous environment view is idle", err)
 	}
 	fmt.Fprintf(ours{a.spool}, "environment: %s; retrying launch preparation\n", reason)
-	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason)
+	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason, &phases)
 	return result
 }
 
 // prepareAndStart returns a retry signal only for a failed view attachment
 // before its process began. The caller can switch activation without staging again.
-func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, staging time.Duration, wd string, devices []contract.Device, fallbackReason string) (*contract.AttemptResult, error) {
+func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, staging time.Duration, wd string, devices []contract.Device, fallbackReason string, phases *contract.SetupPhases) (*contract.AttemptResult, error) {
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
 	}
@@ -817,7 +822,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	attemptEnv := func(act contract.Activation, inputs map[string]string) (map[string]string, env.ToolActivation) {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
-		toolActivation := w.tools.Activate(job, l.Variant.Tools)
+		toolActivation := w.tools.Activate(job, l.Variant.Tools, l.Variant.ToolHints...)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
@@ -868,7 +873,27 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
+		phase, phaseAt := "", began
+		req.BuildPhase = func(next string) {
+			if phase == next {
+				return
+			}
+			now := w.clock.Now()
+			elapsed := max(0, now.Sub(phaseAt))
+			switch phase {
+			case "wait":
+				phases.Environment.Wait += elapsed
+			case "install":
+				phases.Environment.Install += elapsed
+			case "activate":
+				phases.Environment.Activate += elapsed
+			case "publish":
+				phases.Environment.Publish += elapsed
+			}
+			phase, phaseAt = next, now
+		}
 		act, err = w.prepareEnvironment(a, req)
+		req.BuildPhase("")
 		defer act.CloseViews()
 		a.envKeys = append(a.envKeys, act.HeldKeys...)
 		if res, stopped := w.interrupted(a); stopped {
@@ -1051,6 +1076,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.SetupPhases = *phases
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
@@ -1313,6 +1339,12 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 func diskRefusal(sample contract.Sample, err error) *contract.Refusal {
 	reading := sample.OutOfDisk("")
 	reading.Need = files.RefusedNeed(err)
+	for _, volume := range sample.Disk {
+		if needed, ok := reading.Need[volume.ID]; ok {
+			reading.Reason = "Last disk reading: " + volume.WriteSpace(needed)
+			break
+		}
+	}
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	if !files.KeptRoom(err) { // the sample may be from before others wrote
 		for id := range reading.Need {
@@ -1339,6 +1371,14 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.mu.Lock()
 		refused = diskRefusal(w.sample, err)
 		w.mu.Unlock()
+		if refused.Reason != "" {
+			withReading := *cause
+			withReading.Reason = refused.Reason
+			if cause.Reason != "" {
+				withReading.Reason = cause.Reason + ". " + refused.Reason
+			}
+			cause = &withReading
+		}
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {
 		if cause.Code == contract.CauseMemoryHeadroom {
@@ -1468,8 +1508,8 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
-		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
+	if reason, short := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
+		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d host_short_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], short, w.ramEvidence(&mv))
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
@@ -1684,6 +1724,29 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			if !w.awaitBound(ctx) {
 				return
 			}
+			var first time.Time
+			ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) {
+				message := ""
+				if api == nil {
+					first = time.Time{}
+				} else {
+					now := w.clock.Now()
+					if first.IsZero() {
+						first = now
+					}
+					if now.Sub(first) < time.Minute {
+						return
+					}
+					message = api.Message
+				}
+				w.mu.Lock()
+				changed := a.saveRefusal != message
+				a.saveRefusal = message
+				w.mu.Unlock()
+				if changed {
+					w.poke()
+				}
+			})
 			if err := a.pub.Run(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: %v: checkpoint publisher: %v", a.ref, err)
 			}
@@ -1803,6 +1866,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	res := w.baseResult(a)
 	res.Refused = a.refused
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
+	res.ExitedAt = exit.At
+	if res.StartedAt != nil && !exit.MainAt.IsZero() && !exit.MainAt.Before(*res.StartedAt) {
+		command := exit.MainAt.Sub(*res.StartedAt)
+		res.Command, res.ExitedAt = &command, exit.MainAt
+	}
 	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
 		res.Run = end.Sub(a.rec.StartedAt)
 		overlap := a.deviceUse.overlap
@@ -1874,7 +1942,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_exited", Reason: "keep the resident available until Mycelium requests retirement"}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
+		uploadStarted := w.clock.Now()
 		outputs, cached, cause, err := w.uploadOutputs(a)
+		res.Upload += w.clock.Now().Sub(uploadStarted)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
@@ -1906,20 +1976,32 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if stop == nil {
 		w.formResult(a, &res)
 	}
-	if a.pubDone != nil && !w.publishFinal(a, res.Outcome, res.Run) {
-		return nil
+	if a.pubDone != nil {
+		if !w.publishFinal(a, &res) {
+			return nil
+		}
+		if pub, ok := a.pub.(interface{ CheckpointNotices() []string }); ok && a.launch.Resumable {
+			res.CheckpointNotices = pub.CheckpointNotices()
+		}
 	}
 	if res.Outcome == contract.OutcomeJobFault {
 		var paths []string
 		for _, file := range a.launch.KeepOnFailure {
 			paths = append(paths, file.Path)
 		}
+		uploadStarted := w.clock.Now()
 		if !w.uploadKept(a, &res, paths) {
 			return nil
 		}
+		res.Upload += w.clock.Now().Sub(uploadStarted)
 	}
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	if a.spool != nil && a.launch.Logs != "none" && len(res.CheckpointNotices) != 0 {
+		if _, err := fmt.Fprint(a.spool, "\n", strings.Join(res.CheckpointNotices, "\n"), "\n"); err != nil {
+			log.Printf("worker: %v: checkpoint notice in job log: %v", a.ref, err)
+		}
 	}
 	return &res
 }
@@ -1954,36 +2036,45 @@ func (w *worker) recordStop(a *attempt) {
 // and before the result, so the next attempt resumes from it. It returns
 // false when the attempt was let go.
 //
-// A result that requeues the job (a planned stop, a host fault) waits for
-// the save: the queue would resume from the previous one, and the end of
-// the attempt removes this folder. So a local failure (a file the worker
-// can't open or read now) keeps the generation on disk and is tried again
-// each check-in period, reported as checkpoint_publish_pending, and again
-// by the next worker process if this one stops first: no result is recorded
-// until the save is accepted or proven invalid. A result that ends the job
-// (success, the job's own failure) needs no save, so a local failure costs
-// only the save.
-//
-// A whole program that saved itself is as large as its memory, however little
-// it had done. Fetching it takes about as long as sending it, so once sending
-// has taken half as long as the job ran here, starting from the last accepted
-// save again is the quicker way, and this one is dropped.
-func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Duration) bool {
+// Requeued jobs retry a temporarily unreadable save, or publish it on the
+// next worker process after a restart. A stalled publication falls back to
+// the previous save so the exited attempt can release.
+func (w *worker) publishFinal(a *attempt, result *contract.AttemptResult) bool {
 	if !w.awaitBound(a.ctx) {
 		return false
 	}
-	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
+	ctx := a.ctx
+	var blocked *contract.APIError
+	publish := func() error {
+		return w.finalWithin(a, max(result.Run/2, w.currentPeriod()))
+	}
+	if a.launch.Resumable {
+		limit := max(contract.FirstSaveGrace, 2*a.launch.SaveTime)
+		watched, stop := w.watchFinalUpload(ctx, limit)
+		defer stop()
+		ctx = files.WithCheckpointRefusal(watched, func(api *contract.APIError) { blocked = api })
+		publish = func() error { return a.pub.Final(ctx) }
+	}
+	requeues := result.Outcome == contract.OutcomePlanned || result.Outcome == contract.OutcomeHostFault
 	for {
-		err := w.retry(a, func() error {
-			if a.launch.Resumable {
-				return a.pub.Final(a.ctx)
-			}
-			return w.finalWithin(a, max(ran/2, w.currentPeriod()))
-		})
+		err := w.retryContext(ctx, a, publish)
 		switch {
 		case err == nil:
 		case errors.Is(err, errNotWorthSending):
-			log.Printf("worker: %v: sending its save takes longer than the %v it ran here; it goes on from the save before", a.ref, ran.Round(time.Second))
+			log.Printf("worker: %v: sending its save takes longer than the %v it ran here; it goes on from the save before", a.ref, result.Run.Round(time.Second))
+		case errors.Is(context.Cause(ctx), errFinalUploadIdle):
+			log.Printf("worker: %v: final save made no progress; going on from the last accepted save", a.ref)
+			if requeues && blocked != nil {
+				cause := contract.Cause{Operation: "checkpoint", Class: "host", Code: contract.CauseCheckpointRefused}
+				if result.Cause != nil {
+					cause = *result.Cause
+				}
+				if cause.DetailCode == "" {
+					cause.DetailCode = blocked.Code
+				}
+				cause.Reason = strings.TrimSpace(cause.Reason + " Final checkpoint was not accepted. " + blocked.Message)
+				result.Cause = &cause
+			}
 		case a.ctx.Err() != nil || refused(err):
 			w.giveUp(a, "final checkpoint", err)
 			return false
@@ -1998,8 +2089,10 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 			w.mu.Unlock()
 			w.poke()
 			select {
-			case <-a.ctx.Done():
-				return false
+			case <-ctx.Done():
+				if a.ctx.Err() != nil {
+					return false
+				}
 			case <-w.clock.After(w.currentPeriod()):
 			}
 			continue
@@ -2011,10 +2104,12 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 	}
 }
 
+var errFinalUploadIdle = errors.New("the final save stopped making progress")
+
 var errNotWorthSending = errors.New("the save is not worth sending")
 
-// finalWithin gives the final save this long. A queue that didn't answer
-// meanwhile says nothing of the save, so then there is more time.
+// finalWithin gives a whole-program save a window while the queue answers.
+// If the queue was silent during the window, the worker gives it another.
 func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
 	ctx, cancel := context.WithCancelCause(a.ctx)
 	defer cancel(nil)
@@ -2039,6 +2134,70 @@ func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
 	return err
 }
 
+// watchFinalUpload counts new offsets while the worker prepares and sends
+// files. While the queue is deciding, check-ins distinguish a live queue
+// making second copies from a silent queue.
+func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	var mu sync.Mutex
+	last := w.clock.Now()
+	var publishingSince time.Time
+	latest := func() time.Time {
+		if !publishingSince.IsZero() {
+			heard := time.Unix(0, w.answered.Load())
+			if heard.After(publishingSince) && heard.After(last) {
+				return heard
+			}
+		}
+		return last
+	}
+	changed := make(chan struct{}, 1)
+	wake := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	offsets := map[string]int64{}
+	go func() {
+		for {
+			mu.Lock()
+			wait := limit - w.clock.Now().Sub(latest())
+			if wait <= 0 {
+				cancel(errFinalUploadIdle)
+				mu.Unlock()
+				return
+			}
+			due := w.clock.After(wait)
+			mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-due:
+			case <-changed:
+			}
+		}
+	}()
+	upload := files.WithCheckpointPublishing(ctx, func(active bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if active {
+			publishingSince = w.clock.Now()
+		} else {
+			last = latest()
+			publishingSince = time.Time{}
+		}
+		wake()
+	})
+	return files.WithUploadProgress(upload, func(file string, offset int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if offset > offsets[file] {
+			offsets[file], last = offset, w.clock.Now()
+		}
+	}), func() { cancel(nil) }
+}
+
 // causePublishPending: the attempt exited with a save the worker hasn't
 // published yet for a local reason; it holds the result until it has.
 const causePublishPending = "checkpoint_publish_pending"
@@ -2053,6 +2212,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Setup:           a.rec.Setup,
 		Staging:         a.rec.Staging,
 		StagedBytes:     a.rec.Staged,
+		SetupPhases:     a.rec.SetupPhases,
 		Quiet:           a.quiet.longest,
 		Peaks:           peaks(a.reading, a.launch.Expected),
 		PeakSamples:     a.reading.HighWater,
@@ -2270,12 +2430,17 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		if accepted() {
 			return nil
 		}
+		if !res.ExitedAt.IsZero() {
+			res.AfterExit = max(res.Upload, w.clock.Now().Sub(res.ExitedAt))
+		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
 		if errors.As(err, &api) && (api.Code == contract.CodeFileStoreBusy ||
 			api.Code == contract.CodeArtifactUnknown && len(res.Kept) > 0) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
+			uploadStarted := w.clock.Now()
+			defer func() { res.Upload += w.clock.Now().Sub(uploadStarted) }()
 			if res.Success {
 				if _, _, _, err := w.uploadOutputs(a); err != nil {
 					return err
@@ -2326,9 +2491,13 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 // attempt is let go. Between tries it waits one check-in period: the worker
 // is offline, and the next try is the next contact.
 func (w *worker) retry(a *attempt, op func() error) error {
+	return w.retryContext(a.ctx, a, op)
+}
+
+func (w *worker) retryContext(ctx context.Context, a *attempt, op func() error) error {
 	for {
 		err := op()
-		again := err != nil && retryable(err) && a.ctx.Err() == nil
+		again := err != nil && retryable(err) && ctx.Err() == nil
 		w.mu.Lock()
 		if a.held = ""; again {
 			a.held = err.Error()
@@ -2338,8 +2507,8 @@ func (w *worker) retry(a *attempt, op func() error) error {
 			return err
 		}
 		select {
-		case <-a.ctx.Done():
-			return a.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
@@ -2366,7 +2535,7 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) || errors.Is(err, errSpool) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errSpool) || errors.Is(err, errNotWorthSending) {
 		return false
 	}
 	var api *contract.APIError

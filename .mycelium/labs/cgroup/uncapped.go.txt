@@ -1,0 +1,38 @@
+package probe
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+func TestUncappedWireProof(t *testing.T) {
+	procMeminfo = filepath.Join(t.TempDir(), "meminfo")
+	if err := os.WriteFile(procMeminfo, []byte("MemTotal: 67108864 kB\nMemAvailable: 41943040 kB\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := Local(contract.NodeConfig{ReserveGB: 12})
+	defer p.Close()
+	inv, err := p.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.Memory(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(struct {
+		Inventory contract.Inventory
+		Pools []contract.Pool
+		Available uint64
+	}{inv, s.Pools, s.UsableRAM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("UNCAPPED %s\n", out)
+}

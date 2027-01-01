@@ -44,3 +44,20 @@ func TestNever(t *testing.T) {
 		})
 	}
 }
+
+// A worker that has just started reports in before it knows its sandbox. That
+// must not turn away work only it can run.
+func TestNeverWaitsForTheLauncherCheck(t *testing.T) {
+	linux := ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
+	m := MachineView{ID: "m", Inventory: Inventory{LogicalCPUs: 8, Kind: MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}}}
+	v := Variant{Target: linux, Isolation: "sandboxed"}
+	var j JobView
+	m.Sample.LauncherPending = true
+	if why, _ := j.Never(&v, &m, true); why != "" {
+		t.Errorf("while the launcher is being checked: %q", why)
+	}
+	m.Sample.LauncherPending = false
+	if why, _ := j.Never(&v, &m, true); why != "no sandbox" {
+		t.Errorf("after the check: %q, want no sandbox", why)
+	}
+}

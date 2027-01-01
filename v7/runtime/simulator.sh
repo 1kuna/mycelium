@@ -65,6 +65,26 @@ if [[ $tool == xcrun ]]; then
     exec /usr/bin/xcrun simctl --set "$setdir" "$@"
 fi
 
+create_device() {
+    local name=$1 output status
+    if output=$("${sim[@]}" create "$@" 2>&1 >/dev/null); then
+        if [[ -n $output ]]; then printf '%s\n' "$output" >&2; fi
+        return 0
+    else
+        status=$?
+    fi
+    # A registered runtime can lose its mount. Ask CoreSimulator to scan its
+    # local images only for the missing-runtime error, then try once more.
+    if [[ $status == 145 ]] &&
+        /usr/bin/grep -Fxq "Could not find an available runtime for device type '$name'" <<< "$output" &&
+        /usr/bin/xcrun simctl runtime scan-and-mount >/dev/null; then
+        "${sim[@]}" create "$@" >/dev/null
+        return
+    fi
+    if [[ -n $output ]]; then printf '%s\n' "$output" >&2; fi
+    return "$status"
+}
+
 # A custom set starts empty. Preserve devices the job created itself.
 for target in "${targets[@]}"; do
     name= os=
@@ -80,9 +100,9 @@ for target in "${targets[@]}"; do
     devices=$("${sim[@]}" list devices available)
     if [[ $devices != *"    $name ("* ]]; then
         if [[ -n $os && $os != latest ]]; then
-            "${sim[@]}" create "$name" "$name" "com.apple.CoreSimulator.SimRuntime.iOS-${os//./-}" >/dev/null
+            create_device "$name" "$name" "com.apple.CoreSimulator.SimRuntime.iOS-${os//./-}"
         else
-            "${sim[@]}" create "$name" "$name" >/dev/null
+            create_device "$name" "$name"
         fi
     fi
 done

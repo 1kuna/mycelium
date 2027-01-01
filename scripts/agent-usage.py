@@ -42,7 +42,16 @@ LOOP = re.compile(r"\b(?:while|until)\b")
 ENDED = re.compile(r"\b(?:succeeded|failed|cancelled)\b")
 OPEN = re.compile(r"\b(?:queued|running|preparing|starting|stopping|paused)\b")
 # How the two harnesses say that a command goes on without its caller.
-BEHIND = re.compile(r"(?:background|backgrounded)[^\n]*?\bID:? *([\w-]+)|session ID:? (\d+)|cell ID:? (\w+)", re.I)
+BEHIND = re.compile(
+    r"(?:background|backgrounded)[^\n]*?\bID:? *([\w-]+)"
+    r"|session ID:? (\d+)|cell ID:? ([\w-]+(?::[\w-]+)?)"
+    r'|"session_id"\s*:\s*(\d+)\s*,\s*"original_token_count"\s*:', re.I,
+)
+NESTED_POLL = re.compile(r"""\btools\.write_stdin\s*\(\s*\{[^}]*?["']?session_id["']?\s*:\s*(\d+)\b""")
+JOB_LINE = re.compile(
+    r'(?:^|\n|\\n|")([0-9a-f]{16}) (submitted|queued|running|preparing|starting|'
+    r'stopping|paused|succeeded|failed|cancelled)\b',
+)
 CUT = re.compile(r"timed out after|exceeded|detached; job|wait interrupted|wait timed out")
 
 
@@ -149,7 +158,7 @@ def scan(job):
                     rows.append((call, path, found, len(text), len(reply), context, skill, reference,
                                  set(JOB.findall(text)) if "status" in found else set(),
                                  set(JOB.findall(text + "\n" + reply)) if found else set()))
-    return [(own, *r) for r in rows], [(own, path, *r) for r in follow.rows if begin <= r[1] < end]
+    return [(own, *r) for r in rows], [(own, path, *r) for r in follow.checks() if begin <= r[1] < end]
 
 
 class Follow:
@@ -164,6 +173,12 @@ class Follow:
 
     def __init__(self):
         self.rows, self.open, self.last, self.known, self.behind, self.active = [], {}, set(), {}, {}, False
+        self.identified = {}
+
+    def checks(self):
+        for row in self.rows:
+            jobs = {self.identified.get(job, job) for job in row[6]}
+            yield (*row[:6], tuple(sorted(jobs)), *row[7:])
 
     def line(self, line):
         self.active = self.active or "myce" in line
@@ -181,37 +196,83 @@ class Follow:
             return
         for kind, call, body in events(entry) if isinstance(entry, dict) else ():
             if kind == "call":
-                self.open[call] = (when(entry), body)
+                payload = entry.get("payload") or {}
+                tool = payload.get("name") if isinstance(payload, dict) else None
+                self.open[call] = (when(entry), body, tool)
             elif call in self.open:
-                at, body_in = self.open.pop(call)
-                self.ask(call, at, max(0, when(entry) - at), body_in, text_of(body))
+                at, body_in, tool = self.open.pop(call)
+                self.ask(call, at, max(0, when(entry) - at), body_in, text_of(body), tool)
 
-    def ask(self, call, at, took, body, reply):
+    def ask(self, call, at, took, body, reply, tool=None):
         text = shell_text(body)
         whole = body if isinstance(body, str) else json.dumps(body)
         verbs = set(commands(text)) & {"status", "wait", "logs", "attach", "run", "submit"}
-        slept = [float(n) * {"m": 60, "h": 3600}.get(unit, 1) for n, unit in SLEEP.findall(text)]
+        # The command after `myce run --` is the worker's work, not a local wait.
+        local = re.split(r"\bmyce\s+run\b[^\n]*?\s--\s", text, maxsplit=1)[0] if "run" in verbs else text
+        slept = [float(n) * {"m": 60, "h": 3600}.get(unit, 1) for n, unit in SLEEP.findall(local)]
         pending = {j for j, knew in self.known.items() if knew != "ended"}
         marks = isinstance(body, dict) and "taskIds" in body  # tells T3 to wait, and shows nothing
-        looked = [] if marks else [name for name in self.behind if re.search(
-            r"(?:session|cell)_?id\W{1,6}%s\b" % name if len(name) < 8 else re.escape(name), whole, re.I)]
+        if tool in {"wait", "write_stdin"}:
+            args = body
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            field = "cell_id" if tool == "wait" else "session_id"
+            handles = [str(args.get(field))] if isinstance(args, dict) else []
+        elif tool == "exec":
+            handles = NESTED_POLL.findall(whole)
+        else:
+            handles = []
+        poll = tool in {"wait", "write_stdin"} or bool(handles)
+        if poll:
+            looked = [handle for handle in handles if handle in self.behind]
+        else:
+            looked = [] if marks else [name for name in self.behind if re.search(
+                r"(?:session|cell)_?id\W{1,6}%s\b" % re.escape(name)
+                if len(name) < 8 else re.escape(name), whole, re.I)]
         if not verbs and not looked:
             if slept and max(slept) >= 5 and pending:
-                self.rows.append((call, at, took, "sleep", "", 0, (), False, len(reply)))
+                self.rows.append((call, at, took, "sleep", "", 0, (), False, len(reply), False))
             return
         new = bool(verbs & {"run", "submit"})
+        observed_jobs = JOB_LINE.findall(reply) if looked and poll else []
         if looked and not verbs:
             verb, jobs = "look", set().union(*(self.behind[n] for n in looked))
+            if poll and len(jobs) == 1:
+                pending_id = next(iter(jobs))
+                actual = {job_id for job_id, _ in observed_jobs}
+                if not JOB.fullmatch(pending_id) and len(actual) == 1:
+                    job_id = next(iter(actual))
+                    self.identified[pending_id] = job_id
+                    self.known[job_id] = self.known.pop(pending_id)
+                    for watching_jobs in self.behind.values():
+                        if pending_id in watching_jobs:
+                            watching_jobs.remove(pending_id)
+                            watching_jobs.add(job_id)
+                    jobs = actual
         else:
             verb = "run" if new else "wait" if verbs & {"wait", "attach"} else "logs" if "logs" in verbs else "status"
             jobs = set(JOB.findall(text)) or set(JOB.findall(reply)) & set(self.known) or (set(JOB.findall(reply)) if new else set(self.last))
         names = [next(filter(None, m)) for m in BEHIND.findall(reply)]
+        if poll and not verbs:
+            # A completed wait can yield a new handle for a nested command.
+            # The old handle is only live if the harness yields it again.
+            for handle in looked:
+                if handle not in names:
+                    self.behind.pop(handle)
         jobs = jobs or set(names)  # a run in the background hasn't said which job it is
         knew = [self.known.get(j, "sent") for j in jobs]
         repeat = bool(jobs) and "sent" not in knew and not new
         order = ("watched", "cut", "open", "held", "ended")
         state = min(filter(None, knew), key=order.index) if repeat else ""
-        self.rows.append((call, at, took, verb, state, sum(slept), tuple(sorted(jobs)), bool(slept and LOOP.search(text)), len(reply)))
+        # One final read delivers the verdict. Keep it visible separately from
+        # reads that only checked whether the process was still going.
+        finished = {job_id for job_id, status in observed_jobs if ENDED.fullmatch(status)}
+        verdict = verb == "look" and bool(jobs) and jobs <= finished
+        self.rows.append((call, at, took, verb, state, sum(slept), tuple(sorted(jobs)),
+                          bool(slept and LOOP.search(local)), len(reply), verdict))
         self.last = jobs or self.last
         if "--id-only" in text and "wait" not in verbs:
             now = "sent"
@@ -224,11 +285,11 @@ class Follow:
         elif CUT.search(reply):
             now = "cut"
         elif ENDED.search(reply) or verb == "wait":
-            now = "ended" if verb in ("run", "wait") or not OPEN.search(reply) else "open"
+            now = "ended" if verb in ("run", "wait") or not OPEN.search(reply) or verdict else "open"
         else:
             now = "sent" if new else "open"
-        if now == "open" and state == "watched":
-            now = "watched"  # looking doesn't end the command that waits
+        if now == "open" and state == "watched" and any(jobs & watched for watched in self.behind.values()):
+            now = "watched"
         for j in jobs:
             self.known[j] = now
 
@@ -258,7 +319,7 @@ def summary(rows):
 def following(rows):
     checks, jobs = [r for r in rows if r[5] != "sleep"], collections.Counter()
     repeats = [r for r in checks if r[6]]
-    for _, path, _, _, _, _, knew, _, named, _, _ in checks:
+    for _, path, _, _, _, _, knew, _, named, _, _, _ in checks:
         for j in named:
             jobs[path, j] += bool(knew)
     sleeps = [r for r in rows if r[5] == "sleep" or r[7] >= 5]
@@ -268,6 +329,7 @@ def following(rows):
         "jobs_never_asked_again": sum(c == 0 for c in jobs.values()), "jobs_asked_again_5_times_or_more": sum(c >= 5 for c in jobs.values()),
         "repeats_by_what_was_known": dict(collections.Counter(r[6] for r in repeats).most_common()),
         "repeats_by_question": dict(collections.Counter(r[5] for r in repeats).most_common()),
+        "repeated_checks_delivering_outcome": sum(r[11] for r in repeats),
         "sleeps": len(sleeps), "sleep_hours": round(sum(r[4] for r in sleeps) / 3600, 1), "hand_made_loops": sum(r[9] for r in checks),
     }
 

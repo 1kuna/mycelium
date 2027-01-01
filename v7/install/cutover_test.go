@@ -17,7 +17,52 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 )
+
+func TestUninstallKeepsRunningQueueWithoutService(t *testing.T) {
+	noService(t)
+	root := t.TempDir()
+	l, _ := localLayout(root, "queue")
+	var out, stderr bytes.Buffer
+	if code := Main([]string{"install", "queue", "--root", root}, &out, &stderr); code != 0 {
+		t.Fatalf("install exit %d: %s", code, stderr.String())
+	}
+	if err := os.Remove(l.Unit()); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := client.ReadInstalled(l.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(cfg.StateRoot, "keep")
+	if err := os.WriteFile(state, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.Take(cfg.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"uninstall", "--root", root, "--role", "queue"}
+	code := Main(args, &out, &stderr)
+	if err := claim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code == 0 || !strings.Contains(stderr.String(), "stop the queue") {
+		t.Fatalf("uninstall with live queue exited %d: %s", code, stderr.String())
+	}
+	for _, path := range []string{state, l.Config(), l.Credentials(), l.Binary()} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := Main(args, &out, &stderr); code != 0 {
+		t.Fatalf("uninstall after stop exited %d: %s", code, stderr.String())
+	}
+	if _, err := os.Stat(cfg.StateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state after uninstall: %v", err)
+	}
+}
 
 func TestInstallRefusesLegacyStateWithoutWrites(t *testing.T) {
 	for _, role := range []string{"queue", "worker"} {
@@ -256,7 +301,8 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 
 // An attached computer leaves as any worker does, once its work has ended and
 // no file is left that only it keeps, and gives up its own key last. One whose
-// access is already gone, or whom the queue has forgotten, just cleans up.
+// access is already gone, or whom the queue has forgotten, can clean up
+// once it has no retained files.
 func TestUninstallAttached(t *testing.T) {
 	noService(t)
 	for _, how := range []string{"", "detached", "forgotten", "now"} {
@@ -278,7 +324,7 @@ func TestUninstallAttached(t *testing.T) {
 				switch call := asked[len(asked)-1]; {
 				case detached:
 					apiError(w, 401, contract.CodeMachineRemoved, "removed")
-				case forgotten && strings.Contains(call, "/m-1/"):
+				case forgotten && (strings.Contains(call, "/m-1/") || call == "POST /api/files/leaving"):
 					apiError(w, 404, contract.CodeMachineUnknown, "machine is unknown")
 				case call == "POST /api/workers/m-1/leave":
 					if only < 3 && !now {
@@ -325,6 +371,18 @@ func TestUninstallAttached(t *testing.T) {
 				args = append(args, "--now")
 			}
 			var out, errOut bytes.Buffer
+			if detached || forgotten {
+				if code := Main(args, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "only copy") {
+					t.Fatalf("uninstall did not refuse unverified retained files: %s", errOut.String())
+				}
+				if got, err := os.ReadFile(kept); err != nil || string(got) != "a kept file" {
+					t.Fatalf("uninstall changed the retained file: %q, %v", got, err)
+				}
+				if err := os.Remove(kept); err != nil {
+					t.Fatal(err)
+				}
+				errOut.Reset()
+			}
 			if code := Main(args, &out, &errOut); code != 0 {
 				t.Fatalf("uninstall exit %d: %s", code, errOut.String())
 			}

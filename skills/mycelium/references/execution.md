@@ -62,8 +62,9 @@ environment or its source):
   resume. Private attempts leave no checkpoint files in that cache.
 - Close every child that writes into the save before leaving the block.
 
-Claim `resumable: true` only with a real restore. A checkpoint is kept 72
-hours after the job ends; it is not a result. A resume stays on the target
+Claim `resumable: true` only with a real restore. Mycelium keeps only the newest
+accepted checkpoint for 72 hours after the job ends. Put finished results in
+declared `outputs`. A resume stays on the target
 (OS, architecture, platform) that wrote the newest save unless you declare
 tested `resume_compatibility` across targets. The helper's single-file PyTorch
 save is portable. Put `resume_compatibility` under `advanced` with

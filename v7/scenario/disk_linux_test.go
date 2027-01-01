@@ -44,7 +44,7 @@ func TestWorkerRetriesResultAfterFullUploadVolume(t *testing.T) {
 	})
 	uploads := filepath.Join(l.root, "queue", "uploads")
 	detach := mountCleanupFixture(t, uploads)
-	s := command("sh", "-ec", "head -c 2097152 /dev/zero | tr '\\000' X > result.txt", l.marker)
+	s := sized(command("sh", "-ec", "head -c 2097152 /dev/zero | tr '\\000' X > result.txt", l.marker), 1)
 	s.Outputs = map[string]string{"result.txt": "result.txt"}
 	j := l.submit(s)
 	select {

@@ -45,6 +45,7 @@ type fleet struct {
 	leader   string
 	line     string
 	group    *Group
+	give     map[string]func() string // the key, for a machine that has it
 	full     bool                     // no machine has room to run the queue
 	off      map[string]time.Duration // how far a machine's clock is off
 }
@@ -59,7 +60,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
-	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
+	c := Config{Key: f.give[machine], Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}
@@ -278,7 +279,8 @@ func TestAStartNotesTheMembers(t *testing.T) {
 
 // The group finds its members, replaces one that dies, and goes home.
 func TestTheGroupKeepsThreeMembers(t *testing.T) {
-	t.Parallel()
+	// The two surviving voters need timely heartbeats while the group replaces b.
+	// Run this without competing with other tests in this package.
 	f := newFleet(t, "home", "b")
 	f.machines = append(f.machines, Machine{"laptop", false, true})
 	f.start("home", true)
@@ -402,9 +404,8 @@ func (f *fleet) goesOn() {
 
 // No change of the members stops the queue while one of three is down.
 func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
-	t.Parallel()
+	// Each case needs both surviving voters to keep answering after one stops.
 	t.Run("one is ruled out", func(t *testing.T) {
-		t.Parallel()
 		f := newFleet(t, "home", "b", "c")
 		f.start("home", true)
 		f.becomes("home b c", "")
@@ -415,7 +416,6 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 	})
 	for _, dead := range []string{"b", "c"} {
 		t.Run("home returns without "+dead, func(t *testing.T) {
-			t.Parallel()
 			f := newFleet(t, "x", "b", "c")
 			f.start("x", true)
 			f.becomes("x b c", "")
@@ -433,7 +433,6 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 			f.goesOn()
 		})
 		t.Run("the copies end without "+dead, func(t *testing.T) {
-			t.Parallel()
 			f := newFleet(t, "home", "b", "c")
 			f.start("home", true)
 			f.becomes("home b c", "")
@@ -480,13 +479,12 @@ func TestABrokenMachineMakesWay(t *testing.T) {
 
 // One that can't run the queue well hands the lead on, and its vote still counts.
 func TestAnotherLeads(t *testing.T) {
-	t.Parallel()
+	// After home stops, both remaining voters must answer for the handoff.
 	for name, spoil := range map[string]func(*Node){
 		"after a failure": func(n *Node) { n.tried(tries{Failed: 3, At: time.Now()}) },
 		"without the key": func(n *Node) { n.cfg.Lacks = func(string) error { return errors.New("no key") } },
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			f := newFleet(t, "home", "b", "c")
 			f.start("home", true)
 			f.becomes("home b c", "")
@@ -690,6 +688,8 @@ func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
 		c, err := home.link.dial(keyProtocol, raft.ServerAddress(b.cfg.Listen), 5*time.Second)
 		must(t, err)
 		defer c.Close()
+		_, err = io.WriteString(c, "key "+string(home.ID())+"\n")
+		must(t, err)
 		must(t, c.SetDeadline(time.Now().Add(10*time.Second)))
 		if said, err := io.ReadAll(c); len(said) != 0 || err != nil { // the other side closed it
 			t.Fatalf("it says %q, %v", said, err)

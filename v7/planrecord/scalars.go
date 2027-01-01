@@ -54,7 +54,7 @@ func init() {
 	allowScalars[contract.RouteKey]("Variant")
 	allowScalars[contract.RunTiming]("Duration Spread Samples")
 	allowScalars[contract.RunningAttempt]("Variant Whole Cores Threads Expected StartedAt RunBeforeReport ForecastStart Launching Prepare Exited ExitedAt Stopping Inactive UnconfirmedCustody Resumable Backfill LastSave ReleaseBy Known Guessed Trial CanPause Paused CutOff")
-	allowScalars[contract.Sample]("DiskAt DiskStale At MemoryStale Relieves FreeCPUs DarwinJobsTaken")
+	allowScalars[contract.Sample]("DiskAt DiskStale At MemoryStale LauncherPending Relieves FreeCPUs DarwinJobsTaken")
 	allowScalars[contract.SetupDisk]("RestoreBytes Restore ArchiveBytes UnkeyedCache Copies Cache")
 	allowScalars[contract.Sharing]("Alone AloneFaults Shared SharedFaults")
 	allowScalars[contract.Sized]("Need")

@@ -1,14 +1,17 @@
 """Standalone worker entry point for the gateway's GGUF probe and sidecar."""
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import urllib.request
+import zlib
 
 
 # Official llama.cpp b13171 release assets. The worker selects its own build.
@@ -73,10 +76,29 @@ def footprint(args):
     return device, host
 
 
-def reservation(args):
+def reservation(args, projector=None):
     # Preserve workspace, driver, Python and server headroom on every backend.
     device, host = footprint(args)
+    if projector:
+        # fit-params projects the language model only. Budget the projector
+        # weights on both sides of the upload and allow encoder workspace.
+        # The serving calibration measures actual load and image prefill.
+        mib = (Path(projector).stat().st_size + (1 << 20) - 1) >> 20
+        device += mib + 1024
+        host += mib + 512
     return device + 512, host + 1024
+
+
+def probe_image():
+    """A PNG generated with the standard library for the calibration turn."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    width = height = 512
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = (b"\x00" + b"\xff\x00\x00" * width) * height
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
 def verify(alias, context, slots, *relay):
@@ -88,26 +110,40 @@ def verify(alias, context, slots, *relay):
             return json.load(response)
 
     model = read("/v1/models")["data"][0]
+    props = read("/props")
     if (model["id"] != alias or model["meta"]["n_ctx"] != int(context)
-            or model["meta"]["n_ctx_train"] < int(context) or read("/props")["total_slots"] != int(slots)):
+            or model["meta"]["n_ctx_train"] < int(context) or props["total_slots"] != int(slots)):
         raise ValueError("engine did not provide the verified context and parallelism")
     if relay:
         os.execv(sys.executable, [sys.executable, *relay])
     # A calibration run exits after decode so the queue captures its full peak.
     headers["Content-Type"] = "application/json"
     body = {"model": alias, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 1}
+    if os.environ.get("ENGINE_VERIFY_PROJECTOR"):
+        vision = props.get("modalities", {}).get("vision") is True
+        Path("modalities.json").write_text(json.dumps(["text", "image"] if vision else ["text"]))
+        if vision:
+            body["messages"][0]["content"] = [
+                {"type": "text", "text": "Describe the image."},
+                {"type": "image_url", "image_url": {"url": probe_image()}},
+            ]
     if not read("/v1/chat/completions", json.dumps(body).encode()).get("choices"):
         raise ValueError("engine failed the warm-up request")
 
 
 def main(mode, filename, context, slots, *params):
-    model = str(Path(os.environ["MYCE_MODEL_CHAT"], filename))
+    snapshot = Path(os.environ["MYCE_MODEL_CHAT"])
+    model = str(snapshot / filename)
+    projector = None
+    if params[-2:-1] == ("--mmproj",):
+        projector = str(snapshot / params[-1])
+        params = params[:-2]
     context, slots = int(context), int(slots)
     install()
     if mode == "fit":
         profile = []
         for width in range(1, slots + 1):
-            device, host = reservation(arguments(model, context, width))
+            device, host = reservation(arguments(model, context, width), projector)
             profile.append((width, device, host))
         Path("fit.json").write_text(json.dumps(profile))
         return
@@ -118,13 +154,14 @@ def main(mode, filename, context, slots, *params):
         import engine_pool
         args, values = engine_pool.tune(args, engine_pool.tuned_steps())
         engine_pool.record_settings(values, context, slots * context, slots)
-    device, host = reservation(args)
+    device, host = reservation(args, projector)
     if device > int(device_limit) or host > int(host_limit):
         raise ValueError("backend projection exceeds the admitted memory")
     binary = "llama-b13171/llama-server"
-    os.execv(binary, [binary, *args, "--fit", "off", "--alias", alias, "--host", "127.0.0.1",
+    vision_args = ["--mmproj", projector] if projector else ["--no-mmproj"]
+    os.execv(binary, [binary, *args, *vision_args, "--fit", "off", "--alias", alias, "--host", "127.0.0.1",
                       "--port", os.environ["MYCE_SIDECAR_PORT"], "--api-key-file", "relay.key",
-                      "--no-webui", "--no-slots", "--no-mmproj", "--log-disable", "--cont-batching",
+                      "--no-webui", "--no-slots", "--log-disable", "--cont-batching",
                       "--kv-unified", "--kv-unified-per-slot", str(context), "--cache-ram", "0",
                       "--ctx-checkpoints", "0", "--no-context-shift"])
 

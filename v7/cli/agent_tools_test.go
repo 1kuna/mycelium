@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,54 @@ func TestRunWithFinishedKeyReportsExistingOutcome(t *testing.T) {
 	out, diagnostic, code := runCLI(t, url, "", args...)
 	if code != 0 || out != first || !strings.Contains(diagnostic, "cancelled") || !strings.Contains(diagnostic, "new --key") {
 		t.Fatalf("repeated submission: code %d, stdout %q, stderr %q", code, out, diagnostic)
+	}
+}
+
+func TestSubmissionExplainsIgnoredDeviceList(t *testing.T) {
+	const warning = `Ignored needs.gpu.devices. Mycelium chooses the GPU. If this job requires that device, remove the list and use advanced: {pin: {device: "cuda:1", reason: "why this exact GPU is required"}}.`
+	for _, mode := range []string{"run", "submit"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, example := range []struct {
+				name, fields string
+				ignored      bool
+			}{
+				{"unreasoned", "needs: {gpu: {devices: ['cuda:1']}}\n", true},
+				{"reasoned", "advanced: {pin: {device: 'cuda:1', reason: 'compare this exact GPU'}}\n", false},
+				{"portable", "needs: {platform: cuda, memory_gb: 1}\n", false},
+			} {
+				t.Run(example.name, func(t *testing.T) {
+					dir := t.TempDir()
+					t.Chdir(dir)
+					f, url := newFake(t)
+					spec := "run: {command: [true]}\n" + example.fields
+					args := []string{"submit", "job.yaml"}
+					if mode == "run" {
+						spec = "project: sample\nentries:\n  report:\n    " + strings.ReplaceAll(strings.TrimSuffix(spec, "\n"), "\n", "\n    ") + "\n"
+						args = []string{"run", "--id-only", "--adapter", "job.yaml", "--entry", "report"}
+					} else {
+						spec = "name: report\nproject: sample\n" + spec
+					}
+					if err := os.WriteFile("job.yaml", []byte(spec), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "run" {
+						commitProject(t, dir)
+					}
+					out, diagnostic, code := runCLI(t, url, "", args...)
+					got := strings.Count(diagnostic, warning)
+					if code != 0 || out != jobID+"\n" || (got == 1) != example.ignored || got > 1 {
+						t.Fatalf("exit %d, stdout %q, stderr %q", code, out, diagnostic)
+					}
+					if example.ignored {
+						sent := f.jobs[jobID].Spec
+						if sent.Needs.GPU == nil || len(sent.Needs.GPU.Devices) != 1 || sent.Needs.GPU.Devices[0] != "cuda:1" ||
+							sent.RequirementReasons["device"] != "" {
+							t.Fatalf("submission changed the legacy selection: %+v", sent.Needs.GPU)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

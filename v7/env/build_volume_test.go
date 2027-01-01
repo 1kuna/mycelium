@@ -125,7 +125,8 @@ func TestBuildThatFilledItsVolumeRetriesMuchLarger(t *testing.T) {
 		"small machine": {lent, staging * 5 / 4, lent / 2},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := newCacheAt(t.TempDir(), files.NewSweeper(tc.lent), runner, contract.SystemClock{})
+			c := newCacheAt(isolatedBuildTestDir(t), files.NewSweeper(tc.lent), runner, contract.SystemClock{})
+			t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
 			c.fixedStaging = staging
 			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard)
 			var failure *contract.CauseError
@@ -236,7 +237,6 @@ func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 			if ctx.Err() != nil {
 				t.Fatalf("detach retried with a canceled context: %v", ctx.Err())
 			}
-			time.Sleep(31 * time.Second)
 			return unmountBuildVolume(ctx, path)
 		}); err != nil {
 			t.Fatal(err)

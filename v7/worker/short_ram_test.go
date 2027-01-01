@@ -6,6 +6,7 @@ import (
 	"fmt"
 	mrand "math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -396,6 +397,107 @@ func TestOrdinaryBuildBesideProductionService(t *testing.T) {
 	m := &ramSim{items: append(items, service), machines: []*simMachine{{id: "a", ram: 4096, reserve: 512, reads: 1}}}
 	if !m.run(t, 65*time.Minute, items) || items[0].ended.Sub(m.open) < time.Hour || m.stops != 0 {
 		t.Fatalf("build finished at %s with %d stops", items[0].ended.Sub(m.open), m.stops)
+	}
+}
+
+func TestGrowingBuildsYieldForProduction(t *testing.T) {
+	const second = time.Second
+	const mib = 1 << 20
+	builds := simBuilds(2, "experiment", "normal", 7680, 6*second, 0, second)
+	production := &simItem{id: "production", class: "production", ram: 2048, at: 4 * second, takes: second}
+	m := &simMachine{id: "a", ram: 12288, reserve: 4096, reads: 1,
+		others: []simUse{{4 * second, 7 * second, 3600}}}
+	s := &ramSim{items: append(builds, production), machines: []*simMachine{m}}
+	s.run(t, production.at, []*simItem{production})
+	w := m.h.w
+	c := w.checkin()
+	free := c.Sample.Pools[0].FreeBytes / mib
+	if len(contract.ActiveBuilds(c.Environments)) != 2 || free <= m.reserve {
+		t.Fatalf("need two growing builds above reserve: %d MiB free", free)
+	}
+	w.mu.Lock()
+	newer := w.preparations[builds[1].id]
+	w.mu.Unlock()
+
+	// Both installers were allowed to start. Once they have taken the
+	// physical reserve, an installer must give back RAM.
+	s.run(t, 4*contract.MemoryPeriod, []*simItem{production})
+	free = w.checkin().Sample.Pools[0].FreeBytes / mib
+	w.mu.Lock()
+	stop := newer.stopEvidence
+	w.mu.Unlock()
+	if !strings.HasPrefix(stop, "reason=ram ") || free > m.reserve {
+		t.Fatalf("builds did not yield: %d MiB free, %s", free, stop)
+	}
+
+	if !s.run(t, 5*second, []*simItem{production}) {
+		t.Fatal("production did not finish after the installer gave back RAM")
+	}
+	wait := production.begun.Sub(s.open) - production.at
+	t.Logf("production started after %s, after installer yield at %d MiB free", wait, free)
+	if wait <= 0 || wait > 2*second || production.cuts != 0 {
+		t.Fatalf("production waited %s and was stopped %d times", wait, production.cuts)
+	}
+}
+
+func TestBuildsBesideUnusedOrdinaryGrants(t *testing.T) {
+	const second = time.Second
+	const gib = 1024 // the simulator measures RAM in MiB
+	for _, tc := range []struct {
+		name         string
+		jobs, builds int
+		grant        uint64 // total unused grant in MiB
+		jump         uint64 // additional RAM used between consecutive samples
+		wantStops    int
+	}{
+		{name: "zero booked room", jobs: 8, builds: 1, grant: 40 * gib},
+		{name: "fall through booked room", jobs: 21, builds: 2, grant: 32*gib + gib/2},
+		{name: "fast physical fall", jobs: 12, builds: 2, grant: 24 * gib, jump: 8 * gib, wantStops: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builds := simBuilds(tc.builds, "experiment", "normal", 4*gib, 6*second, 0, second)
+			for _, b := range builds {
+				b.takes = 12 * second
+			}
+			m := &simMachine{id: "a", ram: 60 * gib, reserve: 4 * gib, reads: 1,
+				others: []simUse{{0, time.Minute, 22 * gib}, {4 * second, 5 * second, tc.jump}}}
+			s := &ramSim{items: builds, machines: []*simMachine{m}}
+			s.run(t, 4*second, builds)
+			w := m.h.w
+			if got := len(contract.ActiveBuilds(w.checkin().Environments)); got != tc.builds {
+				t.Fatalf("began %d installers before the grant change, want %d", got, tc.builds)
+			}
+			// Add the queue's newly held grants without growing physical
+			// use. The installers alone account for the sustained decline.
+			var readings []contract.AttemptReading
+			w.mu.Lock()
+			for i := range tc.jobs {
+				ref := contract.AttemptRef{Job: fmt.Sprintf("held-%d", i), Attempt: 1}
+				expected := map[string]uint64{"ram": (tc.grant << 20) / uint64(tc.jobs)}
+				w.attempts[ref] = &attempt{ref: ref, phase: contract.PhaseRunning,
+					launch: contract.Launch{Class: "experiment", Expected: expected}}
+				readings = append(readings, contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": 0}})
+			}
+			w.mu.Unlock()
+			m.h.prober.set(func(sample *contract.Sample) { sample.Attempts = readings })
+			s.run(t, second, builds)
+			w.mu.Lock()
+			for _, reading := range readings {
+				delete(w.attempts, reading.Ref)
+			}
+			w.mu.Unlock()
+			m.h.prober.set(func(sample *contract.Sample) { sample.Attempts = nil })
+			done := s.run(t, 30*second, builds)
+			for _, b := range builds {
+				if !b.ended.IsZero() {
+					t.Logf("%s finished at %s", b.id, b.ended.Sub(s.open))
+				}
+			}
+			t.Logf("finished=%t stops=%d", done, s.stops)
+			if !done || s.stops != tc.wantStops {
+				t.Fatalf("finished=%t stops=%d, want all builds and %d stops", done, s.stops, tc.wantStops)
+			}
+		})
 	}
 }
 

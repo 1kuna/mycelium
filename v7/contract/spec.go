@@ -75,6 +75,7 @@ type Spec struct {
 
 	Run       RunSpec        `json:"run" yaml:"run"`
 	Needs     ResourceNeeds  `json:"needs" yaml:"needs"`
+	ToolHints []string       `json:"tool_hints,omitempty" yaml:"-"`
 	Execution *ExecutionSpec `json:"execution,omitempty" yaml:"execution,omitempty"`
 	Args      []string       `json:"args,omitempty" yaml:"args,omitempty"`
 
@@ -247,7 +248,7 @@ var SpecOmitted = []string{
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "only_platform", "outputs",
 	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
-	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "tool_hints", "trial", "verified_only", "wall_time",
 }
 
 type RunSpec struct {
@@ -649,6 +650,7 @@ type EnvironmentRecipe struct {
 	InputDigest      string            `json:"input_digest,omitempty" yaml:"-"`
 	Target           *ExecutionTarget  `json:"target,omitempty" yaml:"-"`
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
+	LockTargets      []ExecutionTarget `json:"lock_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
 
@@ -683,8 +685,12 @@ func (r *EnvironmentRecipe) LockedNPM() bool {
 }
 
 func (r *EnvironmentRecipe) allowsNodeTarget(t ExecutionTarget) bool {
-	return r == nil || r.NodeLayerTargets == nil || slices.ContainsFunc(r.NodeLayerTargets, func(n ExecutionTarget) bool {
-		return (t.OS == "" || n.OS == t.OS) && (t.Arch == "" || n.Arch == t.Arch)
+	return r == nil || allowsLockedTarget(r.NodeLayerTargets, t)
+}
+
+func allowsLockedTarget(targets []ExecutionTarget, t ExecutionTarget) bool {
+	return targets == nil || slices.ContainsFunc(targets, func(locked ExecutionTarget) bool {
+		return (t.OS == "" || locked.OS == t.OS) && (t.Arch == "" || locked.Arch == t.Arch)
 	})
 }
 

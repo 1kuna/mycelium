@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"testing"
@@ -185,6 +186,48 @@ func (f *fleet) publish(machine string, data []byte) contract.FileRef {
 }
 
 const lent = 1 << 30
+
+func TestAdoptArchiveRetainsBytesWithoutWritingACopy(t *testing.T) {
+	for _, canLink := range []bool{true, false} {
+		t.Run(strconv.FormatBool(canLink), func(t *testing.T) {
+			if canLink && runtime.GOOS == "windows" {
+				t.Skip("archive linking is disabled on Windows")
+			}
+			s := NewStager(t.TempDir(), "", nil, NewSweeper(lent))
+			s.Keep(true)
+			if !canLink {
+				s.link = func(string, string) error { return errors.ErrUnsupported }
+			}
+			path := filepath.Join(t.TempDir(), "image.tar.gz")
+			data := pattern(1 << 20)
+			writeFile(t, path, data)
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			before, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.AdoptArchive(t.Context(), f)
+			cached := filepath.Join(s.root, contract.FileKey(refOf(data)))
+			info, err := os.Stat(cached)
+			if err != nil || os.SameFile(before, info) != canLink {
+				t.Fatalf("cached archive identity mismatch: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(cached); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("cached archive did not survive removal: %v", err)
+			}
+		})
+	}
+}
 
 type stalledKeep struct {
 	contract.Transfer

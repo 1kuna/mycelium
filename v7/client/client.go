@@ -295,6 +295,7 @@ type request struct {
 	singleAttempt bool
 	wrote         *atomic.Bool // optional record of the current attempt's completed HTTP write
 	hold          time.Duration
+	download      *downloadProgress
 }
 
 func (r request) isWait() bool {
@@ -560,11 +561,33 @@ func (c *Client) watch(ctx context.Context, r request) error {
 	checkin := r.method+" "+r.path == contract.RouteCheckin
 	var said time.Duration
 	var last *contract.QueueProgress
+	var received int64
+	var downloadAt, lastDownloadNotice time.Time
+	var downloadPaused bool
+	noteDownload := func(now time.Time) bool {
+		if r.download == nil {
+			return false
+		}
+		n := r.download.bytes.Load()
+		if n <= received {
+			return false
+		}
+		downloadAt, progressAt, received, wait = now, now, n, c.period
+		if downloadPaused || now.Sub(lastDownloadNotice) >= 5*time.Second {
+			c.say("myce: downloading: " + r.download.amount(n))
+			lastDownloadNotice = now
+		}
+		downloadPaused = false
+		return true
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(wait):
+		}
+		if noteDownload(time.Now()) {
+			continue
 		}
 		probe, cancel := context.WithTimeout(ctx, window)
 		sent := time.Now()
@@ -577,6 +600,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			return nil
 		}
 		now := time.Now()
+		// The response can advance while the independent queue probe waits.
+		if noteDownload(now) {
+			continue
+		}
 		if err == nil {
 			rtt := now.Sub(sent)
 			p := ping.Progress
@@ -589,9 +616,13 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			}
 			last = &p
 		}
-		if waited := now.Sub(started) - r.hold; progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
+		if waited := now.Sub(started) - r.hold; received == 0 && progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
 			said = waited
 			c.say(fmt.Sprintf("myce: no answer after %s, still waiting. The queue itself is working", waited.Round(time.Second)))
+		}
+		if idle := now.Sub(downloadAt); received > 0 && idle >= window && !downloadPaused {
+			c.say(fmt.Sprintf("myce: download stalled at %s (no new data for %s)", r.download.amount(received), idle.Round(time.Second)))
+			downloadPaused = true
 		}
 		quiet := now.Sub(progressAt)
 		if quiet >= window {

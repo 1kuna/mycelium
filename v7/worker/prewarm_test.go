@@ -622,11 +622,12 @@ func TestPreparationPressure(t *testing.T) {
 		{name: "setup", phase: "setup", free: 50 * gib},
 		{name: "install", phase: "install", free: 50 * gib},
 		{name: "charged neighbor", charge: 4 * gib, free: 50 * gib},
+		{name: "commitments leave no unpromised room", charge: 52 * gib, free: 50 * gib},
 		{name: "launch in progress", stale: true, charge: 4 * gib, free: 50 * gib},
 		{name: "at reserve", free: gib, yield: true},
 		{name: "at reserve during a launch", stale: true, free: gib, yield: true},
-		{name: "neighbor may still grow", charge: 4 * gib, free: 4 * gib, yield: true},
-		{name: "neighbor peaked higher", charge: 4 * gib, peak: 6 * gib, free: 6 * gib, yield: true},
+		{name: "neighbor may still grow", charge: 4 * gib, free: 4 * gib},
+		{name: "neighbor peaked higher", charge: 4 * gib, peak: 6 * gib, free: 6 * gib},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newHarness(t).w
@@ -769,7 +770,7 @@ func TestMemoryReadingsApplyInOrder(t *testing.T) {
 	}
 }
 
-func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
+func TestPreparationDoesNotYieldToCommitments(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		name     string
@@ -777,11 +778,12 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 		stale    bool
 		pressure bool
 		foot     uint64
+		grows    bool
 		yield    bool
 	}{
 		{name: "probe crossed a supervisor change", free: 5 * gib, stale: true},
 		{name: "paired probe credits the resident attempt", free: 5 * gib, foot: 7 * gib},
-		{name: "paired probe confirms commitments exceed room", free: 5 * gib, yield: true},
+		{name: "paired probe confirms commitments exceed room", free: 5 * gib, grows: true},
 		{name: "pressure with physical room", free: 5 * gib, stale: true, pressure: true},
 		{name: "physical reserve still yields", free: gib, stale: true, yield: true},
 	} {
@@ -812,10 +814,113 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": tc.foot}}}
 			}
 			w.applyLocked(sample, 0)
+			if tc.grows {
+				// The job now allocates part of its grant. The paired
+				// footprint increases as physical free memory decreases.
+				sample.Pools[0].FreeBytes = 2 * gib
+				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 3 * gib}}}
+				w.applyLocked(sample, 0)
+			}
 			cause := context.Cause(prep.ctx)
 			w.mu.Unlock()
 			if tc.yield && !errors.Is(cause, errPreparationPressure) || !tc.yield && cause != nil {
 				t.Fatalf("preparation cancellation = %v, want yield %t", cause, tc.yield)
+			}
+		})
+	}
+}
+
+func TestPreparationProtectsPromisedRAM(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name, class string
+		mixed       bool
+	}{
+		{name: "production", class: "production"},
+		{name: "interactive", class: "interactive"},
+		{name: "experiment", class: "experiment"},
+		{name: "production beside ordinary work", class: "production", mixed: true},
+		{name: "interactive beside ordinary work", class: "interactive", mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			w.cfg.Envs = stalledEnvs{entered: make(chan struct{}, 1)}
+			// Two GiB is already in use outside the worker. The build
+			// can start with ten GiB available above the reserve.
+			w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: 14 * gib, ReserveBytes: 4 * gib},
+			}}
+			recipe := &contract.EnvironmentRecipe{Key: "fixture"}
+			w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
+			t.Cleanup(w.stopPreparations)
+			w.mu.Lock()
+			prep := onlyBuild(w)
+			if prep == nil {
+				w.mu.Unlock()
+				t.Fatal("the fixture did not start its build")
+			}
+			if cap := prep.admittedRAM; cap != 10*gib {
+				w.mu.Unlock()
+				t.Fatalf("want a lone build capped at 10 GiB, got %d bytes", cap)
+			}
+			prep.usedRAM = 5 * gib
+			job := &attempt{ref: ref1, phase: contract.PhaseRunning,
+				launch: contract.Launch{Class: tc.class, Expected: map[string]uint64{"ram": 5 * gib}}}
+			w.attempts[ref1] = job
+			sample := w.sample
+			sample.Pools = slices.Clone(sample.Pools)
+			sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 0}}}
+			var other *attempt
+			if tc.mixed {
+				prep.usedRAM = 4 * gib
+				ref := contract.AttemptRef{Job: "job-2", Attempt: 1}
+				other = &attempt{ref: ref, phase: contract.PhaseRunning,
+					launch: contract.Launch{Class: "experiment", Expected: map[string]uint64{"ram": 5 * gib}}}
+				w.attempts[ref] = other
+				sample.Attempts = append(sample.Attempts, contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": 0}})
+			}
+			sample.Pools[0].FreeBytes = 14*gib - prep.usedRAM
+			w.checkPreparations(sample)
+			evidence := prep.stopEvidence
+			w.mu.Unlock()
+			if tc.class == "experiment" {
+				if evidence != "" {
+					t.Fatalf("the ordinary grant restarted the build with 9 GiB free: %s", evidence)
+				}
+				w.mu.Lock()
+				w.watchFreeRAM(sample)
+				sample.At = sample.At.Add(contract.MemoryPeriod)
+				sample.Pools[0].FreeBytes = 7 * gib
+				prep.usedRAM += 2 * gib
+				w.watchFreeRAM(sample)
+				w.checkPreparations(sample)
+				evidence = prep.stopEvidence
+				w.mu.Unlock()
+				if !strings.Contains(evidence, " ram_trigger=forecast ") {
+					t.Fatalf("the lone build did not yield while physical RAM was falling: %s", evidence)
+				}
+				return
+			}
+			if !errors.Is(context.Cause(prep.ctx), errPreparationPressure) {
+				t.Fatalf("the grants did not get their room back before growth: %s", evidence)
+			}
+			<-prep.done
+
+			// After the installer releases its RAM, both jobs can grow
+			// into their full grants while leaving the reserve intact.
+			w.mu.Lock()
+			sample.At = h.clock.Now().Add(contract.MemoryPeriod)
+			sample.Pools[0].FreeBytes = 14 * gib
+			for _, reading := range sample.Attempts {
+				reading.Footprint["ram"] = 5 * gib
+				sample.Pools[0].FreeBytes -= 5 * gib
+			}
+			w.applyLocked(sample, 0)
+			stopped := job.stop != nil || other != nil && other.stop != nil
+			w.mu.Unlock()
+			if stopped {
+				t.Fatal("the job was stopped after growing into its grant")
 			}
 		})
 	}
@@ -1002,7 +1107,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}}) // the queue names it until it is gone
 				log.SetOutput(previous)
 				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
-				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
+				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "ram_trigger=physical_reserve ram_fall_bytes_per_second=0.000000 active_installers=1 protected_work=false decision_headroom_bytes=0 cleanup_pending=true") {
 					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
 				}
 			}
@@ -1121,9 +1226,15 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	for _, tc := range []struct {
 		older, newer string // class
 		stops        string
-	}{{"experiment", "experiment", "newer"}, {"experiment", "production", "older"}} {
+		growing      bool
+	}{
+		{"experiment", "experiment", "newer", false},
+		{"experiment", "production", "older", false},
+		{"experiment", "experiment", "newer", true},
+	} {
 		h := newHarness(t)
 		w := h.w
+		w.cfg.Node.SetupPermits = 4
 		entered := make(chan struct{}, 4)
 		w.cfg.Envs = stalledEnvs{entered: entered}
 		h.prober.set(func(s *contract.Sample) {
@@ -1137,8 +1248,13 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		}
 		offer("older", tc.older)
 		offer("older", tc.older) // a repeated reply
+		admitted := 2
+		if tc.growing {
+			offer("middle", tc.older)
+			admitted++
+		}
 		offer("newer", tc.newer)
-		for range 2 {
+		for range admitted {
 			select {
 			case <-entered:
 			case <-time.After(time.Second):
@@ -1146,16 +1262,35 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 			}
 		}
 		c := w.checkin()
-		if len(entered) != 0 || len(contract.ActiveBuilds(c.Environments)) != 2 {
+		if len(entered) != 0 || len(contract.ActiveBuilds(c.Environments)) != admitted {
 			t.Fatalf("builds %+v", c.Environments)
 		}
 		w.mu.Lock()
 		stopped := w.preparations[tc.stops].done
 		tight := w.sample
 		tight.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: gib, ReserveBytes: gib}}
+		if tc.growing {
+			// Three builds grew by 2 GiB each in one second. The sample is
+			// 5 GiB above reserve, but the decline leaves less than a
+			// second for the least urgent installer to release its RAM.
+			for _, p := range w.preparations {
+				p.usedRAM = 2 * gib
+			}
+			h.clock.Advance(yieldTime)
+			tight.At, tight.Pools[0].FreeBytes = h.clock.Now(), 6*gib
+			w.watchFreeRAM(tight)
+		}
 		w.checkPreparations(tight)
 		w.checkPreparations(tight) // the first has yet to give its room back
+		evidence := w.preparations[tc.stops].stopEvidence
 		w.mu.Unlock()
+		trigger := "physical_reserve"
+		if tc.growing {
+			trigger = "forecast"
+		}
+		if !strings.Contains(evidence, " ram_trigger="+trigger+" ") {
+			t.Fatalf("installer stop did not record its RAM trigger: %s", evidence)
+		}
 		select {
 		case <-stopped:
 		case <-time.After(time.Second):
@@ -1165,8 +1300,8 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		if r := c.Environments[tc.stops]; r.State != contract.EnvironmentFailed || r.Cause != nil || !strings.Contains(r.Detail, "RAM") || !r.WaitingForBuildRAM(w.sample, 11*gib) {
 			t.Fatalf("the stopped build gave no reason or would repeat in the same room: %+v", r)
 		}
-		if active := contract.ActiveBuilds(c.Environments); len(active) != 1 {
-			t.Fatalf("the other build stopped too: %+v", c.Environments)
+		if active := contract.ActiveBuilds(c.Environments); len(active) != admitted-1 {
+			t.Fatalf("more than one build stopped: %+v", c.Environments)
 		}
 		w.stopPreparations()
 	}

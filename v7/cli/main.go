@@ -49,6 +49,7 @@ Run myce COMMAND --help for command options.`
 type stdio struct {
 	in       io.Reader
 	out, err io.Writer
+	after    *func() // optional work after Main prints the command result
 }
 
 type command func(ctx context.Context, s stdio, args []string) error
@@ -83,12 +84,22 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		fmt.Fprintf(stderr, "unknown command %q\n%s\n", name, usage)
+		fmt.Fprintf(stderr, "unknown command %q\n", name)
+		if hint := commandHint(name); hint != "" {
+			fmt.Fprintln(stderr, hint)
+		}
+		fmt.Fprintln(stderr, usage)
 		return 2
 	}
 	ctx, stop := signalContext()
 	defer stop()
-	err := cmd(ctx, stdio{stdin, stdout, stderr}, args[1:])
+	var after func()
+	defer func() {
+		if after != nil {
+			after()
+		}
+	}()
+	err := cmd(ctx, stdio{stdin, stdout, stderr, &after}, args[1:])
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
@@ -216,7 +227,7 @@ func parseMixed(f *flag.FlagSet, args []string) error {
 		name, _, inline := strings.Cut(strings.TrimLeft(arg, "-"), "=")
 		opt := f.Lookup(name)
 		if opt == nil {
-			return f.Parse(options)
+			return parseOptions(f, options)
 		}
 		b, isBool := opt.Value.(interface{ IsBoolFlag() bool })
 		if inline || isBool && b.IsBoolFlag() || i+1 == len(args) {
@@ -228,7 +239,7 @@ func parseMixed(f *flag.FlagSet, args []string) error {
 	if len(positional) > 0 {
 		options = append(append(options, "--"), positional...)
 	}
-	return f.Parse(options)
+	return parseOptions(f, options)
 }
 
 func positionals(f *flag.FlagSet, args []string, n int, usage string) error {

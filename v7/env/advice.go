@@ -32,6 +32,8 @@ type resolveRequest struct {
 
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
+	ToolHintsChecked   bool             `json:"tool_hints_checked,omitempty"`
+	ToolHintsPending   bool             `json:"tool_hints_pending,omitempty"`
 	TranslationChecked bool             `json:"translation_checked,omitempty"`
 	ReferenceChecked   bool             `json:"reference_checked,omitempty"`
 	TrialKeys          bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
@@ -44,6 +46,7 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
+	ToolPreference string                   `json:"tool_preference,omitempty"`
 	Stage          string                   `json:"stage,omitempty"`
 	ResourceWait   string                   `json:"resource_wait,omitempty"`
 	Comparison     string                   `json:"comparison,omitempty"`
@@ -126,7 +129,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 
 func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extension, v contract.View) {
 	x := extensionFor(s, recipe, v)
-	variants, err := Variants(s, x)
+	variants, err := previewVariants(s, x)
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
 	} else if err := s.ValidateResumeCompatibility(variants); err != nil {
@@ -134,6 +137,10 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		return
 	}
 	job := previewJob(s, x, &v)
+	report.ToolHintsChecked = len(s.ToolHints) != 0
+	pendingHints := map[string][]string{}
+	var preferred bool
+	var macTools []string
 	var parity *contract.Hold
 	if job.ResidentStage {
 		variants = contract.ResidentVariants(variants)
@@ -189,6 +196,30 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
 			if ok {
 				target.ResourceWait = pour.ResourceWait(&v, m, job, vt, estimate)
+				if len(vt.ToolHints) != 0 && m.Fresh {
+					lane, _ := m.Inventory.Lane(vt.Target)
+					mac := vt.MacToolHints()
+					for _, tool := range vt.ToolHints {
+						if !slices.Contains(lane.Tools, tool) && !slices.Contains(lane.ToolsAsked, tool) {
+							pendingHints[m.ID] = append(pendingHints[m.ID], tool)
+						}
+					}
+					switch {
+					case vt.HasToolHints(m.Inventory):
+						preferred, target.ToolPreference = true, "matched"
+					case slices.ContainsFunc(vt.ToolHints, func(tool string) bool {
+						return slices.Contains(lane.ToolsAsked, tool) && !slices.Contains(lane.Tools, tool)
+					}):
+						target.ToolPreference = "missing"
+					default:
+						target.ToolPreference = "unchecked"
+					}
+					if lane.HasMacTools(mac) {
+						if blocked, pending := job.Never(&vt, &m, false); blocked == "" && pending == "" {
+							macTools, target.ToolPreference = mac, "required"
+						}
+					}
+				}
 			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
@@ -227,6 +258,27 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			}
 		}
 	}
+	if len(macTools) != 0 {
+		report.Resolved = report.Resolved[:0]
+		for i := range report.Targets {
+			t := &report.Targets[i]
+			if t.ToolPreference == "required" {
+				report.Resolved = append(report.Resolved, t.Machine+" "+t.Target.OS+"/"+t.Target.Arch+"/"+t.Target.Platform)
+			} else if t.Eligible {
+				t.Eligible, t.Reason = false, "needs a Mac with "+strings.Join(macTools, ", ")
+			}
+		}
+	} else if report.ToolHintsChecked && !preferred {
+		report.ToolHintsPending = len(pendingHints) > 0
+		for machine, tools := range pendingHints {
+			if v.ToolChecks != nil {
+				v.ToolChecks[machine] = append(v.ToolChecks[machine], tools...)
+			}
+		}
+		if !report.ToolHintsPending && slices.ContainsFunc(report.Targets, func(t ResolveTarget) bool { return t.ToolPreference == "missing" }) {
+			report.Notes = append(report.Notes, "No available worker has all inferred tools ("+strings.Join(s.ToolHints, ", ")+"), so usual placement applies.")
+		}
+	}
 	if report.TrialKeys {
 		// Another implementation can complete between submission and
 		// retry. Reuse the original key while this exact trial is live.
@@ -253,7 +305,30 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		}
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
+		for _, tool := range s.Needs.Tools {
+			if fleetLacksTool(v.Machines, tool) {
+				report.Notes = append(report.Notes, "No available worker has "+tool+".")
+			}
+		}
 	}
+}
+
+// An unprobed online lane may still have the tool. Keep the normal per-route
+// advice until inventory confirms an absence.
+func fleetLacksTool(machines []contract.MachineView, tool string) bool {
+	checked := false
+	for _, machine := range machines {
+		if !machine.Fresh || machine.Off != "" || machine.Silent {
+			continue
+		}
+		for _, lane := range machine.Inventory.ExecutionLanes() {
+			if lane.ToolProbeFailed || slices.Contains(lane.Tools, tool) || !slices.Contains(lane.ToolsAsked, tool) {
+				return false
+			}
+			checked = true
+		}
+	}
+	return checked
 }
 
 // No worker runs the pipeline parent. A different worker may be needed for
@@ -497,7 +572,7 @@ func admission(m contract.MachineView, v contract.Variant, j contract.JobView, v
 	if why := view.Policy.MachineRestriction(j.Project, j.Class, m.ID); why != "" {
 		return false, why, nil
 	}
-	ok, why := fits(m, v, j, view.Policy, view.ToolChecks)
+	ok, why, _ := fits(m, v, j, view.Policy, view.ToolChecks)
 	if ok && j.ParityKinds != nil {
 		target := concrete(v.Target, m)
 		if !target.ApprovedBy(j.ParityKinds) {
@@ -510,7 +585,7 @@ func admission(m contract.MachineView, v contract.Variant, j contract.JobView, v
 
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
-func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy, checks map[string][]string) (bool, string) {
+func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy, checks map[string][]string) (ok bool, why string, missing []string) {
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
 	unavailable := func(d contract.Device) bool {
@@ -520,13 +595,13 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
 	if _, why := pour.StaticFit(&j, &v, &m); why != "" {
-		return false, why
+		return false, why, nil
 	}
 	switch {
 	case m.Off != "":
-		return false, "machine is off: " + m.Off
+		return false, "machine is off: " + m.Off, nil
 	case m.Silent:
-		return false, "machine missed its check-ins"
+		return false, "machine missed its check-ins", nil
 	}
 	lane, _ := m.Inventory.Lane(v.Target)
 	var unchecked []string
@@ -534,22 +609,26 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		if slices.Contains(lane.Tools, tool) {
 			continue
 		}
-		if slices.Contains(lane.ToolsAsked, tool) {
-			return false, tool + " missing from this execution target's PATH"
+		if !lane.ToolProbeFailed && slices.Contains(lane.ToolsAsked, tool) {
+			missing = append(missing, tool)
+			continue
 		}
 		unchecked = append(unchecked, tool)
+	}
+	if len(missing) > 0 {
+		return false, missing[0] + " missing from this execution target's PATH", missing
 	}
 	if len(unchecked) > 0 {
 		if checks != nil && v.CompareTools && m.Fresh {
 			checks[m.ID] = append(checks[m.ID], unchecked...)
-			return false, "waiting for the worker to verify " + strings.Join(unchecked, ", ") + ", repeat qualification after its next inventory report"
+			return false, "waiting for the worker to verify " + strings.Join(unchecked, ", ") + ", repeat qualification after its next inventory report", nil
 		}
-		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", ")
+		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", "), nil
 	}
 	if why := m.Inventory.ToolBlocker(v); why != "" {
-		return false, why
+		return false, why, nil
 	}
-	return true, "eligible"
+	return true, "eligible", nil
 }
 
 func gbOf(b uint64) float64 { return float64(b) / (1 << 30) }
@@ -580,9 +659,11 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 	var unfiltered []contract.Variant
 	if len(s.Targets) > 0 {
 		unpinned.Targets = nil
-		unfiltered, _ = Variants(unpinned, x)
+		unfiltered, _ = previewVariants(unpinned, x)
 	}
-	report := &contract.JobPortability{}
+	report := &contract.JobPortability{Blocked: []contract.PortabilityBlock{}}
+	job := adviceJob(s)
+	missing := make(map[string]bool)
 	for _, m := range view.Machines {
 		if view.Policy.MachineRestriction(s.Project, s.EffectiveClass(), m.ID) != "" {
 			continue
@@ -593,7 +674,12 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _ := fits(m, v, adviceJob(s), view.Policy, nil)
+			ok, _, tools := fits(m, v, job, view.Policy, nil)
+			if available && s.EffectiveClass() != "production" {
+				for _, tool := range tools {
+					missing[tool] = true
+				}
+			}
 			return ok
 		}) {
 			report.EligibleMachines++
@@ -604,7 +690,10 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 			report.Blocked = append(report.Blocked, *block)
 		}
 	}
-	if len(report.Blocked) == 0 {
+	if report.EligibleMachines == 0 {
+		report.MissingTools = slices.Sorted(maps.Keys(missing))
+	}
+	if len(report.Blocked) == 0 && len(report.MissingTools) == 0 {
 		return nil
 	}
 	slices.SortFunc(report.Blocked, func(a, b contract.PortabilityBlock) int { return cmp.Compare(a.Machine, b.Machine) })
@@ -614,7 +703,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 func fittingTargets(p contract.Policy, m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
 	var targets []contract.ExecutionTarget
 	for _, v := range variants {
-		if ok, _ := fits(m, v, adviceJob(s), p, nil); ok {
+		if ok, _, _ := fits(m, v, adviceJob(s), p, nil); ok {
 			targets = append(targets, concrete(v.Target, m))
 		}
 	}
@@ -657,7 +746,7 @@ func portabilityBlock(p contract.Policy, m contract.MachineView, s, unpinned con
 		return block
 	}
 	if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-		return offers(m, v.Target) && v.AllowsNodeTarget(concrete(v.Target, m))
+		return offers(m, v.Target) && v.EnvironmentBlocker(concrete(v.Target, m)) == ""
 	}) {
 		return nil // an existing variant is vetoed by another requirement
 	}
@@ -816,7 +905,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	if (s.Extension != "" || req.Recipe != nil) && x == nil {
 		return nil, &contract.APIError{Status: 404, Code: "extension_unknown", Message: "extension " + s.Extension + " is not registered"}
 	}
-	variants, err := Variants(s, x)
+	variants, err := previewVariants(s, x)
 	if err != nil {
 		return nil, err
 	}
@@ -1012,7 +1101,7 @@ func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, p
 			check.Recheck, check.PinDevice = true, d.ID
 			selected := m
 			selected.Inventory.Devices = []contract.Device{d}
-			if ok, why := fits(selected, v, check, policy, nil); !ok {
+			if ok, why, _ := fits(selected, v, check, policy, nil); !ok {
 				state += " (blocked: " + why + ")"
 			}
 		}

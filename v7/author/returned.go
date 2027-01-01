@@ -42,6 +42,9 @@ const ExtraMiB = 100
 // ShortListLength bounds both CLI lists and notices stored in the archive.
 const ShortListLength = 5
 
+// ErrReturnedPathCollision means distinct returned files cannot share a destination.
+var ErrReturnedPathCollision = errors.New("use an output folder on a filesystem that distinguishes both names")
+
 //go:embed return_sizes.py
 var returnSizes string
 
@@ -76,6 +79,15 @@ func returnFiles(command, keep, makes, outputs []string) []string {
 	}
 	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), len(outputs), collect, prune.String(), ExtraMiB<<20, ShortListLength, declared.String(), returnSizes), "myce-files"}, command...)
 }
+
+// ReturnedArchiveCollision identifies the piece whose result archive collided.
+type ReturnedArchiveCollision struct {
+	Piece string
+	Err   error
+}
+
+func (e *ReturnedArchiveCollision) Error() string { return e.Err.Error() }
+func (e *ReturnedArchiveCollision) Unwrap() error { return e.Err }
 
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
 
@@ -163,6 +175,11 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 	}
 	defer root.Close()
 	tr := tar.NewReader(f)
+	type member struct {
+		name string
+		info fs.FileInfo
+	}
+	written := map[returnedFileStamp][]member{}
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -184,38 +201,121 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		if err := unpackFile(root, name, h, tr); err != nil {
+		info, err := root.Lstat(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return names, left, err
 		}
-		names = append(names, name)
+		var prior string
+		var key returnedFileStamp
+		oldIndex := -1
+		if info != nil && info.Mode().IsRegular() {
+			key = stampOf(info)
+			for i, old := range written[key] {
+				if os.SameFile(old.info, info) {
+					prior, oldIndex = old.name, i
+					break
+				}
+			}
+		}
+		next, err := unpackFile(root, name, prior, h, tr)
+		if err != nil {
+			return names, left, err
+		}
+		if prior == "" {
+			names = append(names, name)
+		}
+		if next != nil {
+			if oldIndex >= 0 {
+				written[key] = slices.Delete(written[key], oldIndex, oldIndex+1)
+			}
+			stamp := stampOf(next)
+			written[stamp] = append(written[stamp], member{name, next})
+		}
 	}
 }
 
-func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err error) {
+// Group candidates by metadata so only a few need an identity comparison.
+type returnedFileStamp struct {
+	modified time.Time
+	size     int64
+}
+
+func stampOf(info fs.FileInfo) returnedFileStamp {
+	return returnedFileStamp{info.ModTime(), info.Size()}
+}
+
+func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader) (result fs.FileInfo, err error) {
+	mode := fs.FileMode(h.Mode)&0777 | 0400
 	if h.Typeflag == tar.TypeLink { // a second name for a file above
 		first, openErr := root.Open(path.Clean(h.Linkname))
 		if openErr != nil {
-			return openErr
+			return nil, openErr
 		}
 		defer func() { err = errors.Join(err, first.Close()) }()
-		data = first
+		info, statErr := first.Stat()
+		if statErr != nil {
+			return nil, statErr
+		}
+		mode, data = info.Mode().Perm(), first
 	}
 	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-		return err
+		return nil, err
 	}
-	// A valid archive digest does not prove that the tar member is complete.
-	// Publish only after copying it, preserving an earlier result on error.
+	// Publish only after reading the full member, preserving earlier results.
 	tmp := path.Join(path.Dir(name), ".myce-unpack-"+rand.Text())
-	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode)&0777|0400)
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.Remove(tmp)
-	_, err = io.Copy(out, data)
-	if err := errors.Join(err, out.Close()); err != nil {
-		return err
+	_, copyErr := io.Copy(out, data)
+	if h.Typeflag == tar.TypeLink && copyErr == nil {
+		copyErr = out.Chmod(mode)
 	}
-	return root.Rename(tmp, name)
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return nil, err
+	}
+	if prior != "" && prior != name {
+		equal, err := sameReturnedFile(root, name, tmp)
+		if err != nil {
+			return nil, err
+		}
+		if !equal {
+			return nil, fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results: %w", prior, name, ErrReturnedPathCollision)
+		}
+		return nil, nil
+	}
+	info, err := root.Lstat(tmp)
+	if err != nil {
+		return nil, err
+	}
+	return info, root.Rename(tmp, name)
+}
+
+// Compare only on a collision, after the tar member has been read in full.
+func sameReturnedFile(root *os.Root, a, b string) (bool, error) {
+	read := func(name string) (contract.FileRef, error) {
+		f, err := root.Open(name)
+		if err != nil {
+			return contract.FileRef{}, err
+		}
+		defer f.Close()
+		ref, err := hashReader(context.Background(), f)
+		if err != nil {
+			return ref, err
+		}
+		st, err := f.Stat()
+		if err == nil {
+			ref.Executable = st.Mode()&0111 != 0
+		}
+		return ref, err
+	}
+	first, err := read(a)
+	if err != nil {
+		return false, err
+	}
+	second, err := read(b)
+	return first == second, err
 }
 
 // Landed says where a job's files went.
@@ -288,6 +388,9 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 	writers := map[string][]string{} // name -> trials
 	for _, key := range slices.Sorted(maps.Keys(archives)) {
 		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
+		if errors.Is(err, ErrReturnedPathCollision) {
+			return l, &ReturnedArchiveCollision{Piece: key, Err: err}
+		}
 		if err != nil {
 			return l, err
 		}

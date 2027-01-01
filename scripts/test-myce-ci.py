@@ -118,6 +118,9 @@ printf 'job-%s submitted: project sample, key %s\n' "$entry" "$key" >&2
 echo private-payload-log
 case $entry in
   failure) exit 2 ;;
+  slow)
+    touch "$TMPDIR/slow-ready"
+    while [[ ! -f "$TMPDIR/release-slow" ]]; do sleep 0.05; done ;;
   interrupted)
     trap 'touch "$TMPDIR/interrupted"; exit 126' TERM
     touch "$TMPDIR/ready"
@@ -146,6 +149,37 @@ esac
         self.assertCountEqual((self.scratch / "calls").read_text().splitlines(),
                               [f"{entry} main-ci:{self.sha}:{entry}:50:1"
                                for entry in ("source", "failure", "refused")])
+
+    def test_reports_failure_while_an_earlier_entry_is_running(self):
+        self.install_stub()
+        log = self.root / "listener.stdout"
+        with log.open("w") as stdout, subprocess.Popen(
+            self.command("source-only", "slow", "failure"), cwd=self.repo,
+            env=self.env, stdout=stdout, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        ) as child:
+            failure = f"{self.sha} failure: failed (exit 2); job job-failure"
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if (self.scratch / "slow-ready").exists() and failure in log.read_text():
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail(f"Failure was not reported while the first entry waited:\n{log.read_text()}")
+                self.assertIsNone(child.poll())
+                self.assertNotIn("slow: succeeded", log.read_text())
+                (self.scratch / "release-slow").touch()
+                _, stderr = child.communicate(timeout=5)
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+            self.assertEqual(child.returncode, 1, stderr)
+        self.assertEqual(log.read_text().splitlines()[1:], [
+            failure,
+            f"{self.sha} slow: succeeded; job job-slow",
+        ])
+        self.assertEqual(self.summary.read_text(), log.read_text())
 
     def test_stop_and_cancel_exact_key(self):
         self.install_stub()

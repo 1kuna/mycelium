@@ -260,7 +260,11 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(ctx context.Context, stage string) error {
-	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
+	return removeBuildStageWithDetach(ctx, stage, unmountBuildVolume)
+}
+
+func removeBuildStageWithDetach(ctx context.Context, stage string, detach func(context.Context, string) error) error {
+	if err := detachBuildVolume(ctx, stage, detach); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
@@ -284,13 +288,14 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	ctx = context.WithoutCancel(ctx)
 	var grace time.Duration
 	if runtime.GOOS == "darwin" {
-		// hdiutil can return EBUSY for several seconds while macOS
-		// finishes using the image. Keep trying a normal detach.
 		grace = darwinDetachGrace
 	}
 	err = retryBuildVolumeDetach(grace, func() error { return detach(ctx, work) }, func() (bool, error) {
-		mounted, err := mountedBuildVolume(stage, work)
-		return mounted || runtime.GOOS == "darwin", err
+		if runtime.GOOS == "darwin" {
+			// Each attempt checks both the mount and the backing file.
+			return true, nil
+		}
+		return mountedBuildVolume(stage, work)
 	})
 	if err != nil {
 		return err

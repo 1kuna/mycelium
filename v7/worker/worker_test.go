@@ -2957,6 +2957,11 @@ func TestRestartWaitsForCheckpointPublisher(t *testing.T) {
 // restart but before the first check-in rebinds it, still publishes its
 // final save, then its result, once the queue holds it under the new session.
 func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
+	t.Run("ready launcher", func(t *testing.T) { testRestartPublishesAdoptedExitsFinalSave(t, false) })
+	t.Run("launcher keeps timing out", func(t *testing.T) { testRestartPublishesAdoptedExitsFinalSave(t, true) })
+}
+
+func testRestartPublishesAdoptedExitsFinalSave(t *testing.T, blocked bool) {
 	h := newHarness(t)
 	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
 		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
@@ -2967,8 +2972,65 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	live := h.runner.proc(0)
 	h.runner.adopt[ref1] = live
-	h.restart()
-	// The job writes its final save and exits before reconciliation.
+	previous := h.w.session
+	h.stop()
+	h.w.wg.Wait()
+	live.mu.Lock()
+	live.verified = true
+	live.mu.Unlock()
+	var checks atomic.Int32
+	retried := make(chan struct{})
+	cfg := h.config()
+	cfg.CheckLaunch = func(context.Context) error {
+		check := checks.Add(1)
+		if !blocked {
+			return nil
+		}
+		switch check {
+		case 1, 2:
+			return context.DeadlineExceeded
+		case 3:
+			close(retried)
+		}
+		return errors.New("launcher still unavailable after two timeouts")
+	}
+	h.bootWith(cfg)
+	if blocked {
+		ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+		// Even a reply from an older queue cannot start new work.
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2)}})
+		h.cycle()
+		report, ok := h.report(ref1)
+		if c := h.api.last(); c.PreviousSession != previous || c.Session == previous ||
+			!c.Sample.LauncherPending || !ok || report.Phase != contract.PhaseRunning || !report.LiveTree {
+			t.Fatalf("first check-in: previous session matched=%t, new session=%t, launcher pending=%t, report=%+v",
+				c.PreviousSession == previous, c.Session != previous, c.Sample.LauncherPending, report)
+		}
+		if !h.gone(ref2)() {
+			t.Fatal("accepted a new start while the launcher was pending")
+		}
+		select {
+		case <-retried:
+		case <-time.After(5 * time.Second):
+			t.Fatal("launcher check did not retry both timeouts")
+		}
+	} else {
+		// The successful first probe makes the worker eligible without
+		// advancing the check-in clock or waiting for a queue round.
+		h.wait(func() bool {
+			h.w.mu.Lock()
+			defer h.w.mu.Unlock()
+			return !h.w.launcherPending
+		}, false, func() { h.w.sampleHost(h.ctx) })
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("healthy launcher checks = %d, want 1", got)
+		}
+	}
+	// The job writes its final save and exits, even while the launcher
+	// is unavailable. The healthy case checks an exit before rebinding.
+	h.api.mu.Lock()
+	h.api.pendingCheckpoint = true
+	h.api.mu.Unlock()
 	dir := h.runner.spec(0).Dirs.Checkpoint
 	writeGeneration(t, h, dir, 9, []byte(`{"step": 9}`))
 	live.exit(contract.Exit{Code: 0})
@@ -2977,12 +3039,9 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 			t.Fatal("the adopted exit was not seen")
 		}
 	}
-	if got := h.ev.all(); slices.Contains(got, "checkpoint pending") || slices.Contains(got, "complete") {
+	if got := h.ev.all(); !blocked && (slices.Contains(got, "checkpoint pending") || slices.Contains(got, "complete")) {
 		t.Fatalf("published before full rebind: %v", got)
 	}
-	h.api.mu.Lock()
-	h.api.pendingCheckpoint = true
-	h.api.mu.Unlock()
 	h.cycle()
 	h.until(func() bool { return slices.Contains(h.ev.all(), "checkpoint pending") }, false)
 	if _, ok := h.api.result(); ok {
@@ -3002,6 +3061,9 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	h.api.mu.Unlock()
 	if !res.Success || len(saves) != 1 || saves[0].Checkpoint.Generation != 9 || saves[0].Session != h.w.session {
 		t.Fatalf("result %+v, saves %+v", res, saves)
+	}
+	if blocked && !h.api.last().Sample.LauncherPending {
+		t.Fatal("the result should have arrived while the launcher was still pending")
 	}
 }
 
@@ -3125,7 +3187,13 @@ func TestRestartBeforeStartKeepsTheLogInStep(t *testing.T) {
 		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
 		h.api.setOffline(true)
 		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
-		h.until(h.phase(ref1, contract.PhaseExited), false)
+		// An exited attempt can still be settling. This fixture restores a
+		// saved result with a missing log cursor, so wait for the journal.
+		h.until(func() bool {
+			h.w.mu.Lock()
+			defer h.w.mu.Unlock()
+			return h.w.attempts[ref1].rec.Result != nil
+		}, false)
 		h.stop()
 		h.w.wg.Wait()
 		root := attemptDirs(h.root, "job-1-1").Root
@@ -3838,6 +3906,57 @@ func (p observedFinalSave) Final(ctx context.Context) error {
 	default:
 	}
 	return err
+}
+
+type stalledFinalSave struct {
+	Publisher
+	started chan struct{}
+}
+
+func (p stalledFinalSave) Final(ctx context.Context) error {
+	close(p.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestHostFaultReleasesAfterFinalSaveStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := contract.NewFakeClock(time.Unix(0, 0))
+		bound := make(chan struct{})
+		close(bound)
+		w := &worker{clock: clock, bound: bound, period: time.Second}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan struct{})
+		a := &attempt{ctx: ctx, pub: stalledFinalSave{started: started},
+			launch: contract.Launch{Resumable: true, SaveTime: 40 * time.Millisecond, CheckpointGrace: time.Second}}
+		res := contract.AttemptResult{Outcome: contract.OutcomeHostFault}
+		done := make(chan bool, 1)
+		go func() { done <- w.publishFinal(a, &res) }()
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("worker did not try its final save")
+		}
+		clock.Advance(contract.FirstSaveGrace - time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("the worker discarded the save before the first-save allowance")
+		default:
+		}
+		clock.Advance(time.Second)
+		synctest.Wait()
+		select {
+		case release := <-done:
+			if !release {
+				t.Fatal("the exited attempt did not report release")
+			}
+		default:
+			t.Fatal("stalled final save kept the exited attempt")
+		}
+	})
 }
 
 // A final save the worker can't publish for a local reason costs a result
@@ -5604,7 +5723,7 @@ func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted.ctx = t.Context()
-	if err := restarted.recover(t.Context()); err != nil {
+	if err := restarted.recover(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	restarted.wg.Wait()
@@ -7163,4 +7282,62 @@ func TestOldQueueCannotPrefetchPrivateModel(t *testing.T) {
 			t.Fatalf("old queue: %d payloads, entries %v, report %+v", hub.payloads, stager.Entries(), f)
 		}
 	})
+}
+
+// lateSandboxProbe is a machine whose sandbox check answers after its worker
+// has checked in, and whose next inventory read fails once.
+type lateSandboxProbe struct {
+	contract.Prober
+	calls atomic.Int32
+}
+
+func (p *lateSandboxProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
+	call := p.calls.Add(1)
+	if call == 2 {
+		return contract.Inventory{}, errors.New("temporary inventory read failure")
+	}
+	inv, err := p.Prober.Inventory(ctx)
+	if call > 2 {
+		inv.Sandbox = []string{"bwrap"}
+	}
+	return inv, err
+}
+
+// The queue turns away work a machine can't confine, so it must never see a
+// ready launcher beside an inventory from before the sandbox check.
+func TestLauncherIsReadyOnlyWithItsSandbox(t *testing.T) {
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	first := len(h.api.all())
+	cfg := h.config()
+	checked := make(chan struct{})
+	cfg.CheckLaunch = func(ctx context.Context) error {
+		select {
+		case <-checked:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	cfg.Prober = &lateSandboxProbe{Prober: h.prober}
+	h.bootWith(cfg)
+	h.cycle()
+	if c := h.api.last(); !c.Sample.LauncherPending || c.Inventory == nil || len(c.Inventory.Sandbox) != 0 {
+		t.Fatalf("first check-in: launcher pending=%t, inventory=%+v", c.Sample.LauncherPending, c.Inventory)
+	}
+	close(checked)
+	h.wait(func() bool { return !h.api.last().Sample.LauncherPending }, true, func() {
+		h.w.sampleHost(h.ctx)
+		h.cycle()
+	})
+	var known []string
+	for _, c := range h.api.all()[first:] {
+		if c.Inventory != nil {
+			known = c.Inventory.Sandbox
+		}
+		if !c.Sample.LauncherPending && !slices.Equal(known, []string{"bwrap"}) {
+			t.Fatalf("the launcher was ready with sandbox %v", known)
+		}
+	}
 }

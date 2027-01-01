@@ -16,8 +16,9 @@ esac
 
 mode=${1:-quick}
 selection=
+out=
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--out DIR]]' >&2
   exit 2
 }
 case "$mode" in
@@ -28,21 +29,37 @@ case "$mode" in
     else
       [[ $# -le 2 ]] || usage
     fi ;;
-  full) [[ $# == 1 ]] || usage ;;
+  full)
+    if [[ ${2:-} == --out ]]; then
+      [[ $# == 3 && -n $3 ]] || usage
+      mkdir -p -- "$3"
+      out=$(cd -- "$3" && pwd)
+      if [[ -n $(find "$out" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        echo 'full gate --out requires an empty directory' >&2
+        exit 2
+      fi
+    else
+      [[ $# == 1 ]] || usage
+    fi ;;
   *) usage ;;
 esac
 cd "$scripts/.."
+unset MYCE_NOTIFY
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-unset MYCE_NOTIFY
-if [[ $mode == quick ]]; then
-  if [[ -z $selection ]]; then
-    selection="$scratch/gate-selection.tsv"
-    GOOS=linux GOCACHE="$scratch/go-build" GOTMPDIR="$scratch" \
-      python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
-  fi
-  myce run --entry mycelium-gate-quick --out "$scratch" --input "gate-selection.tsv=$selection"
-else
-  myce run --entry mycelium-gate-full-linux --out "$scratch"
+if [[ $mode == full ]]; then
+  plan="$scratch/gate-full-plan.json"
+  python3 scripts/gate_full_plan.py create > "$plan"
+  out=${out:-"$scratch/results"}
+  myce run --summary --entry mycelium-gate-full-linux --out "$out" --input "gate-full-plan.json=$plan"
+  python3 scripts/gate_full_receipts.py "$out" "$plan"
+  cp -- "$plan" "$out/gate-full-plan.json"
+  exit 0
 fi
+if [[ -z $selection ]]; then
+  selection="$scratch/gate-selection.tsv"
+  GOOS=linux GOCACHE="$scratch/go-build" GOTMPDIR="$scratch" \
+    python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
+fi
+myce run --entry mycelium-gate-quick --out "$scratch" --input "gate-selection.tsv=$selection"
 printf 'gate %s: exit=0\n' "$mode" | cmp - "$scratch/gate-result.txt"

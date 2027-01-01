@@ -27,6 +27,10 @@ import (
 // readEntry reads the adapter (default .mycelium/adapter.yaml under the
 // working directory, which is the project root) and selects one entry.
 func readEntry(ctx context.Context, adapterPath, name string, narrow *string) (selected, string, error) {
+	return readObservedEntry(ctx, adapterPath, name, narrow, nil)
+}
+
+func readObservedEntry(ctx context.Context, adapterPath, name string, narrow *string, observe func(string, string, []byte)) (selected, string, error) {
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
@@ -37,7 +41,11 @@ func readEntry(ctx context.Context, adapterPath, name string, narrow *string) (s
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
-	return decodeEntry(ctx, data, adapterPath, name, narrow)
+	p, root, err := decodeEntry(ctx, data, adapterPath, name, narrow)
+	if err == nil && observe != nil {
+		observe(p.githubStatus, adapterPath, data)
+	}
+	return p, root, err
 }
 
 func decodeEntry(ctx context.Context, data []byte, adapterPath, name string, narrow *string) (selected, string, error) {
@@ -94,7 +102,12 @@ func (e *BlockedRetry) Unwrap() error { return e.error }
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
-	p, root, err := readEntry(ctx, adapterPath, entry, o.Platform)
+	return LockEntryObserved(ctx, adapterPath, entry, o, nil)
+}
+
+// LockEntryObserved lets the client inspect the selected adapter bytes.
+func LockEntryObserved(ctx context.Context, adapterPath, entry string, o contract.Overrides, observe func(string, string, []byte)) (contract.Submission, func(), error) {
+	p, root, err := readObservedEntry(ctx, adapterPath, entry, o.Platform, observe)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
@@ -123,24 +136,25 @@ func InCheckout(ctx context.Context) bool {
 }
 
 type PortableOptions struct {
-	References          map[string]string
-	VerifiedOnly        bool
-	Resumable           bool
-	Qualify             bool
-	BeforePublish       func(contract.Submission) error
-	ReportNamed         func(total string, names []string)
-	CheckProject        func(string, []FileOwner) error
-	Command, Outputs    []string
-	Trials              []string // run Command once for each of these values
-	Files               []string // local files and folders to send, by path
-	Return              bool     // bring back the files the command writes
-	Name                string   // job label, or empty for "command"
-	Lock                string   // a checkout-relative lock file, "none", or empty to detect
-	Project, GPU, Needs string
-	OS                  string // macos or linux, with an optional /ARCH
-	CPU                 int
-	Resolve             bool
-	Discovery           *Discovery
+	References       map[string]string
+	VerifiedOnly     bool
+	Resumable        bool
+	Qualify          bool
+	BeforePublish    func(contract.Submission) error
+	ReportNamed      func(total string, names []string)
+	CheckProject     func(string, []FileOwner) error
+	Command, Outputs []string
+	Trials           []string // run Command once for each of these values
+	Files            []string // local files and folders to send, by path
+	Return           bool     // bring back the files the command writes
+	Name             string   // job label, or empty for "command"
+	Lock             string   // a checkout-relative lock file, "none", or empty to detect
+	Project, GPU     string
+	Needs            RunNeeds
+	OS               string // macos or linux, with an optional /ARCH
+	CPU              int
+	Resolve          bool
+	Discovery        *Discovery
 }
 
 // Portable freezes an ordinary command as an in-memory project entry.
@@ -199,7 +213,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		filed = ""
 	}
 	o.Inputs = maps.Clone(o.Inputs)
-	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
+	if err := CheckCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	production := o.Class != nil && *o.Class == "production"
@@ -305,8 +319,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
+	// Plain production has no extension parity gate. Keep the explicit OS
+	// requirement for named manifests that did not previously supply targets.
+	if production && cmd.OS == "" && suite.namedPlatforms {
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: "+productionTargets)
+	}
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
+	if cmd.OS == "" && len(suite.targets) != 0 {
+		e.RequirementReasons = map[string]string{"target": "Mycelium inferred these targets from the Pixi tool environment"}
 	}
 	if err := e.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
@@ -407,7 +429,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		out, err := git(ctx, root, append([]string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"}, files...)...).Output()
 		if err != nil || strings.Count(string(out), "\x00") != len(files) {
-			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
+			return contract.Submission{}, nil, refusal(64, "portable command: the Git snapshot must include "+strings.Join(files, " and ")+". Track any missing files"+without)
 		}
 	}
 	if e.Environment.Backend == "npm" && suite.generated != nil {
@@ -417,7 +439,15 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		maps.Copy(e.Environment.Files, suite.generated)
 	}
 	bareCommand := !strings.ContainsAny(command[0], "/\\")
-	if bareCommand || len(e.Needs.Tools) != 0 {
+	var inferredTools []string
+	// A caller-supplied PATH can point inside the job and supersede the
+	// worker's inventory. Only infer native tools under the normal PATH.
+	// Fan-out children inherit the parent hints. A piece may reach a
+	// different command, so do not infer hints for the whole batch.
+	if !o.NoToolHints && len(commands) == 1 && e.Run.Env["PATH"] == "" && len(cmd.References) == 0 && !cmd.Qualify {
+		inferredTools = names.hostTools(tree, commands[0])
+	}
+	if bareCommand || len(e.Needs.Tools) != 0 || len(inferredTools) != 0 {
 		locked := e.Environment
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
@@ -452,6 +482,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 						requireTool(&e.Spec, "metal")
 					}
 				}
+			}
+		}
+		for _, tool := range inferredTools {
+			kind := path.Base(locked.LockFile)
+			if suite.supplies(tool) || lockedTool(locked, tool, e.Targets) ||
+				kind == "pixi.lock" && pixiInstalls(locked.Files[kind], tool, e.Targets) {
+				continue
+			}
+			if !slices.Contains(e.Needs.Tools, tool) {
+				e.ToolHints = append(e.ToolHints, tool)
 			}
 		}
 	}
@@ -613,6 +653,9 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
 	}
 	if r.Intent != pl.intent {
+		if _, err := strconv.ParseUint(r.JobID, 16, 64); err == nil && len(r.JobID) == 16 {
+			return receipt{}, false, &ReceiptKeyConflict{JobID: r.JobID}
+		}
 		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
 		if r.Spec.Supersedes != "" {
 			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)

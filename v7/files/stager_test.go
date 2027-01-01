@@ -87,6 +87,32 @@ func TestStageStopsAfterCancellationAtCopyAdmission(t *testing.T) {
 	}
 }
 
+func TestStageReportsSlowestInputWaitingForCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, work := t.TempDir(), t.TempDir()
+		stage := NewStager(cache, "", nil, nil)
+		data := []byte("input already being staged")
+		slow, fast := refOf(data), refOf([]byte("available"))
+		writeFile(t, filepath.Join(cache, contract.FileKey(slow)), data)
+		writeFile(t, filepath.Join(cache, contract.FileKey(fast)), []byte("available"))
+		release, err := stage.enter(t.Context(), contract.FileKey(slow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(3 * time.Second)
+			release()
+		}()
+		staged, err := stage.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"first": slow, "second": fast}}, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := staged.SlowestInput; got.Bytes != uint64(slow.SizeBytes) || got.Wait != 3*time.Second || got.Total < got.Wait || got.Fetch >= got.Wait || staged.Bytes != 0 {
+			t.Fatalf("staging timing = %+v, fetched bytes = %d", got, staged.Bytes)
+		}
+	})
+}
+
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	cache, nas := t.TempDir(), t.TempDir()
 	payload := make([]byte, 7*mib)
@@ -335,14 +361,19 @@ func TestStageSourceInParts(t *testing.T) {
 					}
 				}}
 				tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rivalTransport(q.directReads)})
-				if _, err := NewStager(t.TempDir(), "", tr, slow).Stage(t.Context(), l, dir); err != nil {
+				staged, err := NewStager(t.TempDir(), "", tr, slow).Stage(t.Context(), l, dir)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if got := staged.SlowestInput; got.Bytes != uint64(inputs[contract.SourceBundle+".000"].SizeBytes) ||
+					got.Total < 2*time.Second || got.Wait+got.Fetch >= got.Total {
+					t.Fatalf("slowest input should be the source part whose extraction paused: %+v", got)
 				}
 				if !delayed {
 					t.Fatal("staging never paused between source parts")
 				}
 				got, times := map[string]string{}, map[time.Time]bool{}
-				err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
+				err = fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
 					if err != nil || d.IsDir() {
 						return err
 					}
@@ -731,6 +762,50 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStageSlowestInputIncludesModelPublicCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		revision := strings.Repeat("ab", 20)
+		const model = "model weights"
+		const delay = 2 * time.Second
+		checks := 0
+		hub := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch req.URL.Path {
+			case "/api/models/org/model/revision/" + revision:
+				checks++
+				if checks == 1 {
+					time.Sleep(delay)
+				}
+				fmt.Fprintf(w, `{"sha":%q,"private":false,"gated":false,"siblings":[{"rfilename":"weights","size":%d,"blobId":%q}]}`, revision, len(model), gitBlob(model))
+			case "/org/model/resolve/" + revision + "/weights":
+				fmt.Fprint(w, model)
+			case "/api/models/org/other/revision/" + revision:
+				fmt.Fprintf(w, `{"sha":%q,"private":false,"gated":false,"siblings":[{"rfilename":"weights","size":1,"blobId":%q}]}`, revision, gitBlob("x"))
+			case "/org/other/resolve/" + revision + "/weights":
+				time.Sleep(time.Second)
+				fmt.Fprint(w, "x")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return w.Result(), nil
+		})}
+		s := NewStager(t.TempDir(), "", nil, nil, WithHub("https://hub.example", "", hub))
+		staged, err := s.Stage(t.Context(), contract.Launch{
+			WorkerData: contract.WorkerDataEphemeral,
+			Models: map[string]contract.ModelSnapshot{
+				"model": {Repo: "org/model", Revision: revision},
+				"other": {Repo: "org/other", Revision: revision},
+			},
+		}, filepath.Join(t.TempDir(), "work"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := staged.SlowestInput; !got.Tree || got.Bytes != uint64(len(model)) || got.Total != delay || got.Fetch != delay || got.Wait != 0 {
+			t.Fatalf("slowest input = %+v, want the model delayed by its public check", got)
+		}
+	})
 }
 
 func TestStageModelSnapshotFromTheHub(t *testing.T) {

@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -80,14 +81,104 @@ func TestSavedLoginMatchesMacOSFormat(t *testing.T) {
 	}
 }
 
-func TestPowerDriftNamesTheSetting(t *testing.T) {
-	const good = "AC Power:\n Sleep On Power Button 1\n womp                 1\n sleep                0\n displaysleep         0\n autorestart          1\n"
-	if err := powerDrift(good); err != nil {
-		t.Error(err)
+func TestPowerChanges(t *testing.T) {
+	const both = "Capabilities for AC Power:\n autorestart\n autorestartatconnect\n"
+	const older = "Capabilities for AC Power:\n autorestart\n"
+	const awake = "AC Power:\n Sleep On Power Button 1\n womp 1\n sleep 0\n displaysleep 0\n"
+	for _, tt := range []struct {
+		name, capabilities, custom string
+		want                       []powerSetting
+	}{
+		{"migrate after power failure", both, awake + " autorestart 1\n autorestartatconnect 0\n", []powerSetting{{startOnConnect, "1"}}},
+		{"already starts on connection", both, awake + " autorestart 0\n autorestartatconnect 1\n", nil},
+		{"advertised but unset", both, awake + " autorestart 1\n", []powerSetting{{startOnConnect, "1"}}},
+		{"older Mac", older, awake + " autorestart 0\n", []powerSetting{{startAfterLoss, "1"}}},
+		{"match the whole capability", older + " noautorestartatconnect\n", awake + " autorestart 1\n", nil},
+		{"missing unsupported settings", "", "AC Power:\n sleep 0\n", nil},
+		{"repair only drift", both, "AC Power:\n womp 0\n sleep 10\n displaysleep 0\n autorestartatconnect 1\n", []powerSetting{{"sleep", "0"}, {"womp", "1"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := powerChanges(tt.capabilities, powerValues(tt.custom)); !slices.Equal(got, tt.want) {
+				t.Errorf("changes = %v, want %v", got, tt.want)
+			}
+		})
 	}
-	err := powerDrift(strings.Replace(good, " sleep                0", " sleep                10", 1))
-	if err == nil || err.Error() != "sleep is 10, want 0" {
-		t.Error(err)
+}
+
+func TestIdlePreferenceDefaults(t *testing.T) {
+	for _, p := range idlePreferences {
+		if !p.disabled("0") || p.disabled("300") {
+			t.Errorf("%s does not distinguish Never from a timer", p.name)
+		}
+	}
+	if idlePreferences[0].disabled("") || idlePreferences[1].disabled("") || !idlePreferences[2].disabled("") {
+		t.Error("only automatic logout defaults to off")
+	}
+}
+
+func TestIdleRepairRemembersOriginalValues(t *testing.T) {
+	worker, login, logout := idlePreferences[0], idlePreferences[1], idlePreferences[2]
+	before := rememberIdle(nil, []idleChange{{worker, ""}, {login, "120"}})
+	later := rememberIdle(before, []idleChange{{worker, "60"}, {login, "300"}, {logout, "450.5"}})
+	if want := map[string]string{worker.key: "", login.key: "120", logout.key: "450.5"}; !maps.Equal(later, want) {
+		t.Errorf("undo values = %v, want %v", later, want)
+	}
+	if len(before) != 2 {
+		t.Errorf("repair changed the previous record: %v", before)
+	}
+}
+
+func TestDedicationRequiresUndoBeforeChangingWorkerAccounts(t *testing.T) {
+	for _, record := range []Record{
+		{User: "first-worker"},
+		{User: "first-worker", IdleBefore: map[string]string{workerSaverTime: "120"}},
+	} {
+		if err := record.checkInstallUser("first-worker"); err != nil {
+			t.Fatalf("same account cannot repair its dedication: %v", err)
+		}
+		if err := record.checkInstallUser("second-worker"); err == nil || !strings.Contains(err.Error(), "myce dedicate --undo") {
+			t.Fatalf("account change should require undo first, got %v", err)
+		}
+	}
+}
+
+func TestMissingIdlePreferenceDistinguishesReadFailure(t *testing.T) {
+	for _, message := range []string{
+		"Error: Domain 'com.apple.screensaver' not found.",
+		"Error: Could not find key 'idleTime' in domain 'com.apple.screensaver'.",
+		"The domain/default pair of (com.apple.screensaver, idleTime) does not exist",
+	} {
+		if !missingIdlePreference(message) {
+			t.Errorf("did not recognize an absent value: %s", message)
+		}
+	}
+	if missingIdlePreference("sudo: a password is required") {
+		t.Fatal("treated a permissions failure as an absent preference")
+	}
+}
+
+func TestUndoStartupPower(t *testing.T) {
+	for _, tt := range []struct {
+		name, custom, current string
+		want                  powerSetting
+	}{
+		{"restore after power failure", " autorestart 1\n autorestartatconnect 0\n", startOnConnect, powerSetting{startAfterLoss, "1"}},
+		{"restore never on newer Mac", " autorestart 0\n autorestartatconnect 0\n", startOnConnect, powerSetting{startOnConnect, "0"}},
+		{"restore never on older Mac", " autorestart 0\n", startAfterLoss, powerSetting{startAfterLoss, "0"}},
+		{"restore always", " autorestart 0\n autorestartatconnect 1\n", startAfterLoss, powerSetting{startOnConnect, "1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := startupPower(powerValues(tt.custom))
+			if got, err := startupPowerUndo(before, tt.current); err != nil || got != tt.want {
+				t.Errorf("undo %s from %s = %v, %v, want %v", before, tt.current, got, err, tt.want)
+			}
+			if got, err := startupPowerUndo(before, before); err != nil || got != (powerSetting{}) {
+				t.Errorf("undo retry = %v, %v, want no writes", got, err)
+			}
+		})
+	}
+	if got, err := startupPowerUndo("", startAfterLoss); err != nil || got != (powerSetting{}) {
+		t.Errorf("legacy undo = %v, %v, want no writes", got, err)
 	}
 }
 
