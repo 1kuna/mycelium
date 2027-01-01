@@ -160,11 +160,23 @@ func TestHealthReportsUnconfirmedCardReleaseWithoutWaitingJobs(t *testing.T) {
 	recent.CustodyInactiveAt = recent.CustodyInactiveAt.Add(time.Second)
 	cpu.Devices = nil
 	related.UnconfirmedCustody = false
+	stopping := contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "stopping", Attempt: 1}, Devices: []string{"xpu:1"},
+		Stopping: true, StopAt: aged.CustodyInactiveAt.Add(-time.Second), ReleaseBy: t0.Add(-time.Second),
+	}
+	exited, inGrace, recentStop, cudaStop := stopping, stopping, stopping, stopping
+	exited.Exited = true
+	inGrace.ReleaseBy = t0.Add(time.Second)
+	recentStop.StopAt = t0.Add(-time.Second)
+	cudaStop.Devices = []string{"cuda:0"}
 	v := contract.View{At: t0, Machines: []contract.MachineView{{
-		ID: "m1", Running: []contract.RunningAttempt{aged, recent, cpu, related},
+		ID: "m1", Running: []contract.RunningAttempt{aged, recent, cpu, related, stopping, exited, inGrace, recentStop, cudaStop},
 	}}}
 	health := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
-	want := []contract.UnconfirmedRelease{{Ref: aged.Ref, Devices: aged.Devices, Since: aged.CustodyInactiveAt}}
+	want := []contract.UnconfirmedRelease{
+		{Ref: stopping.Ref, Devices: stopping.Devices, Since: stopping.StopAt},
+		{Ref: aged.Ref, Devices: aged.Devices, Since: aged.CustodyInactiveAt},
+	}
 	if len(health.Machines) != 1 || !reflect.DeepEqual(health.Machines[0].UnconfirmedReleases, want) || len(health.Waiting) != 0 {
 		t.Fatalf("wrong release report: %+v", health)
 	}

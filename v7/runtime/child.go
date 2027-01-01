@@ -763,6 +763,7 @@ type launchMember struct {
 	startedAt  time.Time
 	exitedAt   time.Time
 	checkExit  bool
+	termSent   bool
 	pidfd      int
 }
 
@@ -915,7 +916,14 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		started = append(started, r)
 		return r, nil
 	}
+	cooperative := p.hasDevice("xpu")
 	send := func(r *launchMember, sig syscall.Signal) {
+		if cooperative && sig == syscall.SIGTERM {
+			if r.termSent {
+				return
+			}
+			r.termSent = true
+		}
 		controlErr = errors.Join(controlErr, r.signal(sig))
 	}
 	stopAll := func(sig syscall.Signal) {
@@ -923,7 +931,6 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			send(r, sig)
 		}
 	}
-	cooperative := p.hasDevice("xpu")
 	waitAll := func() {
 		for _, r := range started {
 			<-r.done

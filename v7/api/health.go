@@ -187,10 +187,18 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 			row.MachineCare = m.Inventory.MachineCare
 			row.Down, row.LastSeen, row.Leftover, row.OOMD = m.Silent && m.Off == "", m.LastSeen, m.BuildCleanup, m.Inventory.OOMD
 			for _, a := range m.Running {
-				if a.UnconfirmedCustody && len(a.Devices) > 0 && !a.CustodyInactiveAt.IsZero() &&
-					v.At.Sub(a.CustodyInactiveAt) >= contract.MachineLossGrace {
+				var since time.Time
+				switch {
+				case a.UnconfirmedCustody:
+					since = a.CustodyInactiveAt
+				case a.Stopping && !a.Exited && !a.Launching && !v.At.Before(a.ReleaseBy) && slices.ContainsFunc(a.Devices, func(id string) bool {
+					return strings.HasPrefix(id, "xpu:")
+				}):
+					since = a.StopAt
+				}
+				if len(a.Devices) > 0 && !since.IsZero() && v.At.Sub(since) >= contract.MachineLossGrace {
 					row.UnconfirmedReleases = append(row.UnconfirmedReleases, contract.UnconfirmedRelease{
-						Ref: a.Ref, Devices: a.Devices, Since: a.CustodyInactiveAt,
+						Ref: a.Ref, Devices: a.Devices, Since: since,
 					})
 				}
 			}
