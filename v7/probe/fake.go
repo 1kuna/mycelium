@@ -77,6 +77,11 @@ func (f *FakeProber) Memory(ctx context.Context, attempts []contract.Process) (c
 	used := map[string]uint64{}
 	s.Attempts = runtime.Readings(ctx, attempts)
 	for _, r := range s.Attempts {
+		// The worker gives no footprint credit for an incomplete reading.
+		// Leave its held grant to account for it in the synthetic pool.
+		if r.Incomplete {
+			continue
+		}
 		for pool, b := range r.Footprint {
 			used[pool] += b
 		}

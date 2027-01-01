@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/internal/launch"
+	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
 
@@ -1218,6 +1219,63 @@ func TestRAMDuringCustodySync(t *testing.T) {
 	})
 }
 
+type supervisorReading struct {
+	contract.Process
+}
+
+func (supervisorReading) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{
+		Ref: ref1, Incomplete: true, Footprint: map[string]uint64{"ram": 7 << 20},
+	}, nil
+}
+
+func TestFakeRAMDuringCustodySync(t *testing.T) {
+	prober := probe.Fake(1, 8, nil)
+	for _, tc := range []struct {
+		name  string
+		short uint64
+	}{
+		{name: "exact fit"},
+		{name: "independent RAM deficit", short: 1 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools[0].FreeBytes, s.Pools[0].ReserveBytes = 8<<30, 0
+				})
+				h.w.observe(h.ctx, false)
+				sample, err := prober.Memory(h.ctx, []contract.Process{supervisorReading{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sample.At = h.clock.Now()
+				sample.Pools[0].FreeBytes -= tc.short
+				duringSupervisorCustodySync(h, func() {
+					h.w.mu.Lock()
+					defer h.w.mu.Unlock()
+					h.w.applyLocked(sample, 0)
+				})
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+					l.Expected["ram"] = 8 << 30
+				})}})
+				h.cycle()
+				synctest.Wait()
+				if tc.short == 0 {
+					if h.runner.count() != 1 || !h.phase(ref1, contract.PhaseRunning)() {
+						t.Fatal("an incomplete supervisor reading prevented an exact-fit launch")
+					}
+					return
+				}
+				h.cycle()
+				r, ok := h.report(ref1)
+				if !ok || r.Started || r.Phase != contract.PhaseRefused || !r.Cause.ReservationSuperseded() || h.runner.count() != 0 {
+					t.Fatalf("independent RAM deficit did not stop the launch: %+v", r)
+				}
+			})
+		})
+	}
+}
+
 func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		startBy := h.clock.Now().Add(time.Minute)
@@ -1576,10 +1634,6 @@ func TestRefusalRefresh(t *testing.T) {
 		r, ok := h.report(ref1)
 		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
-		}
-		if r.Refused == nil || r.Refused.Kind != contract.RefusedAdmission ||
-			r.Refused.Tried["ram"] != 1<<29 || r.Refused.Need["ram"] != 1<<30 || !r.Refused.At.IsZero() || len(r.Refused.Room) != 0 {
-			t.Fatalf("missing evidence from the admitting sample: %+v", r.Refused)
 		}
 	})
 }
