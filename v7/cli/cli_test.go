@@ -651,6 +651,42 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	}
 }
 
+func TestJobTimingOnStatusWaitAndRunSummary(t *testing.T) {
+	t.Chdir(t.TempDir())
+	timing := &contract.JobTiming{ElapsedSeconds: 3873, CommandStarts: 12,
+		LastRunSeconds: ptr(455.0), InterruptedSeconds: ptr(2460.0), Preemptions: 11}
+	want := "1h4m33s after it was sent · last run 7m35s · started 12 times, 41m0s lost to interruptions"
+	for _, args := range [][]string{
+		{"status", jobID}, {"wait", jobID}, {"wait", "--verbose", jobID}, {"run", "--summary", "--", "true"},
+	} {
+		t.Run(strings.Join(args, "/"), func(t *testing.T) {
+			f, url := newFake(t)
+			f.add(contract.Job{ID: jobID, State: contract.StateSucceeded, Attempt: 17, Timing: timing})
+			f.finish = func(j *contract.Job) {
+				j.State, j.Attempt, j.Timing = contract.StateSucceeded, 17, timing
+			}
+			out, diagnostic, code := runCLI(t, url, "", args...)
+			if code != 0 || !strings.Contains(out+diagnostic, want) {
+				t.Fatalf("exit %d: %s%s", code, out, diagnostic)
+			}
+		})
+	}
+	f, url := newFake(t)
+	f.add(contract.Job{ID: jobID, State: contract.StateRunning, StartedAt: ptr(time.Now().Add(-time.Minute)), Timing: timing})
+	out, diagnostic, code := runCLI(t, url, "", "status", jobID)
+	if code != 0 || !strings.Contains(out, "since it was sent · current run 7m35s · started 12 times") {
+		t.Fatalf("running status %d: %s%s", code, out, diagnostic)
+	}
+	out, diagnostic, code = runCLI(t, url, "", "status", "--json", jobID)
+	if code != 0 || !strings.Contains(out, `"command_starts":12`) || !strings.Contains(out, `"interrupted_seconds":2460`) {
+		t.Fatalf("JSON status %d: %s%s", code, out, diagnostic)
+	}
+	single := &contract.JobTiming{ElapsedSeconds: 1051, CommandStarts: 1, LastRunSeconds: ptr(43.0)}
+	if got := timingText(contract.StateSucceeded, "", single); got != "17m31s after it was sent · ran 43s" {
+		t.Fatalf("single start timing: %q", got)
+	}
+}
+
 func TestReservedCheckSelectsOnlyRequestedVariant(t *testing.T) {
 	f, _ := newFake(t)
 	f.waitFailure = http.StatusInternalServerError

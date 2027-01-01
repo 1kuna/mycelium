@@ -903,7 +903,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	if err != nil {
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 	}
-	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+	_, err = fmt.Fprintf(s.err, "%s. outputs verified: %d file(s) in %s\n", waitLine(last), n, out)
 	return err
 }
 
@@ -967,7 +967,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		if err != nil {
 			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 		}
-		_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+		_, err = fmt.Fprintf(s.err, "%s. outputs verified: %d file(s) in %s\n", waitLine(last), n, out)
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
