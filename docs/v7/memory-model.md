@@ -74,6 +74,12 @@ platform family.
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
+If a worker loses contact after reporting a peak above the grant, the next
+attempt uses at least the measured bytes for that exact recipe and memory
+layout. The cap comes from one compatible machine that can supply both the
+RAM and GPU memory after reserve. A clean accepted run replaces the temporary
+floor with measured history.
+
 Checkout history gives ordinary CPU work a starting guess and follows the
 same admission safeguards as the RAM family median. It matches the project,
 invocation, inputs and execution family. A proven memory stop raises that

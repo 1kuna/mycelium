@@ -158,6 +158,7 @@ func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
 // platform family.
 type window struct {
 	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
+	Floor  uint64   `json:"floor,omitempty"`  // an incomplete run already used this much
 	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
 	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
 	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well, over all pools (runsOf)
@@ -518,6 +519,16 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
+	if o.MemoryWork != "" && len(o.MemoryFloor) != 0 {
+		fam := family(o.Variant, o.Platform.MemoryLayout)
+		for pool, bytes := range o.MemoryFloor {
+			w := windowOf(s.Windows, o.MemoryWork, fam, pool)
+			w.Floor = max(w.Floor, bytes)
+		}
+	}
+	if o.Outcome == "" && len(o.MemoryFloor) != 0 {
+		return // memory evidence alone says nothing about the route
+	}
 	if f := o.Form; f != nil {
 		key := formKey(f.Program, o.Variant, f.From, f.Version)
 		s.Forms[key] = s.Forms[key].Then(*f, o.At)
@@ -603,6 +614,19 @@ func (s *State) fold(o *contract.Observation) {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
 	fam := family(o.Variant, layout)
+	if accepted && len(o.Peaks) > 0 {
+		clean := true
+		for _, pk := range o.Peaks {
+			clean = clean && pk.Clean
+		}
+		if clean {
+			for _, pool := range []string{"ram", "card"} {
+				if w := lookup(s.Windows, o.MemoryWork, fam, pool); w != nil {
+					w.Floor = 0
+				}
+			}
+		}
+	}
 	var kind *window
 	if o.Program != "" {
 		if kind = windowOf(s.Kinds, o.Program, runsOf(o.Variant), ""); accepted {
@@ -843,13 +867,19 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 			out.KindCard = w.kindNeeds(ended)
 		}
 	}
-	if w := lookup(e.Windows, memoryWork, fam, "ram"); w != nil && out.HostSource == contract.MemoryDoubled {
-		out.HostPast = w.From
+	if w := lookup(e.Windows, memoryWork, fam, "ram"); w != nil {
+		out.LostHost = w.Floor
+		if out.HostSource == contract.MemoryDoubled {
+			out.HostPast = w.From
+		}
 	}
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
-		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil && out.CardSource == contract.MemoryDoubled {
-			out.CardPast = w.From
+		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", m.Inventory.DeviceMemoryCeiling(v, ""), 0, device, false)
+		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil {
+			out.LostCard = w.Floor
+			if out.CardSource == contract.MemoryDoubled {
+				out.CardPast = w.From
+			}
 		}
 	}
 	return out
@@ -956,7 +986,7 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 			return w.Raised, contract.MemoryDoubled
 		}
 		if len(w.Peaks) > 0 {
-			return w.e(), contract.MemoryLearned
+			return w.current(), contract.MemoryLearned
 		}
 	}
 	if work != "" {
@@ -979,28 +1009,6 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 		}
 	}
 	return reach, contract.MemoryCapacity
-}
-
-// deviceReach caps a failed estimate at the largest balanced footprint the
-// variant could get on this machine, even if its previous run used one card.
-func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
-	lane, _ := m.Inventory.Lane(v.Target)
-	var capacities []uint64
-	for _, d := range m.Inventory.Devices {
-		if lane.DeviceFor(v, d, "") && !d.Unified {
-			capacities = append(capacities, d.MemoryBytes)
-		}
-	}
-	slices.Sort(capacities)
-	var reach uint64
-	for i, capacity := range slices.Backward(capacities) {
-		width := uint64(len(capacities) - i)
-		reach = max(reach, min(capacity, ^uint64(0)/width)*width)
-		if !v.Shardable {
-			break
-		}
-	}
-	return reach
 }
 
 // poolMax is the pool's admission ceiling (capacity less reserve and owners'

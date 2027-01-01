@@ -27,6 +27,7 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		return
 	}
 	a.ExpiredAt = tptr(w.now)
+	q.observeMemoryFloor(w, j, a)
 	j = w.job(j.ID)
 	j.CutOff = true
 	if j.Checkpoint.Whole() {

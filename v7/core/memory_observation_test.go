@@ -12,6 +12,46 @@ import (
 	"mycelium/v7/store"
 )
 
+func TestLostAttemptBooksObservedOverageBeforeReplacement(t *testing.T) {
+	const gib = 1 << 30
+	for _, peak := range []uint64{6, 19} {
+		e := newEnv(t)
+		e.cfg.Variants = func(s contract.Spec, extension *contract.Extension) ([]contract.Variant, error) {
+			variants, err := cpuVariants(s, extension)
+			variants[0].FirstRunHost = uint64(s.Needs.MemoryGB * gib)
+			return variants, err
+		}
+		newRig(t, e)
+		s := spec("allocate", "fixture")
+		s.Needs.MemoryGB = 8
+		e.submit(s)
+		original := e.start("original", "one")
+		e.q.mu.Lock()
+		booking := e.q.attempts[store.AttemptID(original)].Expected["ram"]
+		e.q.mu.Unlock()
+		if booking != 8*gib {
+			t.Fatalf("initial grant: %d bytes, want 8 GiB", booking)
+		}
+		_, err := e.q.Checkin(e.ctx, contract.Checkin{
+			Machine: "original", Session: "one", Attempts: []contract.AttemptReport{running(original)},
+			Sample: contract.Sample{At: e.clock.Now(), Attempts: []contract.AttemptReading{
+				{Ref: original, HighWater: map[string]uint64{"ram": peak * gib}},
+			}},
+		})
+		must(t, err)
+		e.clock.Advance(machineLossGrace)
+		e.checkin("replacement", "two")
+		e.tick()
+		next := find(e.checkin("replacement", "two"), contract.ActStart)
+		if next == nil || next.Ref.Attempt != original.Attempt+1 {
+			t.Fatalf("peak %d GiB: missing replacement: %+v", peak, next)
+		}
+		if got, want := next.Launch.Expected["ram"], max(8, peak)*gib; got != want {
+			t.Fatalf("replacement booked %d GiB for a %d GiB peak, want %d GiB", got/gib, peak, want/gib)
+		}
+	}
+}
+
 func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
@@ -118,5 +158,81 @@ func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {
 	j.Spec.Environment.Files["env.lock"] = []byte("v2")
 	if memoryWork(j) == key {
 		t.Fatal("changed lock bytes reused the retained memory key")
+	}
+}
+
+func TestLostMemoryFloorCapsAcrossCompatibleRoutesAndClears(t *testing.T) {
+	const gib = 1 << 30
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 1, FirstRunHost: 8 * gib}
+	machine := func(id string, capacity uint64, layout string) contract.MachineView {
+		inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: layout},
+			RAMBytes: capacity * gib, LogicalCPUs: 8, Devices: []contract.Device{
+				{ID: "card", Platform: "cuda", Unified: layout == "unified", MemoryBytes: capacity * gib},
+			}}
+		return contract.MachineView{ID: id, Inventory: inv, Sample: contract.Sample{Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: capacity * gib, FreeBytes: capacity * gib, ReserveBytes: 4 * gib},
+		}}}
+	}
+	s := contract.Snapshot{Now: time.Now(), Machines: []contract.MachineView{
+		machine("small", 32, "unified"), machine("large", 64, "unified"),
+		machine("other-layout", 96, "discrete"), machine("excluded", 128, "unified"),
+	}, Jobs: []contract.JobView{
+		{ID: "same", MemoryWork: "recipe", Excluded: []string{"excluded"}, Variants: []contract.Variant{v}},
+		{ID: "other", MemoryWork: "other recipe", Variants: []contract.Variant{v}},
+	}}
+	kind := s.Machines[0].Inventory.KindFor(v.Target)
+	o := contract.Observation{At: s.Now, MemoryWork: "recipe", Variant: contract.VariantKeyOn(v, kind), Platform: kind}
+	lost := o
+	lost.MemoryFloor = map[string]uint64{"ram": 100 * gib}
+	estimate := func(obs ...contract.Observation) {
+		fillEstimates(&s, learn.Build(nil, obs, s.Now))
+	}
+	want := func(job int, host string, gibibytes uint64) {
+		t.Helper()
+		got := s.Jobs[job].Estimates[contract.RouteKey{Machine: host}].PeakHost
+		if got != gibibytes*gib {
+			t.Fatalf("%s on %s: got %d bytes, want %d GiB", s.Jobs[job].ID, host, got, gibibytes)
+		}
+	}
+	estimate(lost)
+	want(0, "small", 60)
+	want(0, "large", 60)
+	want(0, "other-layout", 8)
+	want(1, "small", 8)
+	o.Outcome, o.Peaks = contract.OutcomeAccepted, map[string]contract.PoolPeak{"ram": {Bytes: 9 * gib, Clean: true}}
+	history := []contract.Observation{lost}
+	for i := range 30 {
+		o.At = o.At.Add(time.Second)
+		s.Now = o.At
+		history = append(history, o)
+		if i == 0 || i == 29 {
+			estimate(history...)
+			want(0, "small", 9)
+			want(0, "large", 9)
+		}
+	}
+}
+
+func TestLostMemoryFloorFitsRAMAndVRAMOnOneMachine(t *testing.T) {
+	const gib = 1 << 30
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 1, FirstRunHost: 8 * gib, FirstRunDevice: 8 * gib}
+	machine := func(id string, ram, vram uint64) contract.MachineView {
+		return contract.MachineView{ID: id, Inventory: contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"},
+			LogicalCPUs: 8, RAMBytes: ram * gib,
+			Devices: []contract.Device{{ID: "card", Platform: "cuda", MemoryBytes: vram * gib}},
+		}}
+	}
+	s := contract.Snapshot{Now: time.Now(), Machines: []contract.MachineView{machine("more-ram", 120, 24), machine("more-vram", 60, 48)},
+		Jobs: []contract.JobView{{ID: "job", MemoryWork: "recipe", Variants: []contract.Variant{v}}}}
+	kind := s.Machines[0].Inventory.KindFor(v.Target)
+	lost := contract.Observation{At: s.Now, MemoryWork: "recipe", Variant: contract.VariantKeyOn(v, kind), Platform: kind,
+		MemoryFloor: map[string]uint64{"ram": 120 * gib, "card": 48 * gib}}
+	fillEstimates(&s, learn.Build(nil, []contract.Observation{lost}, s.Now))
+	for _, m := range s.Machines {
+		e := s.Jobs[0].Estimates[contract.RouteKey{Machine: m.ID}]
+		if e.PeakHost != 120*gib || e.PeakCard != 24*gib {
+			t.Fatalf("%s quoted %d GiB RAM and %d GiB VRAM, want the real 120/24 opening", m.ID, e.PeakHost/gib, e.PeakCard/gib)
+		}
 	}
 }
