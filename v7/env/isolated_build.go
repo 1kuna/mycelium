@@ -570,6 +570,29 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Attempt-owned caches are removed with the attempt. Their cleanup has
 	// no shared cache recovery to fence a detached-but-still-open image.
 	backgroundEject := runtime.GOOS == "darwin" && !req.AttemptOnly && c.measurements == nil
+	committed := false
+	keepStage := func(rename func() error, bytes uint64) error {
+		written, probeErr := allocatedBytes(backing)
+		if probeErr != nil && mounted != nil {
+			written = mounted.written
+		}
+		// RecoverBuilds restores this allowance after a worker restart.
+		recordErr := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600)
+		if rename != nil {
+			if err := errors.Join(probeErr, recordErr); err != nil {
+				return err
+			}
+			return files.PublishWithStagingHold(hold, staging, written, bytes, rename)
+		}
+		// This copy is on the worker's disk, outside the staged mount.
+		// If it cannot be removed yet, keep it charged as private work.
+		if err := os.RemoveAll(publish); err != nil {
+			files.KeepPrivateHold(hold)
+			return errors.Join(err, recordErr)
+		}
+		files.KeepStagingHold(hold, staging, written)
+		return recordErr
+	}
 	finished := freeOnceCanceled(ctx, stage)
 	defer func() {
 		var pending *BuildCleanupPending
@@ -590,24 +613,23 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 				}
 				return err
 			}
-			if mounted == nil {
-				return
-			}
-			if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
-				log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
-			}
-			if runtime.GOOS == "darwin" && hold != nil {
-				// Keep the backing file's allowance even if sealing failed.
-				// A stopped installer won't need a publication copy.
-				written, err := allocatedBytes(backing)
-				if err != nil {
-					written = mounted.written
-				}
-				files.KeepStagingHold(hold, staging, written)
-				if err := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600); err != nil {
-					log.Printf("worker: isolated environment %s: could not save its staging budget: %.1024q", short(r.Key), err.Error())
+			if mounted != nil {
+				if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
+					log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
 				}
 			}
+		}
+		if runtime.GOOS == "darwin" && hold != nil && !committed {
+			switch {
+			case backgroundEject && usedVolume || pending != nil && mounted != nil:
+				if err := keepStage(nil, 0); err != nil {
+					log.Printf("worker: isolated environment %s: could not settle its staging hold: %.1024q", short(r.Key), err.Error())
+				}
+			case pending != nil:
+				files.KeepPrivateHold(hold) // the late installer can still use its host allowance
+			}
+		}
+		if pending != nil {
 			return // unfinished: its installer may be waiting on the volume
 		}
 		defer finished()
@@ -616,10 +638,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			release = func() {}
 			c.clearBuildStageLater(context.WithoutCancel(ctx), stage, func(ctx context.Context) error {
 				return removeBuildStage(ctx, stage)
-			}, func() {
-				files.KeepStagingHold(hold, 0, 0) // a failed rename never became a cache entry
-				free()
-			})
+			}, free)
 			return
 		}
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
@@ -1028,18 +1047,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	rename := os.Rename
 	if backgroundEject && hold != nil {
-		written, err := allocatedBytes(backing)
-		if err != nil {
-			return marker{}, err
-		}
-		// RecoverBuilds can charge a stage whose worker exited after publishing.
-		if err := os.WriteFile(filepath.Join(stage, buildCleanupBudgetFile), strconv.AppendUint(nil, staging, 10), 0600); err != nil {
-			return marker{}, err
-		}
 		rename = func(from, to string) error {
-			return files.PublishWithStagingHold(hold, staging, written, m.Bytes, func() error {
-				return os.Rename(from, to)
-			})
+			err := keepStage(func() error { return os.Rename(from, to) }, m.Bytes)
+			committed = err == nil
+			return err
 		}
 	}
 	// The verified copy lives on the worker's disk. The old build volume

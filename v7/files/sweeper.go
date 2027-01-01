@@ -602,9 +602,22 @@ func KeepStagingHold(hold contract.DiskReservation, budget, written uint64) {
 	}
 }
 
-func (h *heldDiskReservation) keepStagingLocked(budget, written uint64) {
+// KeepPrivateHold drops the cache claim but keeps the writer's allowance.
+func KeepPrivateHold(hold contract.DiskReservation) {
+	if h, ok := hold.(*heldDiskReservation); ok {
+		h.sweep.spaceMu.Lock()
+		defer h.sweep.spaceMu.Unlock()
+		h.makePrivateLocked()
+	}
+}
+
+func (h *heldDiskReservation) makePrivateLocked() {
 	h.reservation.receipt.Content = ""
 	h.reservation.receipt.Owner = contract.AttemptRef{}
+}
+
+func (h *heldDiskReservation) keepStagingLocked(budget, written uint64) {
+	h.makePrivateLocked()
 	h.reservation.receipt.Peak = max(budget, written)
 	h.reservation.writes = nil
 	h.settleLocked(written)
