@@ -1358,12 +1358,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 			cause = &withReading
 		}
 		w.requestSample()
-	} else if cause.ReservationSuperseded() {
-		var admission *ramAdmissionError
-		if errors.As(err, &admission) {
-			refused = &admission.refusal
-		}
-	} else {
+	} else if !cause.ReservationSuperseded() {
 		if cause.Code == contract.CauseMemoryHeadroom {
 			w.mu.Lock()
 			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
@@ -1493,22 +1488,10 @@ func (w *worker) admitStart(a *attempt) error {
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
 	if reason, short := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d host_short_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], short, w.ramEvidence(&mv))
-		err := w.refuseRAMLocked(a, reason)
-		if short > 0 && a.dropped == "" {
-			return &ramAdmissionError{err, mv.Sample.RefusedGrant(reason, short)}
-		}
-		return err
+		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
 }
-
-// ramAdmissionError carries the deciding reading through supervisor cleanup.
-type ramAdmissionError struct {
-	error
-	refusal contract.Refusal
-}
-
-func (e *ramAdmissionError) Unwrap() error { return e.error }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
 	w.mu.Lock()

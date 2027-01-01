@@ -56,10 +56,9 @@ const (
 	RefusedPlatform = "unsupported" // its packages can't be installed on this platform
 	RefusedCache    = "cache"       // it lacked RAM only because file cache held it
 
-	RefusedOnce      = "once" // turned down with nothing to wait for. It counts against the machine
-	RefusedDisk      = "disk"
-	RefusedRAM       = "ram"
-	RefusedAdmission = "ram_admission" // the worker found less room than its grant needed
+	RefusedOnce = "once" // turned down with nothing to wait for. It counts against the machine
+	RefusedDisk = "disk"
+	RefusedRAM  = "ram"
 )
 
 // WorkerID is a worker as a failed launch met it.
@@ -105,9 +104,6 @@ func (rs Refusals) Launch(machine, variant string) Refusal {
 }
 func (rs Refusals) Disk(machine string) Refusal { return rs.find(machine, "", RefusedDisk) }
 func (rs Refusals) RAM(machine string) Refusal  { return rs.find(machine, "", RefusedRAM) }
-func (rs Refusals) Admission(machine, variant string) Refusal {
-	return rs.find(machine, variant, RefusedAdmission)
-}
 
 // Times is how often in a row machine itself turned the job down. Room that ran
 // short says nothing against a machine.
@@ -156,8 +152,7 @@ func (j *JobView) RefusedBy(m *MachineView, variant string) []Refusal {
 	if len(j.Refusals)+len(engine) == 0 {
 		return nil
 	}
-	return slices.DeleteFunc([]Refusal{j.Refusals.Launch(m.ID, variant), engine.Launch("", variant), j.Refusals.Disk(m.ID), j.Refusals.RAM(m.ID),
-		j.Refusals.Admission(m.ID, variant)},
+	return slices.DeleteFunc([]Refusal{j.Refusals.Launch(m.ID, variant), engine.Launch("", variant), j.Refusals.Disk(m.ID), j.Refusals.RAM(m.ID)},
 		func(r Refusal) bool { return r.Kind == "" })
 }
 
@@ -168,29 +163,12 @@ func (r Refusal) Stands(m *MachineView, now time.Time) bool {
 	switch {
 	case r.launch():
 		return r.Holds(m.Worker(), now)
-	case r.Kind == RefusedAdmission:
-		// The queue already fences the refused sequence for this worker.
-		return r.Worker == m.Worker() && now.Before(r.At.Add(r.After)) && m.Sample.UsableRAM() < r.Need["ram"]
 	case r.Kind == RefusedRAM && len(r.Need) > 0: // it waits for a larger opening, not for a later reading
 		return r.delayed(m)
 	case r.Kind == RefusedDisk || r.Kind == RefusedRAM:
 		return r.early(m) || len(r.Need) == 0 && r.short(m)
 	}
 	return false
-}
-
-// AdmissionRetry compares new readings with the opening that actually earned
-// the grant. The try may itself have lowered the rejected reading. Leave a
-// bounded retry for jobs that fit exactly when the shortage was transient.
-func (r Refusal) AdmissionRetry(last Refusal, planned uint64) Refusal {
-	read := r.Tried["ram"]
-	short := r.Need["ram"] - min(r.Need["ram"], read)
-	r.Need = map[string]uint64{"ram": AddBytes(max(read, planned), short)}
-	r.After = 5 * MemoryPeriod
-	if r.Worker == last.Worker && planned < last.Need["ram"] {
-		r.After = min(ownRAMDelay, max(r.After, 2*last.After))
-	}
-	return r
 }
 
 // Lacks says whether m still lacks the room r found missing, or must be left
@@ -392,13 +370,6 @@ func (s Sample) OutOfRAM(reason string) Refusal {
 		r.Room["ram"] = usable
 	}
 	return r
-}
-
-// RefusedGrant records the opening and the shortfall at local host admission.
-func (s Sample) RefusedGrant(reason string, short uint64) Refusal {
-	usable, _ := s.ram()
-	return Refusal{Kind: RefusedAdmission, Reason: reason,
-		Tried: map[string]uint64{"ram": usable}, Need: map[string]uint64{"ram": AddBytes(usable, short)}}
 }
 
 // RAMReserve is what the machine keeps free of its RAM.

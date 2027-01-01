@@ -252,19 +252,17 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	}
 }
 
-func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
+func TestSupersededHostRAMPreservesProductionStartWindow(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
 	const mib = 1 << 20
 	for _, tc := range []struct {
 		name                       string
-		capacity                   uint64
 		stated, clockStep, restart bool
 	}{
-		{"keep the production capacity guess", 8 * gib, false, false, false},
-		{"try again as soon as more room appears", 9 * gib, true, true, false},
-		{"try an exact fit after the delay", 8 * gib, true, true, false},
-		{"restart before the planner records the wait", 8 * gib, true, false, true},
+		{"keep the production capacity guess", false, false, false},
+		{"try an exact fit on the next fitting reading", true, true, false},
+		{"restart before the planner records the wait", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -273,6 +271,7 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 				e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 					variants, err := cpuVariants(s, ext)
 					variants[0].FirstRunHost = 8 << 30
+					variants[0].MinHostBytes = 8 << 30
 					return variants, err
 				}
 			}
@@ -286,7 +285,7 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 			s.Class, s.StartWindow = "production", "800ms"
 			j := e.submit(s)
 			inv := inventory
-			inv.RAMBytes, inv.LogicalCPUs = tc.capacity, 1
+			inv.RAMBytes, inv.LogicalCPUs = 8*gib, 1
 			sample := func(sequence, free uint64) contract.Sample {
 				at := e.clock.Now()
 				if tc.clockStep && sequence > 2 {
@@ -332,9 +331,8 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 			if short != 7*mib {
 				t.Fatalf("worker admission gave %q, short %d bytes", cause.Reason, short)
 			}
-			evidence := read.RefusedGrant(cause.Reason, short)
 			checkin(read, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-				Cause: &cause, RefusedSequence: read.Sequence, Refused: &evidence})
+				Cause: &cause, RefusedSequence: read.Sequence})
 			if tc.restart {
 				e.clock.Advance(100 * time.Millisecond)
 				e.reopen()
@@ -344,28 +342,17 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 				}
 				return
 			}
-			if retry := offer(sample(2, 8*gib+7*mib)); retry != nil {
+			if retry := offer(read); retry != nil {
 				t.Fatal("regranted before the refused sequence was replaced")
 			}
-			for i, free := range []uint64{8 * gib, 8*gib - 2*mib, min(tc.capacity, 8*gib+2*mib)} {
-				e.clock.Advance(100 * time.Millisecond)
-				if retry := offer(sample(uint64(3+i), free)); retry != nil {
-					t.Fatalf("regranted on a slight change in room: %+v", retry)
+			if tc.stated {
+				for sequence := uint64(3); sequence <= 5; sequence++ {
+					if retry := offer(sample(sequence, 8*gib-2*mib)); retry != nil {
+						t.Fatalf("regranted %d bytes while a newer reading still shows a deficit", retry.Launch.Expected["ram"])
+					}
 				}
 			}
-			if got := e.job(j.ID); got.Hold == nil || got.Hold.Code != contract.ReasonWaitingForRoom ||
-				got.Hold.Next != "wait for Mycelium to retry the launch" || got.Losses != 0 {
-				t.Fatalf("didn't explain the RAM retry: %+v", got.Hold)
-			}
-			if got := e.stored(j.ID); got.StartWait == nil {
-				t.Fatal("the RAM retry used up the production start window")
-			}
-			free := uint64(8*gib + 7*mib)
-			if tc.capacity == 8*gib {
-				free = 8 * gib
-				e.clock.Advance(time.Second)
-			}
-			retry := offer(sample(6, free))
+			retry := offer(sample(6, 8*gib))
 			if retry == nil || retry.Launch.Expected["ram"] != 8*gib {
 				t.Fatalf("didn't retry with the original grant once it could fit: %+v", retry)
 			}

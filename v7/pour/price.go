@@ -530,11 +530,6 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 				return x
 			}
 			return say(contract.ReasonMemoryHeadroom, nil, f.Reason)
-		case contract.RefusedAdmission:
-			x := say(contract.ReasonWaitingForRoom, f.Until(), f.Reason)
-			x.Clears = "a reading shows more room or the launch retry is due"
-			x.Next = "wait for Mycelium to retry the launch"
-			return x
 		case contract.RefusedPlatform:
 			x := say(contract.ReasonLaunchFailure, nil, f.Reason)
 			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
