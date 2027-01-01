@@ -1019,7 +1019,7 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 		expired := row.ResultFiles.Expired
 		row.ResultFiles = waitResultFiles(files, expired, len(reply.Jobs) <= contract.WaitResultDetailsLimit)
 	}
-	if err == nil && (len(reply.diagnostics) > 0 || len(reply.timings) > 0) {
+	if err == nil && len(reply.diagnostics) > 0 {
 		err = q.db.Read(func(tx *store.Tx) error {
 			for i, ref := range reply.diagnostics {
 				action, err := retainedAction(tx, ref)
@@ -1028,15 +1028,20 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 				}
 				reply.Jobs[i].Next = action
 			}
+			return nil
+		})
+	}
+	if err == nil && len(reply.timings) > 0 {
+		// Timing is diagnostic. An unreadable attempt must not hide a job's result.
+		_ = q.db.Read(func(tx *store.Tx) error {
 			for i, timing := range reply.timings {
 				row := &reply.Jobs[i]
 				if err := tx.Attempts("job = ?", []any{row.ID}, func(a *store.Attempt) error {
 					timing.add(a)
 					return nil
-				}); err != nil {
-					return err
+				}); err == nil {
+					row.Timing = timing.result()
 				}
-				row.Timing = timing.result()
 			}
 			return nil
 		})
@@ -1122,6 +1127,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			timing.add(a)
 			s.Timing = timing.result()
 		default:
+			s.Timing = &timing.timing
 			if reply.timings == nil {
 				reply.timings = make(map[int]jobTiming)
 			}
