@@ -759,7 +759,10 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if err := os.Remove(filepath.Join(stage, "prepare.lock")); err != nil {
 		return "", receipt{}, nil, err
 	}
-	if current.JobID != "" && cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) == r.Fingerprint {
+	if current.JobID != "" {
+		if cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) != r.Fingerprint {
+			return "", receipt{}, nil, &ReceiptKeyConflict{JobID: current.JobID}
+		}
 		// Rebuilding identical upload bytes does not make this a newer request.
 		info, err := os.Stat(filepath.Join(dir, "receipt.json"))
 		if err != nil {

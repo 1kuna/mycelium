@@ -3275,6 +3275,12 @@ func TestPortableLockSelection(t *testing.T) {
 		if code != 0 || len(f.jobs) != 1 || f.jobs[f.keys["retry"]].Spec.Environment.LockFile != reqs {
 			t.Fatalf("retry: %d %s", code, first)
 		}
+		if out, code := run(reqs, "retry"); code != 65 || !strings.Contains(out, "submission_key_conflict") || !strings.Contains(out, strings.TrimSpace(first)) {
+			t.Fatalf("retry of acknowledged key with changed checkout: %d %s", code, out)
+		}
+		if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
+			t.Fatalf("restore original checkout: %v %s", err, out)
+		}
 		if again, code := run(reqs, "retry"); code != 0 || again != first || len(f.jobs) != 1 {
 			t.Fatalf("repeated retry: %d %s", code, again)
 		}
@@ -3589,6 +3595,53 @@ func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil || got.JobID != jobID || got.Status != contract.StateQueued ||
 		f.jobs[jobID].Spec.JobPriority != "urgent" || len(got.Spec.Files[SourceBundle].SHA256) != 64 {
 		t.Fatalf("receipt %s: %v", data, err)
+	}
+}
+
+func TestPortableSourceEditKeepsAcknowledgedReceipt(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	original, err := os.ReadFile("job.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "--id-only", "--lock", "none", "--key", "fixed-source", "--", "cat", "job.yaml"}
+	first, diagnostic, code := runCLI(t, url, "", args...)
+	if code != 0 || strings.TrimSpace(first) != jobID {
+		t.Fatalf("original exit %d: %s %s", code, first, diagnostic)
+	}
+	path := onlyReceipt(t)
+	for _, commit := range []bool{false, true} {
+		accepted, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("job.yaml", []byte("changed source\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			commitProject(t, ".")
+		}
+		requests := len(f.requests)
+		out, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 65 || out != "" || !strings.Contains(diagnostic, "submission_key_conflict") ||
+			!strings.Contains(diagnostic, "myce wait "+jobID) || slices.Contains(f.requests[requests:], "POST /api/jobs") {
+			t.Errorf("source changed (committed=%t): exit %d, %s %s, %d new requests", commit, code, out, diagnostic, len(f.requests)-requests)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, accepted) {
+			t.Errorf("source changed (committed=%t): acknowledged receipt was replaced (%v)", commit, err)
+		}
+		if commit {
+			if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
+				t.Fatalf("restore original commit: %v %s", err, out)
+			}
+		} else if err := os.WriteFile("job.yaml", original, 0644); err != nil {
+			t.Fatal(err)
+		}
+		out, diagnostic, code = runCLI(t, url, "", args...)
+		if code != 0 || out != first || len(f.jobs) != 1 {
+			t.Fatalf("original source restored: exit %d, %s %s, jobs %d", code, out, diagnostic, len(f.jobs))
+		}
 	}
 }
 
