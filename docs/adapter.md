@@ -150,7 +150,9 @@ Before starting an Xcode job, Mycelium gives its launchd services a writable
 home and lets any CoreSimulator service already running in that account exit.
 The next service instance gets that home. If setup outlasts the worker's
 start authorization, the queue can retry the job on another Mac.
-Simulator commands share a device set that starts empty. A named iOS Simulator
+For an unsigned build that still requests signing, pass
+`CODE_SIGNING_ALLOWED=NO` to `xcodebuild`. Simulator commands share a device
+set that starts empty. A named iOS Simulator
 destination creates the matching device if missing. For a custom name, run
 `xcrun simctl create` in the same job. Calls to `xcrun simctl` and
 `xcodebuild` share the set until the attempt ends. Use a single job for
@@ -161,6 +163,12 @@ selection. Xcode may still log a warning about its default set under
 `/var/empty` while using
 the job's set. Check the test result. This setup does not apply to Seatbelt
 jobs or extensions.
+
+If the build compiles Metal shaders indirectly, declare
+`needs.tools: [xcodebuild, metal]` in the entry. A direct `xcrun metal` command
+allows tool detection. Xcode 26 and later require the separately installed
+Metal Toolchain component. The worker's check uses its default Xcode. If the
+job selects another one with `DEVELOPER_DIR`, check that toolchain too.
 
 #### Report a qualification error
 
@@ -205,6 +213,15 @@ Without `--wait`, `myce run --entry NAME` prints a JSON receipt and returns.
 Use `myce wait JOB_ID --out DIR` to wait and fetch the files. Receipts live in
 `.mycelium/receipts/`; keep them private and ignored. Use a new `--key` for an
 intentional repeat.
+
+### Report tests on a pull request
+
+Use `--github-status SUITE` on attached runs, or declare `github_status: SUITE`
+on an entry in the checkout's `.mycelium/adapter.yaml`. Update clients that
+read the adapter before adding the field. Mycelium uses local `gh` to report
+completed results for clean snapshots of the exact head of an open PR from
+the same repository. Use a stable public suite name and keep these statuses
+advisory.
 
 ## Initialize an adapter
 

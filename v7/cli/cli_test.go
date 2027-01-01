@@ -1512,7 +1512,7 @@ func TestSubmissionNoticePrintsConfirmedMissingTools(t *testing.T) {
 		text := out.String()
 		want := "This job is waiting. No computer that could run it has: " + strings.Join(tc.tools, ", ") + ". It will start when one does.\n"
 		if !strings.HasPrefix(text, want) ||
-			strings.Contains(text, "submit.md#tools") != tc.wantLink {
+			strings.Contains(text, "environments.md#tools-for-a-command") != tc.wantLink {
 			t.Fatalf("submission notice for %v: %q", tc.tools, text)
 		}
 	}
