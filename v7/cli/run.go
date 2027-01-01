@@ -447,9 +447,11 @@ Options:`)
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
+	freshKey := ""
 	if *key != "" {
-		terminalSubmission(s.err, job, "a new --key")
+		freshKey = "a new --key"
 	}
+	submissionNotice(s.err, job, spec, freshKey)
 	if !*idOnly && !*summary {
 		printHostHold(s.err, job)
 	}
@@ -631,7 +633,7 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	terminalSubmission(s.err, job, "a new --key")
+	submissionNotice(s.err, job, sub.Spec, "a new --key")
 	r := entryRunReply{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
@@ -675,9 +677,13 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github)
 }
 
-// A submission acknowledgement can describe a job that already ended.
-func terminalSubmission(out io.Writer, job contract.Job, freshKey string) {
-	if job.State.Terminal() {
+func submissionNotice(out io.Writer, job contract.Job, submitted contract.Spec, freshKey string) {
+	if gpu := submitted.Needs.GPU; gpu != nil && len(gpu.Devices) == 1 && submitted.RequirementReasons["device"] == "" {
+		device := cmpOr(gpu.Devices[0], "DEVICE_ID")
+		fmt.Fprintf(out, "Ignored needs.gpu.devices. Mycelium chooses the GPU. If this job requires that device, remove the list and use advanced: {pin: {device: %q, reason: %q}}.\n",
+			device, "why this exact GPU is required")
+	}
+	if freshKey != "" && job.State.Terminal() {
 		when := ""
 		if job.FinishedAt != nil {
 			when = " from " + job.FinishedAt.Local().Format("Jan 2 3:04 PM MST")
