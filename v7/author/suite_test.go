@@ -392,11 +392,10 @@ func TestSubfolderInputMissingFromSnapshot(t *testing.T) {
 		t.Fatalf("expected advice for an input missing from the snapshot, got %v", err)
 	}
 	cmd.Files = []string{"data.txt"}
-	sub, release, err := Portable(t.Context(), cmd, contract.Overrides{})
+	sub, _, err := Portable(t.Context(), cmd, contract.Overrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
 	if sub.Spec.Files["sub/data.txt"].SizeBytes == 0 {
 		t.Fatal("explicit input was not sent")
 	}
