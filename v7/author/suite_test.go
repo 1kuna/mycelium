@@ -945,7 +945,7 @@ func TestNameFilesAfterShellCD(t *testing.T) {
 	if err := os.WriteFile(input, []byte("input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"(cd scripts; :); cat ../input.txt", "cd scripts | :; cat ../input.txt"} {
+	for _, text := range []string{"(cd scripts; :); cat ../input.txt", "cd scripts | :; cat ../input.txt", "cd scripts & cat ../input.txt"} {
 		command := [][]string{{"sh", "-c", text}}
 		n, err := nameFiles(t.Context(), dir, tree, command, nil, nil, nil, false, "", "", false)
 		if err != nil {
@@ -958,6 +958,8 @@ func TestNameFilesAfterShellCD(t *testing.T) {
 	for text, rest := range map[string]string{
 		"cd scripts && cat ../docs/index.md":                 "cat ../docs/index.md",
 		"echo a; cd scripts 2>/dev/null && ls ../docs":       "ls ../docs",
+		"{\n cd scripts\n cat ../docs/index.md\n}":           "cat ../docs/index.md\n}",
+		"if cd scripts; then cat ../docs/index.md; fi":       "cat ../docs/index.md; fi",
 		"cd scripts && true || exit 1; cat ../docs/index.md": "cat ../docs/index.md",
 	} {
 		if at := afterShellCD(text); at < 0 || !strings.HasSuffix(text[at:], rest) || strings.Contains(text[at:], "cd ") {

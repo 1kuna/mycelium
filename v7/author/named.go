@@ -456,22 +456,23 @@ func afterShellCD(script string) int {
 	if err != nil {
 		return -1
 	}
-	for _, stmt := range f.Stmts {
-		if stmt.Background {
-			continue
-		}
-		for {
-			chain, ok := stmt.Cmd.(*syntax.BinaryCmd)
-			if !ok || chain.Op != syntax.AndStmt && chain.Op != syntax.OrStmt {
-				break
+	end := -1
+	syntax.Walk(f, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Subshell, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.FuncDecl:
+			return false
+		case *syntax.BinaryCmd:
+			return x.Op != syntax.Pipe && x.Op != syntax.PipeAll
+		case *syntax.Stmt:
+			call, ok := x.Cmd.(*syntax.CallExpr)
+			if end < 0 && !x.Background && ok && len(call.Args) > 1 && call.Args[0].Lit() == "cd" {
+				end = int(x.End().Offset())
 			}
-			stmt = chain.X
+			return !x.Background
 		}
-		if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 1 && call.Args[0].Lit() == "cd" {
-			return int(stmt.End().Offset())
-		}
-	}
-	return -1
+		return true
+	})
+	return end
 }
 
 var outputFlag = regexp.MustCompile(`^(o|out|output)([-_]?[a-z-_]*)?=?$`)
