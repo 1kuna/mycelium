@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
@@ -117,7 +118,7 @@ func asksGit(ctx context.Context, root, tree string) bool {
 
 // toolLock is the project's own declaration of its tools: pixi.lock in the
 // root, or else the only one below the directory of the script that runs.
-func toolLock(files, command []string, allowUnscoped bool) string {
+func toolLock(files, command []string) string {
 	if slices.Contains(files, "pixi.lock") {
 		return "pixi.lock"
 	}
@@ -127,9 +128,6 @@ func toolLock(files, command []string, allowUnscoped bool) string {
 			dir = path.Dir(name) + "/"
 			break
 		}
-	}
-	if dir == "" && !allowUnscoped {
-		return ""
 	}
 	var locks []string
 	for _, name := range files {
@@ -502,7 +500,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		return s, nil
 	}
 	if s.lock == "" {
-		if s.lock = toolLock(files, command, preserveScope || system != ""); s.lock == "" {
+		if s.lock = toolLock(files, command); s.lock == "" {
 			if slices.ContainsFunc(declared, func(tool string) bool { return packages[tool] != "" }) {
 				withDeclared := maps.Clone(tools)
 				for _, tool := range declared {
@@ -542,7 +540,11 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		if err != nil {
 			return s, err
 		}
-		s.targets = lockTargets(manifest)
+		if preserveScope {
+			s.targets = lockTargets(manifest)
+		} else {
+			s.targets = env.PixiManifestTargets(manifest)
+		}
 		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
 			s.addLaunchers(ctx, root, contract.Environment{Backend: "pixi", LockFile: lockFile}, tools, dirs, on)
 		}

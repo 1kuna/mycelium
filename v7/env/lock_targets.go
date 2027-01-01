@@ -30,7 +30,7 @@ func FrozenLockTargets(s contract.Spec) []contract.ExecutionTarget {
 	case slices.Contains(files, "uv.lock"):
 		return uvLockTargets(e.Files["uv.lock"])
 	case e.Backend == "pixi":
-		return pixiManifestTargets(e.Files["pixi.toml"])
+		return PixiManifestTargets(e.Files["pixi.toml"])
 	}
 	return nil
 }
@@ -57,9 +57,10 @@ func previewVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant
 	return variants, err
 }
 
+// PixiManifestTargets reads a workspace's platform coverage from its manifest.
 // A Pixi lock may omit platforms with no dependencies. Read the workspace's
 // explicit platform list, including the native platform of a named entry.
-func pixiManifestTargets(data []byte) []contract.ExecutionTarget {
+func PixiManifestTargets(data []byte) []contract.ExecutionTarget {
 	type workspace struct{ Platforms []any }
 	var manifest struct{ Workspace, Project *workspace }
 	if toml.Unmarshal(data, &manifest) != nil || (manifest.Workspace == nil) == (manifest.Project == nil) {

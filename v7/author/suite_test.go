@@ -710,47 +710,25 @@ func TestSuiteTools(t *testing.T) {
 	}
 }
 
-func TestPortableCommandScopesNestedPixiLock(t *testing.T) {
+func TestPortableNamedPixiTargets(t *testing.T) {
 	root, _ := checkout(t, map[string]string{
-		"ci/pixi.toml": "[workspace]\nplatforms = ['linux-64']\n",
-		"ci/pixi.lock": "version: 6\n",
-		"ci/test.sh":   "echo ok\n",
-		"test.sh":      "echo ok\n",
+		"pixi.toml": "[workspace]\nplatforms = ['linux-64', {name = 'mac', platform = 'osx-arm64', macos = '13.3'}]\n",
+		"pixi.lock": "version: 7\nplatforms: [{name: mac, subdir: osx-arm64}]\n",
 	})
 	t.Chdir(root)
-	for _, tc := range []struct {
-		name, script, lock, system string
-		wantLock                   string
-	}{
-		{name: "root script", script: "./test.sh"},
-		{name: "bare command"},
-		{name: "scoped script", script: "ci/test.sh", wantLock: "ci/pixi.lock"},
-		{name: "explicit lock", lock: "ci/pixi.lock", wantLock: "ci/pixi.lock"},
-		{name: "explicit system", system: "linux", wantLock: "ci/pixi.lock"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			command := []string{"sh", "-c", "true"}
-			if tc.script != "" {
-				command = []string{"sh", tc.script}
-			}
-			sub, _, err := Portable(t.Context(), PortableOptions{
-				Command: command, Lock: tc.lock, OS: tc.system, Project: "p", Resolve: true,
-			}, contract.Overrides{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			spec := sub.Spec
-			if spec.Environment.LockFile != tc.wantLock {
-				t.Fatalf("lock = %q, want %q", spec.Environment.LockFile, tc.wantLock)
-			}
-			if tc.wantLock == "" && len(spec.Targets) != 0 {
-				t.Fatalf("unscoped lock constrained targets: %+v", spec.Targets)
-			}
-			if tc.wantLock != "" && (!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}) ||
-				tc.system == "" && !spec.HasPlacementReason("targets")) {
-				t.Fatalf("scoped lock targets: %+v, reasons: %v", spec.Targets, spec.RequirementReasons)
-			}
-		})
+	sub, _, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"sh", "-c", "true"}, Project: "p", Resolve: true,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
+	if !slices.Equal(sub.Spec.Targets, want) || !sub.Spec.HasPlacementReason("targets") {
+		t.Fatalf("targets: %+v, reasons: %v", sub.Spec.Targets, sub.Spec.RequirementReasons)
+	}
+	production, err := suiteEnvironment(t.Context(), root, "HEAD", []string{"sh", "-c", "true"}, nil, "", "pixi.lock", "", true)
+	if err != nil || len(production.targets) != 0 {
+		t.Fatalf("protected target discovery changed: %+v, %v", production.targets, err)
 	}
 }
 

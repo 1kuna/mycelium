@@ -66,10 +66,8 @@ finished command with the same files returns its saved result. Add a new
   uses the worker's own tools, for a command that needs none of the project's
   packages. Without `--lock`, tools like `uv run` can create a lockfile and send
   it back as a new file.
-- <a name="tools"></a>**Tools.** A `pixi.lock` in the root, or the only one under the script's folder,
-  supplies its tools. For ordinary commands without a script path, Mycelium
-  skips unrelated nested locks. Use `--lock path/to/pixi.lock` to select one.
-  Otherwise Mycelium supplies the tools the command names,
+- <a name="tools"></a>**Tools.** A `pixi.lock` in the root, or the only one in the script's folder,
+  supplies its tools. Otherwise Mycelium supplies the tools the command names,
   itself or in the shell scripts it runs, such as ffmpeg, Node, Go or uv.
   Ask Mycelium to supply tools an unlocked portable command doesn't show with
   `--needs '{tools: [rg, zstd]}'`. A second `--needs` replaces the first.
