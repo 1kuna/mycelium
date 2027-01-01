@@ -180,6 +180,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				StagingSeconds:     res.Staging.Seconds(),
 				PreparationSeconds: (res.Setup - res.Staging).Seconds(),
 				StagedBytes:        res.StagedBytes,
+				Phases:             res.SetupPhases,
 			}
 		}
 		if len(a.Devices) == 1 && !a.Whole && res.DeviceOverlap != nil &&
@@ -365,7 +366,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedCache, Reason: cause.Reason, Worker: w.workerOf(a)})
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
-			// Nothing to wait for but the next reading: see RAMFloor.
+			// RAMFloor fences the refused reading. Pause the production window
+			// in this transaction, even if a tick or restart beats the next plan.
+			if j.Spec.Class == "production" && j.Starts == 0 && j.CancelledAt == nil &&
+				j.Spec.StartBy == nil && j.StartBy != nil && j.StartWait == nil && !w.now.After(*j.StartBy) {
+				j.StartWait = tptr(w.now)
+			}
 		} else if headroom {
 			var read *contract.Refusal
 			if refusal != nil {
@@ -797,6 +803,7 @@ func retainedJobFiles(j *store.Job, inputs contract.FileManifest) []contract.Fil
 // finish moves a job to a terminal state and keeps its files for retention.
 func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
 	j.Opening = nil
+	j.LostOverRAM = false
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
 	inputs := j.OwnInputs

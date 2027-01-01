@@ -10,11 +10,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 )
@@ -143,6 +145,57 @@ func TestReusedBytesSurviveASweepBeforeTheyAreNamed(t *testing.T) {
 	}
 	if ok, _ := n.Blobs.Stat(ctx, ref); !ok {
 		t.Fatal("the sweep removed reused bytes")
+	}
+}
+
+func TestMixedBatchReuseSurvivesSweepAndQueueRestart(t *testing.T) {
+	ctx := t.Context()
+	clock := contract.NewFakeClock(time.Now())
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Retention: 72 * time.Hour}
+	put := func(n *QueueNode, data string) contract.FileRef {
+		t.Helper()
+		sum := sha256.Sum256([]byte(data))
+		ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
+		if err := n.Blobs.Put(ctx, strings.NewReader(data), ref); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	run := func() contract.FileManifest {
+		n, err := NewQueue(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer n.Close()
+		server := httptest.NewServer(n.HandlerWith(api.Options{Token: "fixture"}))
+		defer server.Close()
+		c, err := client.New(client.Config{Queue: server.URL, Token: "fixture", HTTP: server.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, second := put(n, "first reused"), put(n, "second reused")
+		const body = "a new input"
+		sum := sha256.Sum256([]byte(body))
+		fresh := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body))}
+		clock.Advance(73 * time.Hour)
+		if got, err := c.ReuseFiles(ctx, []contract.FileRef{first, fresh, second}); err != nil || !slices.Equal(got, []contract.FileRef{first, second}) {
+			t.Fatalf("mixed reuse returned %v, %v", got, err)
+		}
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, cfg.Retention, clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		put(n, body)
+		return contract.FileManifest{"one": first, "two": second, "new": fresh}
+	}
+	manifest := run()
+	n, err := NewQueue(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	s := contract.Spec{Name: "t", Project: "p", Run: contract.RunSpec{Command: []string{"cat", "one", "two", "new"}}, Files: manifest}
+	if _, err := n.Queue.Submit(ctx, contract.SubmitRequest{Spec: s}); err != nil {
+		t.Fatalf("submit after reuse, sweep and restart: %v", err)
 	}
 }
 

@@ -64,9 +64,44 @@ type CPUUse struct {
 // WorkerSetup splits the worker's local interval from grant receipt to
 // recording process custody. It excludes queue delivery and sidecar readiness.
 type WorkerSetup struct {
-	StagingSeconds     float64 `json:"staging_seconds"`
-	PreparationSeconds float64 `json:"preparation_seconds"`
-	StagedBytes        uint64  `json:"staged_bytes"`
+	StagingSeconds     float64     `json:"staging_seconds"`
+	PreparationSeconds float64     `json:"preparation_seconds"`
+	StagedBytes        uint64      `json:"staged_bytes"`
+	Phases             SetupPhases `json:"phases,omitzero"`
+}
+
+// SetupPhases describes work inside Staging and PreparationSeconds.
+// The stage totals also include work outside these measurements.
+type SetupPhases struct {
+	Environment  EnvironmentSetup `json:"environment,omitzero"`
+	SlowestInput InputSetup       `json:"slowest_input,omitzero"`
+}
+
+type EnvironmentSetup struct {
+	Wait     time.Duration `json:"wait_ns,omitempty"`
+	Install  time.Duration `json:"install_ns,omitempty"`
+	Activate time.Duration `json:"activation_ns,omitempty"`
+	Publish  time.Duration `json:"publish_ns,omitempty"`
+}
+
+// InputSetup contains timings for one cache operation. A tree's fetch can
+// include assembling and verifying its files. Size is omitted when unknown.
+type InputSetup struct {
+	Bytes uint64        `json:"bytes,omitempty"`
+	Wait  time.Duration `json:"wait_ns,omitempty"`
+	Fetch time.Duration `json:"fetch_verify_ns,omitempty"`
+	Total time.Duration `json:"total_ns"`
+	Tree  bool          `json:"tree,omitempty"`
+}
+
+// ResultTiming splits command execution from result handling. Queue finishing
+// ends at the timestamp of the decision accepting the result, before its
+// commit and HTTP reply.
+type ResultTiming struct {
+	CommandSeconds      *float64 `json:"command_seconds,omitempty"`
+	UploadSeconds       float64  `json:"upload_seconds"`
+	WorkerFinishSeconds float64  `json:"worker_finish_seconds"`
+	QueueFinishSeconds  float64  `json:"queue_finish_seconds"`
 }
 
 // Job is the reply of GET /api/jobs/{id} and of a submit. Its wire schema
@@ -95,11 +130,12 @@ type Job struct {
 	WaitingSince time.Time `json:"waiting_since"`
 	Front        int       `json:"front"`
 
-	Attempt               int `json:"attempt"`
-	Starts                int `json:"starts"`
-	Losses                int `json:"losses"`
-	InfrastructureRetries int `json:"infrastructure_retries"`
-	PreemptionCount       int `json:"preemption_count"`
+	Attempt               int        `json:"attempt"`
+	Starts                int        `json:"starts"`
+	Losses                int        `json:"losses"`
+	InfrastructureRetries int        `json:"infrastructure_retries"`
+	PreemptionCount       int        `json:"preemption_count"`
+	Timing                *JobTiming `json:"job_timing,omitempty"`
 
 	Machine          string           `json:"machine,omitempty"`
 	Session          string           `json:"session,omitempty"`
@@ -126,6 +162,7 @@ type Job struct {
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
 	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
+	ResultTiming    *ResultTiming    `json:"result_timing,omitempty"`
 	CPU             *CPUUse          `json:"cpu,omitempty"` // the latest attempt's, once its command has ended
 	Disk            *DiskUse         `json:"disk,omitempty"`
 	Beside          *Load            `json:"beside,omitempty"`
@@ -273,14 +310,15 @@ type Hold struct {
 	Code     string     `json:"code"`
 	Deadline *time.Time `json:"deadline"`
 	// Existing clients also read code and deadline as kind and by.
-	Kind   string     `json:"kind"`
-	Owner  Owner      `json:"owner"`
-	Reason string     `json:"reason"`
-	Clears string     `json:"clears"`
-	By     *time.Time `json:"by,omitempty"`
-	Next   string     `json:"next"`
-	Detail string     `json:"detail"`
-	Scope  string     `json:"scope,omitempty"` // machine the reason is scoped to; "" = every machine
+	Kind      string     `json:"kind"`
+	Owner     Owner      `json:"owner"`
+	Reason    string     `json:"reason"`
+	Clears    string     `json:"clears"`
+	By        *time.Time `json:"by,omitempty"`
+	Next      string     `json:"next"`
+	ResumeJob string     `json:"resume_job,omitempty"`
+	Detail    string     `json:"detail"`
+	Scope     string     `json:"scope,omitempty"` // machine the reason is scoped to; "" = every machine
 }
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.
@@ -552,10 +590,20 @@ type WaitState struct {
 	Revision        uint64      `json:"revision"`
 	Spec            *WaitSpec   `json:"spec,omitempty"`
 	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	Timing          *JobTiming  `json:"job_timing,omitempty"`
 	Stall           *Stall      `json:"stall,omitempty"`
 
 	CheckpointWarning string           `json:"checkpoint_warning,omitempty"`
 	ResultFiles       *WaitResultFiles `json:"result_files,omitempty"`
+}
+
+// JobTiming is measured at the queue. Elapsed time starts at submission.
+type JobTiming struct {
+	ElapsedSeconds     float64  `json:"elapsed_seconds"`
+	CommandStarts      int      `json:"command_starts"`
+	LastRunSeconds     *float64 `json:"last_run_seconds,omitempty"`
+	InterruptedSeconds *float64 `json:"interrupted_seconds,omitempty"` // after the last accepted save in each interrupted run
+	Preemptions        int      `json:"preemptions"`                   // started commands stopped to make room for higher rank
 }
 
 // WaitResultFiles summarizes accepted outputs without transferring any files.
@@ -724,6 +772,8 @@ type CompactMachine struct {
 	Detail                string `json:"detail,omitempty"`
 	DarwinPlainJobFailure string `json:"darwin_plain_job_failure,omitempty"`
 	WheelImageViewFailure string `json:"wheel_image_view_failure,omitempty"`
+	IsolatedPythonBuilds  string `json:"isolated_python_builds,omitempty"`
+	NPMCacheProtection    string `json:"npm_cache_protection,omitempty"`
 }
 
 type CompactLocal struct {

@@ -103,11 +103,12 @@ observed by the planner.
 | --- | --- | --- |
 | `starting` | mycelium | Placed; the launch is in flight. Wait. |
 | `preparing` | mycelium | Staging inputs, building the environment or running its check. The detail says whether the environment is being built, is next to be built, or what its build waits for. Wait. |
-| `waiting_for_room` | mycelium | First in line for RAM, card memory or cores; the room is fenced for it. |
-| `behind_higher` | mycelium | A higher-ranked job needs the same room first. `hold.detail` names it. |
+| `waiting_for_room` | mycelium | The detail gives the current limit. A reservation shows a start estimate when expected departures of running jobs explain the opening. Waiting jobs may see who holds the next reservation there. |
+| `behind_higher` | mycelium | A reservation or production hold keeps this job waiting. A named reservation is for the selected machine. Its holder's opening gives no start time for the waiting job. |
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
+| `queue_delayed` | mycelium | The queue was late and is waiting for a fresh worker check-in before placing the job. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. A job with a saved place keeps its turn during a memory or disk refresh and can still start elsewhere. |
 | `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
 | `disk_headroom` | operator | A worker could not allocate disk space, or the job needs more than it can free now; the detail gives both sizes. The job starts when a fresh reading shows room. |
@@ -145,9 +146,8 @@ under `release_pending`.
 
 ## Why an attempt ended
 
-Use `myce status JOB_ID --history` to trace repeated grants. A grant
-withdrawn before delivery spent no execution retry. Read its reason before
-attributing time to setup or the command.
+Use `myce status JOB_ID --history` to trace repeated grants. Withdrawn grants
+spend no execution retry.
 
 `execution_cause` names the operation, class and `code`; `reason` says
 what happened. “No command start recorded” means the queue saw no
@@ -245,7 +245,8 @@ the loss in its history. A command failure still ends the job.
 
 ## Job reply fields
 
-`myce status --json JOB` describes the current attempt:
+`myce status --json JOB` gives complete `job_timing` when history is available.
+Wait replies limit history reads. Attempt fields describe the last grant.
 
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
@@ -260,6 +261,15 @@ the loss in its history. A command failure still ends the job.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker
   records process custody. Queue delivery and later sidecar startup fall
   outside both intervals. Missing timing means unknown.
+  For slow setup, status also shows the foreground build's cache wait,
+  download/install, activation and publishing, and the slowest input's
+  cache wait and fetch/verification. The JSON `worker_setup.phases` field
+  carries these optional measurements in nanoseconds even for fast jobs.
+- `result_timing` separates command time, output collection and upload, and
+  the remaining finish time on the worker and queue. The command interval
+  requires observed start and exit times for the main process. Queue
+  finishing covers processing the accepted completion request through the
+  result decision's timestamp, before the commit and reply.
 - For a run slower than usual, compare `disk` (what the job itself moved and,
   on Linux, its `stall_seconds`) with `beside` (busy cores and disk traffic
   from everything else on the machine during the run), and see in `cpu` how

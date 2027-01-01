@@ -116,7 +116,6 @@ func (c *Cache) buildGoCache(ctx context.Context, dir string, req contract.EnvRe
 		defer req.BuildRunning(false)
 	}
 	reading, err := c.runStep(ctx, spec, filepath.Join(dir, stepFile))
-	m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 	m.CPUSeconds += reading.CPUSeconds
 	if err != nil {
 		return false

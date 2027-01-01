@@ -46,8 +46,8 @@ type ImageShare interface {
 	ImageRecords
 	// Machine names this machine in the wants it records.
 	Machine() string
-	// Adopt keeps a copy of an archive about to be uploaded in this
-	// machine's file cache, so peers can fetch it from here.
+	// Adopt keeps a completed, worker-owned archive in this machine's
+	// file cache. The caller never writes to the archive again.
 	Adopt(ctx context.Context, f *os.File)
 }
 
@@ -312,6 +312,8 @@ func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io
 }
 
 func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, published contract.EnvironmentImage, logs io.Writer) (_ marker, err error) {
+	foregroundBuildPhase(req, "install")
+	defer foregroundBuildPhase(req, "")
 	r := req.Recipe
 	var m marker
 	if err := json.Unmarshal(published.Marker, &m); err != nil {
@@ -359,6 +361,7 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if err := checkWheelRecords(ctx, image, m); err != nil {
 		return marker{}, err
 	}
+	foregroundBuildPhase(req, "publish")
 	m.Bytes = treeBytes(image)
 	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, err

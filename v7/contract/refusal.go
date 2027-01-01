@@ -19,8 +19,8 @@ type Refusal struct {
 	Kind    string `json:"kind"`
 	Reason  string `json:"reason,omitempty"`
 
-	// At is when: by the queue's clock for a launch, and by the worker's
-	// reading of the room for disk and RAM.
+	// At uses the queue's clock for launch retries and the worker's room
+	// reading time for allocation refusals.
 	At    time.Time     `json:"at"`
 	Times int           `json:"times,omitempty"` // in a row
 	After time.Duration `json:"after,omitempty"` // how long to stay away, unless what it lacked shows sooner

@@ -90,9 +90,10 @@ func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
 	}{
 		{`"class":"unknown"`, "class"},
 		{`"class":"batch","priority":"production"`, "class"},
-		{`"priority":"urgent"`, "priority"},
+		{`"priority":"unknown"`, "priority"},
 		{`"job_priority":"unknown"`, "job_priority"},
 		{`"job_priority":"low"`, "job_priority"},
+		{`"priority":"low"`, "job_priority"},
 		{`"job_priority":"low","advanced":{"preemptible":true}`, ""},
 		{`"run":{"command":["work"]},"wall_time":"0s"`, "wall_time"},
 		{`"run":{"command":["work"]},"submission_key":"bad/key"`, "submission_key"},
@@ -196,13 +197,15 @@ func TestResolveUsesTheSubmittedPriorityForCPUWaits(t *testing.T) {
 	for _, tc := range []struct {
 		name, class, priority string
 		free                  float64
-		wait                  bool
+		wait, alias           bool
 	}{
 		{name: "omitted", free: 2},
 		{name: "normal", priority: "normal", free: 2},
 		{name: "low", priority: "low", free: 2, wait: true},
+		{name: "low alias", priority: "low", free: 2, wait: true, alias: true},
 		{name: "ordinary with no free cores", wait: true},
 		{name: "urgent with no free cores", priority: "urgent"},
+		{name: "urgent alias with no free cores", priority: "urgent", alias: true},
 		{name: "production with no free cores", class: "production"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,6 +214,9 @@ func TestResolveUsesTheSubmittedPriorityForCPUWaits(t *testing.T) {
 			m.Sample.Attempts[0].Cores = m.Running[0].Cores
 			spec := contract.Spec{Class: tc.class, JobPriority: tc.priority, Preemptible: tc.priority == "low",
 				Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, CPUCores: 4, HostMemoryGB: 1}}
+			if tc.alias {
+				spec.Priority, spec.JobPriority = spec.JobPriority, ""
+			}
 			body, err := json.Marshal(resolveRequest{Spec: spec})
 			if err != nil {
 				t.Fatal(err)
@@ -401,6 +407,42 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 	check(false, "tar missing from", "No available worker has tar.")
 	inv.Lanes[0].Tools = []string{"tar", "zip"}
 	check(true, "eligible")
+}
+
+func TestJobPortabilityReportsConfirmedMissingTools(t *testing.T) {
+	v := fleet()
+	s := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "true"}},
+		Needs: contract.ResourceNeeds{Tools: []string{"zip"}}}
+	v.Machines[0].Inventory.ToolsAsked = []string{"zip"}
+	missing := func() []string {
+		r := JobPortability(contract.Job{Spec: s}, nil, nil, v)
+		if r != nil {
+			return r.MissingTools
+		}
+		return nil
+	}
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("an unchecked worker may have zip: %v", got)
+	}
+	v.Machines[1].Inventory.ToolsAsked = []string{"zip"}
+	if got := missing(); !slices.Equal(got, []string{"zip"}) {
+		t.Fatalf("both workers confirmed the tool is missing: %v", got)
+	}
+	inv := &v.Machines[0].Inventory
+	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, ToolsAsked: []string{"zip"}, ToolProbeFailed: true}}
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("a failed recheck is not a confirmed miss: %v", got)
+	}
+	inv.Lanes = nil
+	s.Needs.Tools = append(s.Needs.Tools, "uv")
+	inv.ToolsAsked = []string{"zip", "uv"}
+	if got := missing(); !slices.Equal(got, []string{"uv", "zip"}) {
+		t.Fatalf("report all confirmed missing tools, including on the same worker: %v", got)
+	}
+	s.Class = "production"
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("production submission changed: %v", got)
+	}
 }
 
 func TestResolveToolHintsStayEligible(t *testing.T) {
@@ -1025,6 +1067,131 @@ func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	if len(r.Resolved) != 1 || !strings.HasPrefix(r.Resolved[0], v.Machines[0].ID+" ") ||
 		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer does not cover") {
 		t.Fatalf("resolve disagreed with the lock platform: %+v", r)
+	}
+}
+
+func TestResolveUsesUVLockCoverage(t *testing.T) {
+	const marker = `"platform_machine == 'arm64' and sys_platform == 'darwin'"`
+	for _, tc := range []struct {
+		name, lockHeader, class, workerData string
+		lockFile, backend                   string
+		pinned, linuxOnly, unmanaged        bool
+		want                                int
+	}{
+		{name: "uv.lock with default backend", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "uv.lock with explicit backend", backend: "uv", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "pyproject.toml with default backend", lockFile: "pyproject.toml", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "pyproject.toml with explicit backend", lockFile: "pyproject.toml", backend: "uv", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "existing explicit Mac", lockHeader: "supported-markers = [" + marker + "]", pinned: true, want: 1},
+		{name: "no Mac attached", lockHeader: "supported-markers = [" + marker + "]", linuxOnly: true},
+		{name: "resolution markers alone", lockHeader: "resolution-markers = [" + marker + "]", want: 2},
+		{name: "unrecognized marker", lockHeader: "supported-markers = [" + marker + `, "python_version >= '3.12'"]`, want: 2},
+		{name: "empty marker list", lockHeader: "supported-markers = []", want: 2},
+		{name: "no managed environment", lockHeader: "supported-markers = [" + marker + "]", unmanaged: true, want: 2},
+		{name: "production", lockHeader: "supported-markers = [" + marker + "]", class: "production", want: 2},
+		{name: "deadline", lockHeader: "supported-markers = [" + marker + "]", class: "deadline", want: 2},
+		{name: "interactive", lockHeader: "supported-markers = [" + marker + "]", class: "interactive", want: 2},
+		{name: "ephemeral", lockHeader: "supported-markers = [" + marker + "]", workerData: contract.WorkerDataEphemeral, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := fleet()
+			if tc.linuxOnly {
+				view.Machines = view.Machines[:1]
+			}
+			lock := tc.lockFile
+			if lock == "" {
+				lock = "uv.lock"
+			}
+			spec := contract.Spec{Class: tc.class, WorkerData: tc.workerData, Environment: contract.Environment{
+				Backend: tc.backend, LockFile: "env/app/" + lock, Python: "3.12",
+				Files: map[string][]byte{
+					"uv.lock":        []byte("version = 1\n" + tc.lockHeader + "\n[[package]]\nname = \"app\"\n"),
+					"pyproject.toml": []byte("[project]\nname = \"app\"\nversion = \"1.0.0\"\n"),
+				},
+			}}
+			if tc.pinned {
+				spec.Targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}
+			}
+			if tc.unmanaged {
+				spec.Environment.LockFile = ""
+			}
+			body, err := json.Marshal(resolveRequest{Spec: spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := Resolve(t.Context(), body, view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := out.(ResolveReport)
+			if len(report.Resolved) != tc.want {
+				t.Fatalf("want %d eligible routes, got %+v", tc.want, report)
+			}
+			if tc.want == 1 && !strings.Contains(report.Resolved[0], " darwin/arm64/cpu") {
+				t.Fatalf("resolved the wrong route: %v", report.Resolved)
+			}
+			if tc.linuxOnly && (report.Hold == nil || len(report.Targets) != 1 ||
+				!strings.Contains(report.Targets[0].Reason, "frozen uv lock does not cover linux/amd64; add the platform to tool.uv.environments in pyproject.toml and run uv lock")) {
+				t.Fatalf("missing reason for no eligible worker: %+v", report)
+			}
+			if tc.linuxOnly {
+				variants, err := previewVariants(spec, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				job := contract.JobView{ID: "job", Project: "p", Class: "experiment", State: contract.StateQueued,
+					Ready: true, Queued: view.At.Add(-time.Hour), Work: "job", Variants: variants}
+				plan := planner.New().Plan(contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{job}})
+				reason := plan.Reasons[job.ID]
+				if len(plan.Starts) != 0 || reason.Code != contract.ReasonCantRunAnywhere ||
+					!strings.Contains(reason.Detail, "frozen uv lock does not cover linux/amd64; add the platform to tool.uv.environments in pyproject.toml and run uv lock") {
+					t.Fatalf("unexpected queued placement: starts=%v, reason=%+v", plan.Starts, reason)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveUsesPixiManifestCoverage(t *testing.T) {
+	const lock = "version: 7\nplatforms: [{name: native, subdir: osx-arm64}]\n" +
+		"environments: {default: {packages: {native: []}}}\npackages: []"
+	for _, tc := range []struct {
+		manifest string
+		want     int
+	}{
+		{manifest: "[workspace]\nplatforms = ['osx-arm64']", want: 1},
+		{manifest: "[project]\nplatforms = ['osx-arm64']", want: 1},
+		{manifest: "[workspace]\nplatforms = [{name = 'mac-ci', platform = 'osx-arm64', macos = '13.3'}]", want: 1},
+		{manifest: "[workspace]\nplatforms = [{name = 'mac-ci'}]", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64', 'linux-64']", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64', 'unknown']", want: 2},
+		{manifest: "[workspace]", want: 2},
+		{manifest: "[workspace", want: 2},
+	} {
+		spec := contract.Spec{Environment: contract.Environment{Backend: "pixi", LockFile: "env/app/pixi.lock",
+			Files: map[string][]byte{
+				"pixi.lock": []byte(lock),
+				"pixi.toml": []byte(tc.manifest),
+			},
+		}}
+		body, err := json.Marshal(resolveRequest{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Resolve(t.Context(), body, fleet())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := out.(ResolveReport)
+		if len(report.Resolved) != tc.want || tc.want == 1 && !strings.Contains(report.Resolved[0], " darwin/arm64/cpu") {
+			t.Fatalf("coverage for %q: got %v, want %d eligible routes", tc.manifest, report.Resolved, tc.want)
+		}
+		if tc.want == 1 && !slices.ContainsFunc(report.Targets, func(route ResolveTarget) bool {
+			return !route.Eligible && strings.Contains(route.Reason,
+				"frozen Pixi workspace does not cover linux/amd64; add the platform to pixi.toml and run pixi lock")
+		}) {
+			t.Fatalf("missing Pixi platform repair: %+v", report.Targets)
+		}
 	}
 }
 

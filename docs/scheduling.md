@@ -12,7 +12,7 @@ The queue ranks jobs by class band, job priority and recent
 fair share. Within a project, ready downstream stages precede new roots,
 then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
-`myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
+`myce spec check --resolve` show where ([portability](#live-portability-advice)).
 
 ### GPU variants
 
@@ -20,7 +20,39 @@ Declare and test a variant for each GPU platform the job supports. Mycelium
 chooses among those variants based on available machines, their environments,
 and placement estimates. Use [exact-reference outputs](jobs.md)
 or [extension qualification and parity](services.md) to check a platform.
-An unchanged CUDA PyTorch script can [opt in to translation on Metal](../skills/mycelium/references/portability.md#run-a-cuda-pytorch-script-on-a-mac).
+
+For a command that supports several backends, list them in
+`needs.platform` and read `MYCE_DEVICE` in the program. For PyTorch,
+`torch.device(os.environ.get("MYCE_DEVICE", "cpu"))` also works locally.
+Include CPU only if the workload can use it. The [run-anywhere example](examples/run-anywhere)
+uses one locked entry across accelerators.
+
+#### Run a CUDA PyTorch script on a Mac
+
+Opt in to CUDA-to-Metal translation for a single plain command with a lock
+that supplies PyTorch for Apple silicon:
+
+```yaml
+needs: {platform: metal, translate: cuda}
+environment: {lock_file: requirements.txt, python: "3.12"}
+run: {command: [python, evaluate.py]}
+```
+
+Use public or synthetic inputs. Production jobs, private or customer data
+and projects with data residency rules cannot use this route. Use `metal`
+in platform selectors.
+
+Before relying on translation, compare against a known-good native CUDA
+result from the same input. For an exact result:
+
+```sh
+myce run --needs '{platform: metal, translate: cuda}' --lock requirements.txt \
+  --qualify --reference answer.json=../known-good.json --summary -- python evaluate.py
+```
+
+For numerical outputs, run the translated command and use the project's
+comparison with tolerances measured on representative inputs. Repeat the
+comparison after changing the program, model, input lock or backend.
 
 #### Historical GPU translation
 
@@ -57,7 +89,13 @@ For a hard host RAM cap, set `memory_limit_gb`. The worker rechecks physical
 free memory at launch. Under memory pressure, the worker can stop lower-priority
 work through the normal save path to free RAM. CPU is
 admitted the same way: comparable runs are charged their measured average
-cores. Status shows each job's charge, limit and basis
+cores. After `memory_over_expected`, the same job can requeue with a larger
+reservation. If it fails with `memory_exceeds_fleet`, shrink its working set.
+For recurring kernel kills or pressure stops, check the attempt's peak and
+granted envelope and reduce the batch size or let it use a machine with more
+RAM. If measurement confirms a higher minimum, declare it on the next
+submission. A device-side allocation failure is reported by the application.
+Status shows each job's charge, limit and basis
 ([status](status.md)). The [memory model](v7/memory-model.md) has the full rules.
 
 ## Job priority and owner policy
@@ -73,7 +111,7 @@ Three names look alike:
 |---|---|---|---|
 | Job file, project entry, submitted spec | `class` | `production`, `interactive`, `deadline`, `experiment` and [others](jobs.md) | What kind of work it is, which sets the band |
 | Job file, project entry, submitted spec | `job_priority` | `urgent`, `normal`, `low` | The order inside the band. `--priority`, `myce priority` and the priority endpoint below set this one |
-| Job file, submitted spec | `priority` | `production`, `deadline`, `experiment` | The old name for `class`. It never sets urgency. Write `class` instead |
+| Job file, project entry, submitted spec | `priority` | `urgent`, `normal`, `low`, or the legacy class names `production`, `deadline`, `experiment` | The value determines whether it sets the scheduling level or class. Use `job_priority` or `class` for clarity |
 
 Change a live job and its pieces with
 `myce priority JOB_ID --project PROJECT --priority urgent`. A running one gets
@@ -185,6 +223,11 @@ existing file API permissions still apply.
 Production reclaims just the cards, memory and cores it needs and waits for
 exact release. Other work keeps using the rest of the host.
 
+For a preemption, look at the `stopping` event in
+`myce status JOB_ID --history`. A checkpoint request only records that
+the stop asked for a save. Check the accepted generation before counting
+that progress.
+
 ### Production approval by kind of machine
 
 A project approves, per work identity, the kinds of machine whose outputs
@@ -275,3 +318,18 @@ and parity, and what each blocked target needs. Check an entry with the same
 project and class as the intended submission. These commands only read
 queue state. A lock covers dependencies, not your program's correctness on a new target; the first
 real run there is the proof.
+
+```sh
+myce portability --all --summary
+myce portability --all --json
+myce run --resolve --entry report --input data=orders.csv -- --month 5
+```
+
+Preview with the intended input paths, arguments, platform and scheduling
+options. For a different file pass `--adapter FILE`. A malformed entry in
+`--all` exits nonzero and prints its error alongside any valid reports.
+Read `targets[].reason` for exclusions and `targets[].resource_wait`
+for current capacity holds on otherwise eligible routes. Preview sends
+metadata and locks without uploading the inputs or creating a job. An
+already queued job keeps its frozen requirements. For a registered
+extension, see [per-device checks](adapter.md#install-and-qualify).

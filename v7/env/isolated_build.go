@@ -658,6 +658,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildPhase(name)
 		}
 	}
+	defer foregroundBuildPhase(req, "")
 	// The first size is a guess: a lock can leave out the size of its largest
 	// wheels. The volume takes more room from the machine as the installer needs
 	// it, for itself and for the copy it publishes. Near the end of that room,
@@ -686,7 +687,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	step := func(environ map[string]string, args ...string) error {
 		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
@@ -911,7 +911,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err == nil {
 		var reading contract.AttemptReading
 		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot, compileSeconds}, environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 	}
 	if err != nil {

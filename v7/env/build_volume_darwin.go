@@ -102,91 +102,132 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 	return file, nil
 }
 
-// Look up whole disk devices by backing path, including attached images
-// without a mounted volume. For uninstall, mount limits where the image's
-// volumes may be mounted.
-func attachedBuildDevices(ctx context.Context, image, mount string) ([]string, error) {
+// Find the expected mount's source in the backing image's inventory.
+func buildImageMountSource(ctx context.Context, image, mount string) (string, error) {
 	plist, err := procenv.CommandContext(ctx, hdiutil, "info", "-plist").Output()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	cmd := procenv.CommandContext(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
 	cmd.Stdin = bytes.NewReader(plist)
 	data, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	var inventory struct {
 		Images []struct {
 			Path     string `json:"image-path"`
 			Entities []struct {
 				Device string `json:"dev-entry"`
-				Hint   string `json:"content-hint"`
 				Mount  string `json:"mount-point"`
 			} `json:"system-entities"`
 		} `json:"images"`
 	}
 	if err := json.Unmarshal(data, &inventory); err != nil {
-		return nil, err
+		return "", err
 	}
-	// hdiutil can report a resolved path, including /private aliases.
-	resolved := image
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(image)); err == nil {
-		resolved = filepath.Join(dir, filepath.Base(image))
-	}
-	resolvedMount := mount
-	if mount != "" {
-		if dir, err := filepath.EvalSymlinks(filepath.Dir(mount)); err == nil {
-			resolvedMount = filepath.Join(dir, filepath.Base(mount))
-		}
-	}
-	var devices []string
+	// hdiutil can report either the original path or a /private alias.
+	resolvedImage := filepath.Join(filepath.Dir(mount), filepath.Base(image))
+	originalMount := filepath.Join(filepath.Dir(image), filepath.Base(mount))
+	var source string
 	for _, entry := range inventory.Images {
-		if entry.Path != image && entry.Path != resolved {
+		if entry.Path != image && entry.Path != resolvedImage {
 			continue
 		}
-		if mount != "" {
-			for _, entity := range entry.Entities {
-				if entity.Mount != "" && entity.Mount != mount && entity.Mount != resolvedMount {
-					return nil, fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
-				}
-			}
-		}
-		found := false
 		for _, entity := range entry.Entities {
-			id, ok := strings.CutPrefix(entity.Device, "/dev/disk")
-			_, numberErr := strconv.ParseUint(id, 10, 32)
-			if entity.Hint == "GUID_partition_scheme" && ok && numberErr == nil {
-				devices = append(devices, entity.Device)
-				found = true
-				break
+			if entity.Mount == "" {
+				continue
 			}
-		}
-		if !found {
-			return nil, errors.New("attached build image has no whole disk device")
+			if entity.Mount != mount && entity.Mount != originalMount {
+				return "", fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
+			}
+			if source != "" && entity.Device != source {
+				return "", errors.New("build image has conflicting mount sources")
+			}
+			source = entity.Device
 		}
 	}
-	return devices, nil
+	return source, nil
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {
-	return detachBuildDevices(ctx, work, "")
+	return detachBuildVolumeByMount(ctx, work, buildImageMountSource)
 }
 
-func unmountOwnedBuildVolume(ctx context.Context, work string) error {
-	return detachBuildDevices(ctx, work, work)
-}
-
-func detachBuildDevices(ctx context.Context, work, mount string) error {
-	image := filepath.Join(filepath.Dir(work), buildVolumeBacking)
-	devices, err := attachedBuildDevices(ctx, image, mount)
-	if err != nil {
-		return buildVolumeError("find attached backing file", err)
+func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(context.Context, string, string) (string, error)) error {
+	stage := filepath.Dir(work)
+	image := filepath.Join(stage, buildVolumeBacking)
+	mounted, locked, err := macBuildVolumeState(stage, work, image)
+	if err != nil || !mounted && !locked {
+		return err
 	}
-	for _, device := range devices {
-		if err := runHdiutil(ctx, "detach", device); err != nil {
-			return buildVolumeError("detach backing file", err)
+	// An attached-only image has no safe eject target. A device number
+	// can be reused between a lookup and the eject.
+	if !mounted {
+		return buildVolumeError("backing image is attached without its stage mount", syscall.EBUSY)
+	}
+	if !locked {
+		return buildVolumeError("has no confirmed mount of its backing image", syscall.EBUSY)
+	}
+	resolved, err := filepath.EvalSymlinks(stage)
+	if err != nil {
+		return err
+	}
+	mount := filepath.Join(resolved, filepath.Base(work))
+	source, err := findSource(ctx, image, mount)
+	if err != nil {
+		return errors.Join(buildVolumeError("find build image mount", err), syscall.EBUSY)
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(mount, &st); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return buildVolumeError("mount disappeared before detach", syscall.EBUSY)
 		}
+		return buildVolumeError("verify build image mount", err)
+	}
+	if source == "" || source != unix.ByteSliceToString(st.Mntfromname[:]) || mount != unix.ByteSliceToString(st.Mntonname[:]) {
+		return buildVolumeError("has no confirmed mount of its backing image", syscall.EBUSY)
+	}
+
+	// Eject by private mount point and verify both states afterward.
+	detachErr := runHdiutil(ctx, "detach", mount)
+	mounted, locked, err = macBuildVolumeState(stage, work, image)
+	if err != nil {
+		if detachErr != nil {
+			return fmt.Errorf("%w (detach backing file: %v)", err, detachErr)
+		}
+		return err
+	}
+	if !mounted && !locked {
+		return nil
+	}
+	if detachErr != nil {
+		return errors.Join(buildVolumeError("detach backing file", detachErr), syscall.EBUSY)
+	}
+	return buildVolumeError("image is still attached after detach", syscall.EBUSY)
+}
+
+func macBuildVolumeState(stage, work, image string) (mounted, locked bool, err error) {
+	lockErr := checkBuildImageUnlocked(image)
+	locked = errors.Is(lockErr, unix.EWOULDBLOCK)
+	if lockErr != nil && !locked {
+		return false, false, lockErr
+	}
+	mounted, err = mountedBuildVolume(stage, work)
+	return mounted, locked, err
+}
+
+// An attached writable image holds a file lock even without a mount.
+func checkBuildImageUnlocked(image string) error {
+	fd, err := unix.Open(image, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_EXLOCK, 0)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err == nil:
+		err = unix.Close(fd)
+	}
+	if err != nil {
+		return buildVolumeError("verify detached backing file", err)
 	}
 	return nil
 }
@@ -251,7 +292,7 @@ func DetachStoppedMacBuildVolumes(ctx context.Context, state string) error {
 			if err != nil {
 				return err
 			}
-			if err := detachBuildVolume(ctx, stage, unmountOwnedBuildVolume); err != nil {
+			if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 				return fmt.Errorf("release the stopped worker's build volume: %w", err)
 			}
 		}

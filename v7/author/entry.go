@@ -27,6 +27,10 @@ import (
 // readEntry reads the adapter (default .mycelium/adapter.yaml under the
 // working directory, which is the project root) and selects one entry.
 func readEntry(ctx context.Context, adapterPath, name string, narrow *string) (selected, string, error) {
+	return readObservedEntry(ctx, adapterPath, name, narrow, nil)
+}
+
+func readObservedEntry(ctx context.Context, adapterPath, name string, narrow *string, observe func(string, string, []byte)) (selected, string, error) {
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
@@ -37,7 +41,11 @@ func readEntry(ctx context.Context, adapterPath, name string, narrow *string) (s
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
-	return decodeEntry(ctx, data, adapterPath, name, narrow)
+	p, root, err := decodeEntry(ctx, data, adapterPath, name, narrow)
+	if err == nil && observe != nil {
+		observe(p.githubStatus, adapterPath, data)
+	}
+	return p, root, err
 }
 
 func decodeEntry(ctx context.Context, data []byte, adapterPath, name string, narrow *string) (selected, string, error) {
@@ -94,7 +102,12 @@ func (e *BlockedRetry) Unwrap() error { return e.error }
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
-	p, root, err := readEntry(ctx, adapterPath, entry, o.Platform)
+	return LockEntryObserved(ctx, adapterPath, entry, o, nil)
+}
+
+// LockEntryObserved lets the client inspect the selected adapter bytes.
+func LockEntryObserved(ctx context.Context, adapterPath, entry string, o contract.Overrides, observe func(string, string, []byte)) (contract.Submission, func(), error) {
+	p, root, err := readObservedEntry(ctx, adapterPath, entry, o.Platform, observe)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
@@ -123,24 +136,25 @@ func InCheckout(ctx context.Context) bool {
 }
 
 type PortableOptions struct {
-	References          map[string]string
-	VerifiedOnly        bool
-	Resumable           bool
-	Qualify             bool
-	BeforePublish       func(contract.Submission) error
-	ReportNamed         func(total string, names []string)
-	CheckProject        func(string, []FileOwner) error
-	Command, Outputs    []string
-	Trials              []string // run Command once for each of these values
-	Files               []string // local files and folders to send, by path
-	Return              bool     // bring back the files the command writes
-	Name                string   // job label, or empty for "command"
-	Lock                string   // a checkout-relative lock file, "none", or empty to detect
-	Project, GPU, Needs string
-	OS                  string // macos or linux, with an optional /ARCH
-	CPU                 int
-	Resolve             bool
-	Discovery           *Discovery
+	References       map[string]string
+	VerifiedOnly     bool
+	Resumable        bool
+	Qualify          bool
+	BeforePublish    func(contract.Submission) error
+	ReportNamed      func(total string, names []string)
+	CheckProject     func(string, []FileOwner) error
+	Command, Outputs []string
+	Trials           []string // run Command once for each of these values
+	Files            []string // local files and folders to send, by path
+	Return           bool     // bring back the files the command writes
+	Name             string   // job label, or empty for "command"
+	Lock             string   // a checkout-relative lock file, "none", or empty to detect
+	Project, GPU     string
+	Needs            RunNeeds
+	OS               string // macos or linux, with an optional /ARCH
+	CPU              int
+	Resolve          bool
+	Discovery        *Discovery
 }
 
 // Portable freezes an ordinary command as an in-memory project entry.
@@ -199,7 +213,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		filed = ""
 	}
 	o.Inputs = maps.Clone(o.Inputs)
-	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
+	if err := CheckCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	production := o.Class != nil && *o.Class == "production"
@@ -631,6 +645,9 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
 	}
 	if r.Intent != pl.intent {
+		if _, err := strconv.ParseUint(r.JobID, 16, 64); err == nil && len(r.JobID) == 16 {
+			return receipt{}, false, &ReceiptKeyConflict{JobID: r.JobID}
+		}
 		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
 		if r.Spec.Supersedes != "" {
 			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)

@@ -110,6 +110,28 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 	return a, nil
 }
 
+// GitHubStatusDeclarations counts entries that declare the given suite name.
+func GitHubStatusDeclarations(data []byte, name string) (int, error) {
+	if len(data) > maxDocument {
+		return 0, errDocumentTooLarge
+	}
+	var a struct {
+		Entries map[string]struct {
+			Status string `yaml:"github_status"`
+		} `yaml:"entries"`
+	}
+	if err := yaml.Unmarshal(data, &a); err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, e := range a.Entries {
+		if e.Status == name {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // refuseFlatBesideVariants reads the raw document: a variant entry is a
 // complete recipe, so even an empty flat recipe key beside it is refused.
 func refuseFlatBesideVariants(data []byte) error {
@@ -225,8 +247,9 @@ func (e entry) validate() error {
 // a native recipe built for a variant entry, and the canonical authoring
 // bytes that become submission identity.
 type selected struct {
-	discovery *Discovery
-	sent      *Sent // how a Git HEAD source differs from the commit
+	githubStatus string
+	discovery    *Discovery
+	sent         *Sent // how a Git HEAD source differs from the commit
 	contract.Spec
 	Source      source
 	Check       []string
@@ -259,7 +282,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if len(e.Variants) == 0 && zero(e.Needs) {
 		e.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}}
 	}
-	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
+	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass, githubStatus: e.GitHubStatus}
 	// A pipeline in an adapter contributes to the canonical key below.
 	// Only batch files submit pipeline jobs.
 	p.Pipeline = nil
@@ -294,6 +317,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	}
 	// The canonical selected authoring, apart from its frozen bytes.
 	value := &yaml.Node{}
+	e.GitHubStatus = "" // client reporting does not change what runs
 	if err := value.Encode(e); err != nil {
 		return p, err
 	}

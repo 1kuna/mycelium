@@ -541,6 +541,7 @@ type DiskVolume struct {
 	Roots          []string       `json:"roots,omitempty"`
 	TotalBytes     uint64         `json:"total_bytes"`
 	FreeBytes      uint64         `json:"free_bytes"`
+	ReserveBytes   uint64         `json:"reserve_bytes,omitempty"` // disk space kept free for the system
 	// RoomBytes is what Mycelium may still write on this volume without
 	// evicting: inside the worker's storage reservation and physically
 	// free. LentBytes is the most it may ever hold here (#3372).
@@ -1019,6 +1020,20 @@ func (v Variant) AllowsNodeTarget(t ExecutionTarget) bool {
 	return v.Environment.allowsNodeTarget(t) && !slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
 		return !r.allowsNodeTarget(t)
 	})
+}
+
+// EnvironmentBlocker explains known lock coverage limits on an execution lane.
+func (v Variant) EnvironmentBlocker(t ExecutionTarget) string {
+	switch {
+	case !v.AllowsNodeTarget(t):
+		return "its locked Pixi Node layer does not cover this system"
+	case v.Environment == nil || allowsLockedTarget(v.Environment.LockTargets, t):
+		return ""
+	case v.Environment.Backend == "pixi":
+		return "its frozen Pixi workspace does not cover " + t.OS + "/" + t.Arch + "; add the platform to pixi.toml and run pixi lock"
+	default:
+		return "its frozen uv lock does not cover " + t.OS + "/" + t.Arch + "; add the platform to tool.uv.environments in pyproject.toml and run uv lock"
+	}
 }
 
 func (v Variant) SharedGPUEnvironment() bool {
@@ -1505,6 +1520,7 @@ type JobView struct {
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
+	LostOverRAM   bool   `json:",omitempty"` // keep other batch jobs off its unified GPU after a lost over-grant attempt
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 
@@ -2243,8 +2259,8 @@ type Fence struct {
 }
 
 // IdleSlot is a slot (card or CPU pool) with room while a ready job that
-// could use it doesn't start there. Legitimate only under another owner's
-// reason, or a Mycelium reason still inside its By.
+// could use it doesn't start there. Legitimate only when a checked blocker
+// or reservation prevents that start on the slot's route.
 type IdleSlot struct {
 	Machine     string
 	Slot        string // device ID or "cpu"
@@ -2379,6 +2395,35 @@ func (v DiskVolume) Short(bytes uint64, production bool) string {
 	if bytes <= reach {
 		return ""
 	}
-	gib := func(n uint64) float64 { return float64(n) / (1 << 30) }
-	return fmt.Sprintf("needs %.1f GiB of disk, but this machine can free only %.1f GiB now", gib(bytes), gib(reach))
+	return fmt.Sprintf("%s. This machine can free only %s for jobs now", v.WriteSpace(bytes), DiskSize(reach))
+}
+
+// DiskSize formats a human-facing disk measurement. The wire format uses bytes.
+func DiskSize(bytes uint64) string {
+	const mib, gib = 1 << 20, 1 << 30
+	switch {
+	case bytes >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(bytes)/gib)
+	case bytes > 0 && bytes < mib:
+		return "<1 MiB"
+	default:
+		return fmt.Sprintf("%.0f MiB", float64(bytes)/mib)
+	}
+}
+
+// WriteSpace describes a requested write against the worker's disk reading.
+// Older workers report free bytes without a measured reserve.
+func (v DiskVolume) WriteSpace(requested uint64) string {
+	text := fmt.Sprintf("disk write needs %s, with %s free", DiskSize(requested), DiskSize(v.FreeBytes))
+	if v.ReserveBytes != 0 {
+		text += fmt.Sprintf(" and %s held back for the system", DiskSize(v.ReserveBytes))
+	}
+	var held uint64
+	for _, write := range v.Writes {
+		held = AddBytes(held, write.Remaining)
+	}
+	if held != 0 {
+		text += fmt.Sprintf(" and %s held for pending writes", DiskSize(held))
+	}
+	return text
 }

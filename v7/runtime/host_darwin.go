@@ -164,6 +164,9 @@ func protectWorker() error { return nil }
 // WorkerSlice: macOS has no cgroups.
 func WorkerSlice(string) string { return "" }
 
+// AwaitSandbox has nothing to wait for here.
+func AwaitSandbox() {}
+
 func detectSandboxes() []string {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil

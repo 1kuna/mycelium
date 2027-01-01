@@ -346,7 +346,7 @@ func allRoutes() []string {
 		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmission, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
 		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteWithdrawReplica, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteStatusPage, contract.RouteWatch, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
-		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
+		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob, contract.RouteReuseFiles,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteCheckin, contract.RouteCheckinHint, contract.RouteComplete,
 		contract.RoutePipelinePull, contract.RoutePipelineSettle,
 		contract.RoutePrefetch,
@@ -675,7 +675,7 @@ func TestAdviceAndReceiverRegistration(t *testing.T) {
 // added to contract.Job must be set here, so its shape is checked too.
 func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	at := t0
-	buildSeconds := 2.5
+	buildSeconds, commandSeconds := 2.5, 1.5
 	code, gen := 3, int64(2)
 	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 	release, key, id := "pending", "k", "full-job-id"
@@ -695,6 +695,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		}},
 		PieceHolds: []contract.PieceHold{{Count: 2, Hold: *hold}}, Hold: hold, Next: "resolve the blockers before retrying",
 		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
+		Timing:  &contract.JobTiming{ElapsedSeconds: 20, CommandStarts: 2, LastRunSeconds: &buildSeconds, InterruptedSeconds: &buildSeconds, Preemptions: 1},
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, WorkerStartedAt: &at, FinishedAt: &at, CancelledAt: &at,
 		ExecutionTarget:     &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,
@@ -703,12 +704,17 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 			ReceivedAt: at, UpdatedAt: at, AgeSeconds: 5, Stale: true, StageIndex: &code, StageCount: &code, TotalWorkKnown: true},
 		CheckpointWarning: "Checkpoint uploads are blocked. Last accepted checkpoint was 1m ago.",
 		ExecutionCause:    &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticBackend, BuildSeconds: &buildSeconds, ExitCode: &code},
-		WorkerSetup:       &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096},
-		Disk:              &contract.DiskUse{ReadBytes: 1, WriteBytes: 2, Reads: 3, Writes: 4, StallSeconds: 0.5},
-		Beside:            &contract.Load{Cores: 1.5, DiskBytesPerSecond: 2.5},
-		CPU:               &contract.CPUUse{Seconds: 1.5, WaitedSeconds: 0.5},
-		EnvironmentView:   &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
-		OutputRefs:        contract.FileManifest{"out": ref}, FilesExpired: true,
+		WorkerSetup: &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096,
+			Phases: contract.SetupPhases{
+				Environment:  contract.EnvironmentSetup{Wait: 5 * time.Millisecond, Install: time.Second, Activate: 30 * time.Millisecond, Publish: 20 * time.Millisecond},
+				SlowestInput: contract.InputSetup{Bytes: 4096, Wait: time.Millisecond, Fetch: 200 * time.Millisecond, Total: 225 * time.Millisecond},
+			}},
+		ResultTiming:    &contract.ResultTiming{CommandSeconds: &commandSeconds, UploadSeconds: 0.5, WorkerFinishSeconds: 0.25, QueueFinishSeconds: 0.125},
+		Disk:            &contract.DiskUse{ReadBytes: 1, WriteBytes: 2, Reads: 3, Writes: 4, StallSeconds: 0.5},
+		Beside:          &contract.Load{Cores: 1.5, DiskBytesPerSecond: 2.5},
+		CPU:             &contract.CPUUse{Seconds: 1.5, WaitedSeconds: 0.5},
+		EnvironmentView: &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
+		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
 		RebuiltBy:         []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Program: "p", Version: "v", Pieces: []string{"a"}, Refused: "different"}},
 		ResumeFiles:       &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
 		CheckpointNotices: []string{"Save 3 was not kept. Save 2 was kept."},

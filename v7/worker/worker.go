@@ -198,9 +198,10 @@ type worker struct {
 	noRetainedData    bool   // installed role or queue profile from the latest bound reply
 	neededVersion     string // the cache keys the sweeper protects, as the queue named them
 	sentInv           bool
-	setupOffered      int  // the setup limit the last check-in told the queue
-	readInv           bool // inventory refresh requested by the probe
-	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
+	setupOffered      int           // the setup limit the last check-in told the queue
+	readInv           bool          // inventory refresh requested by the probe
+	invRead           chan struct{} // closed by the next refresh that starts after it is set
+	wheelViewsProven  bool          // the cache and attempt volumes support copy-on-write views
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
@@ -665,11 +666,14 @@ func (w *worker) sampleLoop(ctx context.Context) {
 func (w *worker) sampleHost(ctx context.Context) {
 	began := w.clock.Now()
 	w.mu.Lock()
-	readInv := w.readInv
+	readInv, done := w.readInv, w.invRead
 	w.readInv = false
 	w.mu.Unlock()
-	if readInv {
-		w.refreshInventory(ctx)
+	if readInv && w.refreshInventory(ctx) && done != nil {
+		w.mu.Lock()
+		w.invRead = nil
+		w.mu.Unlock()
+		close(done)
 	}
 	w.observe(ctx, true)
 	if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
@@ -836,9 +840,27 @@ func (w *worker) start(ctx context.Context) error {
 			}); err != nil {
 				return
 			}
+			// If the sandbox check answered after the first inventory, the
+			// queue must learn the answer no later than that this machine is
+			// ready, or it turns such work away.
+			var read chan struct{}
+			w.mu.Lock()
+			if len(w.inventory.Sandbox) == 0 {
+				read = make(chan struct{})
+				w.readInv, w.invRead = true, read
+			}
+			w.mu.Unlock()
+			if read != nil {
+				w.requestSample()
+				select {
+				case <-probeCtx.Done():
+					return
+				case <-read:
+				}
+			}
 			w.initWheelSupport()
 			w.mu.Lock()
-			w.launcherPending, w.readInv = false, true
+			w.launcherPending = false
 			w.mu.Unlock()
 			close(launcher)
 			w.requestSample()
@@ -1949,7 +1971,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 		// Ordinary installers can outgrow their estimate. An isolated one can't
 		// write past what was reserved above the floor, nor reserve more below
 		// it, so something else took this space.
-		w.interruptPreparation(p, w.sample, "disk", errPreparationPressure)
+		w.interruptPreparation(p, w.sample, "disk", "", errPreparationPressure)
 	}
 	if publish {
 		last := w.sample
@@ -2493,14 +2515,16 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 	}
 }
 
-func (w *worker) refreshInventory(ctx context.Context) {
+// refreshInventory reports whether it read the inventory. If not, the next
+// sample tries again.
+func (w *worker) refreshInventory(ctx context.Context) bool {
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)
 		w.mu.Lock()
 		w.readInv = true
 		w.mu.Unlock()
-		return
+		return false
 	}
 	w.ramProbeInventory(&inv)
 	w.mu.Lock()
@@ -2527,6 +2551,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.inventory, w.sentInv = inv, false
 	w.mu.Unlock()
 	w.poke()
+	return true
 }
 
 func (w *worker) ramProbeInventory(inv *contract.Inventory) {

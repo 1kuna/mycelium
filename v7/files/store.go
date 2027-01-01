@@ -44,6 +44,7 @@ type Store struct {
 	liveFile   func(string) bool
 	needLocal  func(string) bool
 	refused    func(stage, remedy string, bytes uint64)
+	reuseFiles func(context.Context, []contract.FileRef, func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error)
 	reused     func(context.Context, contract.FileRef) (bool, error)
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
@@ -103,6 +104,11 @@ func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption 
 // stored, and refuses as retryable bytes retention is removing.
 func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOption {
 	return func(st *Store) { st.reused = fn }
+}
+
+// OnReuseFiles renews retention in one decision for a batch of existing files.
+func OnReuseFiles(fn func(context.Context, []contract.FileRef, func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error)) StoreOption {
+	return func(s *Store) { s.reuseFiles = fn }
 }
 
 // OpenStore opens (creating) the store at root. floor is the free space the
@@ -266,8 +272,12 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return false, ErrIntegrity
 	}
 	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
+	doubtful := !s.canReuse(ref.SHA256)
 	if f != nil {
-		return true, f.Close()
+		closeErr := f.Close()
+		if !doubtful || closeErr != nil {
+			return !doubtful, closeErr
+		}
 	}
 	if !gone {
 		// The store handed this file to the machines that keep it. A cold
@@ -275,7 +285,7 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 		present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes)
 		if present {
 			return true, nil
-		} else if s.bad(ref.SHA256) {
+		} else if doubtful {
 			return false, damagedFile()
 		} else if known && err == nil {
 			return false, unavailable()
@@ -509,14 +519,17 @@ func (s *Store) removeStored(sha string) error {
 	return nil
 }
 
-// presentLocal reports whether an upload of a file can be skipped. One that
-// can't be read is replaced.
+// canReuse says whether a known copy can stand in for an upload. Senders
+// with the bytes can repair a copy that is still in doubt.
+func (s *Store) canReuse(sha string) bool {
+	doubt, _ := s.doubted(sha)
+	return !doubt
+}
+
+// presentLocal reports whether an upload of a file can be skipped.
 func (s *Store) presentLocal(sha string, size int64) (bool, error) {
-	if _, doubt := s.damaged.Load(sha); doubt {
-		return false, nil
-	}
 	if f, _, _, _ := s.openLocal(sha, size); f != nil {
-		return true, f.Close()
+		return s.canReuse(sha), f.Close()
 	}
 	return false, nil
 }

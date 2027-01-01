@@ -650,6 +650,7 @@ type EnvironmentRecipe struct {
 	InputDigest      string            `json:"input_digest,omitempty" yaml:"-"`
 	Target           *ExecutionTarget  `json:"target,omitempty" yaml:"-"`
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
+	LockTargets      []ExecutionTarget `json:"lock_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
 
@@ -684,8 +685,12 @@ func (r *EnvironmentRecipe) LockedNPM() bool {
 }
 
 func (r *EnvironmentRecipe) allowsNodeTarget(t ExecutionTarget) bool {
-	return r == nil || r.NodeLayerTargets == nil || slices.ContainsFunc(r.NodeLayerTargets, func(n ExecutionTarget) bool {
-		return (t.OS == "" || n.OS == t.OS) && (t.Arch == "" || n.Arch == t.Arch)
+	return r == nil || allowsLockedTarget(r.NodeLayerTargets, t)
+}
+
+func allowsLockedTarget(targets []ExecutionTarget, t ExecutionTarget) bool {
+	return targets == nil || slices.ContainsFunc(targets, func(locked ExecutionTarget) bool {
+		return (t.OS == "" || locked.OS == t.OS) && (t.Arch == "" || locked.Arch == t.Arch)
 	})
 }
 

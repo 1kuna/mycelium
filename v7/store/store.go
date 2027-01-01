@@ -461,17 +461,35 @@ func (d *DB) Read(fn func(*Tx) error) error {
 // next sequence number; a write with no changes commits nothing new and
 // returns the current sequence.
 func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
-	seq, err := d.write(fn)
+	return d.WriteTimed(fn, nil)
+}
+
+// WriteTiming separates the time acquiring the writer (including BEGIN) from
+// COMMIT. The caller owns the timing and can log it after publishing.
+type WriteTiming struct {
+	WriterWait time.Duration
+	Commit     time.Duration
+}
+
+func (d *DB) WriteTimed(fn func(*Tx) error, timing *WriteTiming) (uint64, error) {
+	seq, err := d.write(fn, timing)
 	return seq, d.check(err)
 }
 
-func (d *DB) write(fn func(*Tx) error) (seq uint64, err error) {
+func (d *DB) write(fn func(*Tx) error, timing *WriteTiming) (seq uint64, err error) {
 	if err := d.usable(); err != nil {
 		return 0, err
+	}
+	var waiting time.Time
+	if timing != nil {
+		waiting = d.clock.Now()
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
 	tx, err := d.begin()
+	if timing != nil {
+		timing.WriterWait += d.clock.Now().Sub(waiting)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -485,13 +503,13 @@ func (d *DB) write(fn func(*Tx) error) (seq uint64, err error) {
 		return 0, err
 	}
 	if len(t.changes) == 0 {
-		return d.seq, d.commit(tx, 0) // expiry changes rows without an event
+		return d.seq, d.timedCommit(tx, 0, timing) // expiry changes rows without an event
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
 	if err := t.record(c); err != nil {
 		return 0, err
 	}
-	if err := d.commit(tx, c.Seq); err != nil {
+	if err := d.timedCommit(tx, c.Seq, timing); err != nil {
 		return 0, err
 	}
 	d.seq = c.Seq
@@ -503,6 +521,16 @@ func (d *DB) write(fn func(*Tx) error) (seq uint64, err error) {
 	default: // the checkpoint already has work
 	}
 	return c.Seq, nil
+}
+
+func (d *DB) timedCommit(tx *sql.Tx, seq uint64, timing *WriteTiming) error {
+	if timing == nil {
+		return d.commit(tx, seq)
+	}
+	started := d.clock.Now()
+	err := d.commit(tx, seq)
+	timing.Commit += d.clock.Now().Sub(started)
+	return err
 }
 
 func (t *Tx) record(c Commit) error {

@@ -961,10 +961,15 @@ type AttemptResult struct {
 	Outputs         FileManifest        `json:"outputs,omitempty"`
 	Kept            FileManifest        `json:"kept,omitempty"` // keep_on_failure files
 	Peaks           map[string]PoolPeak `json:"peaks,omitempty"`
+	ExitedAt        time.Time           `json:"worker_exited_at,omitzero"`
+	Command         *time.Duration      `json:"command_time,omitempty"`
+	Upload          time.Duration       `json:"result_upload,omitempty"`
+	AfterExit       time.Duration       `json:"after_exit,omitempty"` // worker exit to sending Complete, includes upload
 	Run             time.Duration       `json:"run"`
 	Setup           time.Duration       `json:"setup"`   // worker grant receipt to process custody
 	Staging         time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
 	StagedBytes     uint64              `json:"staged_bytes"`
+	SetupPhases     SetupPhases         `json:"setup_phases,omitzero"`
 	EnvironmentView *EnvironmentView    `json:"environment_view,omitempty"`
 	CPUCores        float64             `json:"cpu_cores"`
 	CPU             *CPUUse             `json:"cpu,omitempty"`

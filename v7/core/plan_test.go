@@ -359,6 +359,71 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	t.Run("retained install", func(t *testing.T) { checkPreparedRestart(t, true) })
 }
 
+func TestPreparedProductionStartEndsStartWait(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, x)
+		vs[0].Environment = &contract.EnvironmentRecipe{Key: "uncached", Backend: "uv"}
+		return vs, err
+	}
+	e.reopen()
+	s := spec("compute")
+	s.Class, s.StartWindow = "production", "30s"
+	j := e.submit(s)
+	e.checkin("m1", "s1")
+	e.tick()
+	d := find(e.checkin("m1", "s1"), contract.ActStart)
+	if d == nil || d.Launch.StartBy != nil {
+		t.Fatalf("expected a grant that can prepare past the original cutoff: %+v", d)
+	}
+	e.clock.Advance(time.Second)
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhasePreparing})
+	e.tick()
+	preparing := e.stored(j.ID)
+	if preparing.StartWait == nil {
+		t.Fatal("the start window did not pause during preparation")
+	}
+	e.clock.Advance(40 * time.Second)
+	began := e.clock.Now()
+	want := preparing.StartBy.Add(began.Sub(*preparing.StartWait))
+	report := running(d.Ref)
+	report.StartedAt = &began
+	e.checkin("m1", "s1", report)
+	if got := e.stored(j.ID); got.Starts != 1 {
+		t.Fatalf("prepared command start was not recorded: %d starts, %s", got.Starts, got.State)
+	}
+
+	e.reopen()
+	e.clock.Advance(time.Minute)
+	e.checkin("m1", "s1", report)
+	reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{j.ID}})
+	must(t, err)
+	if got := reply.Jobs[0].Spec.StartBy; got == nil || !got.Equal(want) {
+		t.Errorf("start deadline after queue restart = %v, want fixed deadline %v", got, want)
+	}
+	if got := e.stored(j.ID); got.StartWait != nil {
+		t.Error("confirmed start left a pause in storage")
+	}
+
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1",
+		Released: true, Outcome: contract.OutcomeHostFault}))
+	e.checkin("m1", "s1")
+	e.tick()
+	retry := find(e.checkin("m1", "s1"), contract.ActStart)
+	if retry == nil || retry.Ref.Job != j.ID || retry.Ref.Attempt <= d.Ref.Attempt || retry.Launch.StartBy != nil {
+		t.Fatalf("expected a retry without a first-start deadline: %+v", retry)
+	}
+	retryBegan := e.clock.Now()
+	retryReport := running(retry.Ref)
+	retryReport.StartedAt = &retryBegan
+	e.checkin("m1", "s1", retryReport)
+	if got := e.stored(j.ID); got.Starts != 2 || got.State != contract.StateRunning {
+		t.Fatalf("retry did not start after the first-start deadline: %d starts, %s", got.Starts, got.State)
+	}
+}
+
 func checkPreparedRestart(t *testing.T, retained bool) {
 	e := newEnv(t)
 	if retained {
@@ -576,8 +641,15 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.Wait.DeferredMachine != a.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
-					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
+				if r.Machine != b.ID || r.Wait.DeferredMachine != a.ID {
+					t.Fatalf("expected a wait on the faster route: %+v, starts %+v", r, p.Starts)
+				}
+				if p.Openings[job.ID] != nil {
+					if r.Code != contract.ReasonFasterElsewhere || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
+						t.Fatalf("expected a bounded wait for the reservation holder: %+v", r)
+					}
+				} else if r.Code != contract.ReasonWaitingForRoom || r.By != nil || !strings.Contains(r.Detail, "has the next reserved opening") {
+					t.Fatalf("expected the current blocker without a forecast: %+v", r)
 				}
 			}
 			pair.Now = t0.Add(wait)

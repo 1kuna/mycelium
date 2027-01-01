@@ -3546,6 +3546,20 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "job_timing": {
+          "additionalProperties": false,
+          "description": "Whole-job elapsed time and command attempt timings from the queue's retained history.",
+          "properties": {
+            "command_starts": { "type": "integer", "minimum": 0 },
+            "elapsed_seconds": { "type": "number", "minimum": 0 },
+            "interrupted_seconds": { "type": "number", "minimum": 0 },
+            "last_run_seconds": { "type": "number", "minimum": 0 },
+            "preemptions": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["command_starts", "elapsed_seconds", "preemptions"],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "storage_attempts": {
           "items": {
             "$ref": "#/$defs/AttemptStorageFacts"
@@ -3588,9 +3602,48 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "result_timing": {
+          "description": "Command runtime, worker output upload, other worker finishing time including retries, and queue processing up to the terminal decision timestamp. Excludes the terminal commit and reply.",
+          "properties": {
+            "command_seconds": {"minimum": 0, "type": "number"},
+            "upload_seconds": {"minimum": 0, "type": "number"},
+            "worker_finish_seconds": {"minimum": 0, "type": "number"},
+            "queue_finish_seconds": {"minimum": 0, "type": "number"}
+          },
+          "required": ["upload_seconds", "worker_finish_seconds", "queue_finish_seconds"],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "worker_setup": {
           "description": "Worker time from grant receipt through recording process custody, split at the end of input staging.",
           "properties": {
+            "phases": {
+              "description": "Optional measurements within staging and preparation. The totals can also include other work.",
+              "type": "object",
+              "properties": {
+                "environment": {
+                  "type": "object",
+                  "properties": {
+                    "wait_ns": {"minimum": 0, "type": "integer"},
+                    "install_ns": {"minimum": 0, "type": "integer"},
+                    "activation_ns": {"minimum": 0, "type": "integer"},
+                    "publish_ns": {"minimum": 0, "type": "integer"}
+                  }
+                },
+                "slowest_input": {
+                  "description": "One input by elapsed time. Size is present when known. For trees, fetching includes assembling the tree.",
+                  "type": "object",
+                  "properties": {
+                    "bytes": {"minimum": 0, "type": "integer"},
+                    "wait_ns": {"minimum": 0, "type": "integer"},
+                    "fetch_verify_ns": {"minimum": 0, "type": "integer"},
+                    "total_ns": {"minimum": 0, "type": "integer"},
+                    "tree": {"type": "boolean"}
+                  },
+                  "required": ["total_ns"]
+                }
+              }
+            },
             "preparation_seconds": {
               "minimum": 0,
               "type": "number"

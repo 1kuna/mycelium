@@ -64,6 +64,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
 	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
+	reason := f.String("reason", "", "why the required OS is needed (also accepted after a colon in --os)")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
 	noToolHints := f.Bool("no-tool-hints", false, "ignore tools inferred from project files")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
@@ -100,6 +101,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
 	supersedes := f.String("supersedes", "", "replace a same-project job for notification only")
 	key := f.String("key", "", "reuse a submission with the same spec; change the key to rerun")
+	githubStatus := f.String("github-status", "", "report an attached test result to GitHub as mycelium/NAME")
 	target := notifyFlag(f)
 	var inputArgs []string
 	f.Func("input", "send PATH or rename with DEST=PATH (repeatable; entries need DEST=PATH files)", func(v string) error {
@@ -117,17 +119,30 @@ Use --priority low --preemptible for work that can restart.
 Options:`)
 		f.PrintDefaults()
 	}
+	usage := f.Usage
+	f.Usage = func() {}
+	f.SetOutput(io.Discard)
 	if err := f.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			f.SetOutput(s.err)
+			usage()
+			return err
+		}
+		return fail(exitUsage, "%s. See myce run --help.", err)
 	}
-	if a.queue != "" || a.joining != "" || slices.ContainsFunc([]string{"queue", "config", "joining-file", "token"}, func(name string) bool { return isSet(f, name) }) {
-		defer func() {
-			var recovery runRecovery
-			if errors.As(err, &recovery) {
-				err = fmt.Errorf("%w\nReuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.", err)
-			}
-		}()
-	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
+	defer func() {
+		var conflict *author.ReceiptKeyConflict
+		if errors.As(err, &conflict) {
+			err = fmt.Errorf("%w\n%s", err, waitForOriginal(f, a, conflict.JobID))
+			return
+		}
+		var recovery runRecovery
+		if errors.As(err, &recovery) && (a.queue != "" || a.joining != "" ||
+			slices.ContainsFunc([]string{"queue", "config", "joining-file", "token"}, func(name string) bool { return isSet(f, name) })) {
+			err = fmt.Errorf("%w\nReuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.", err)
+		}
+	}()
 	// Checked after parsing: the flag package would turn a refusal from the
 	// flag's own function into an untyped error and lose the usage code.
 	inputs := map[string]string{}
@@ -204,10 +219,8 @@ Options:`)
 	}
 	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key, NoToolHints: *noToolHints}
+	var resources author.RunNeeds
 	if isSet(f, "needs") {
-		if strings.TrimSpace(*needs) == "" {
-			return fail(exitUsage, "--needs requires a resource map")
-		}
 		*portable = true
 	}
 	if isSet(f, "lock") {
@@ -216,15 +229,8 @@ Options:`)
 		}
 		*portable = true
 	}
-	system, osReason, reasoned := strings.Cut(*osFlag, ":")
-	osReason = strings.TrimSpace(osReason)
-	if isSet(f, "os") {
-		if system == "" || reasoned && (osReason == "" || strings.ContainsAny(*osFlag, "\r\n")) {
-			return fail(exitUsage, "--os needs a target and reason, e.g. 'linux: tests Linux file locking'")
-		}
-		if !useEntry {
-			*portable = true
-		}
+	if isSet(f, "os") && !useEntry {
+		*portable = true
 	}
 	if len(references) != 0 || *verified {
 		*portable = true
@@ -233,10 +239,37 @@ Options:`)
 		return fail(exitUsage, "use --portable --resumable for a checkpoint-aware project command, or set advanced.resumable and advanced.checkpoint in the adapter")
 	}
 	if *portable && alone {
-		return fail(exitUsage, "--portable=false runs the command without the project, so leave out --resolve, --needs, --lock, --os, --reference, --verified and --qualify")
+		return fail(exitUsage, "--portable=false runs in an empty folder. Remove it to use project options. Examples:\n"+
+			"myce run --resolve --needs '{tools: [git]}' -- git --version\n"+
+			"myce run --portable=false --wait -- uname -s")
 	}
 	if *portable && useEntry {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter or --entry")
+	}
+	selector, selected := *osFlag, isSet(f, "os")
+	if isSet(f, "needs") {
+		resources, err = author.ParseRunNeeds(*needs)
+		if err != nil {
+			return fail(exitUsage, "%s", err)
+		}
+		if resources.OS != nil {
+			if selected {
+				return fail(exitUsage, "put the OS in either --os or --needs")
+			}
+			selector, selected = *resources.OS, true
+		}
+	}
+	system, osReason, inlineReason := strings.Cut(selector, ":")
+	system, osReason = strings.TrimSpace(system), strings.TrimSpace(osReason)
+	if isSet(f, "reason") {
+		if !selected || inlineReason {
+			return fail(exitUsage, "use --reason with an OS and give the reason once")
+		}
+		osReason = strings.TrimSpace(*reason)
+	}
+	if selected && (system == "" || ((inlineReason || isSet(f, "reason")) && osReason == "") ||
+		strings.ContainsAny(selector+*reason, "\r\n")) {
+		return fail(exitUsage, "give an OS and a reason, e.g. --os 'linux: tests Linux file locking'")
 	}
 	if isSet(f, "priority") {
 		o.JobPriority = *priority
@@ -254,7 +287,18 @@ Options:`)
 	}
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
-	bareOS := system != "" && !reasoned && !*resolve
+	github := &githubReport{out: s.err, explicit: isSet(f, "github-status"), name: *githubStatus}
+	if clientErr == nil {
+		github.redact = credentialClient.Redact
+	}
+	if waiting && !*resolve && !*qualify && (useEntry || *portable) {
+		if github.explicit || useEntry {
+			opts.github = github
+		}
+	} else {
+		github.skip("reporting requires an attached checkout run")
+	}
+	bareOS := selected && osReason == "" && !*resolve
 	if useEntry {
 		o.RequireOSReason = bareOS
 		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
@@ -292,7 +336,7 @@ Options:`)
 		}
 	}
 	if bareOS {
-		if err := author.CheckOSReason(*class, *deadline != "", ""); err != nil {
+		if err := author.CheckOSReason(system, *class, *deadline != "", ""); err != nil {
 			return err
 		}
 	}
@@ -306,9 +350,12 @@ Options:`)
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
+			GPU: *gpu, CPU: *cpu, Needs: resources, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		if opts.github != nil {
+			opts.github.prepare(ctx, "", "", nil)
+		}
 		cmd.ReportNamed = func(total string, names []string) {
 			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
 		}
@@ -322,7 +369,7 @@ Options:`)
 				return err
 			}
 			return checkProject(project, owners, doc.YAML, cmpOr(*class, "experiment"), func(owner author.FileOwner, move bool) string {
-				return projectRetry(f, args, owners[0].Root, owner, move)
+				return projectRetry(c, f, args, owners[0].Root, owner, move)
 			})
 		}
 		var checked contract.WorkKey
@@ -343,9 +390,6 @@ Options:`)
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
-		}
-		if !*resolve && plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
-			fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
 		}
 		for _, note := range cmd.Discovery.Notes {
 			fmt.Fprintln(s.err, "note: "+note)
@@ -403,9 +447,11 @@ Options:`)
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
+	freshKey := ""
 	if *key != "" {
-		terminalSubmission(s.err, job, "a new --key")
+		freshKey = "a new --key"
 	}
+	submissionNotice(s.err, job, spec, freshKey)
 	if !*idOnly && !*summary {
 		printHostHold(s.err, job)
 	}
@@ -413,7 +459,7 @@ Options:`)
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir)
+	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir, nil)
 }
 
 func printHostHold(out io.Writer, job contract.Job) {
@@ -442,13 +488,22 @@ type entryRunReply struct {
 }
 
 type entryOptions struct {
+	github                   *githubReport
 	target, out              string
 	waiting, idOnly, summary bool
 	uploads                  map[string]string
 }
 
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
-	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
+	var observe func(string, string, []byte)
+	if opts.github != nil {
+		opts.github.modified = len(o.Args)+len(o.Inputs)+len(o.Outputs) > 0 || o.OS != "" ||
+			o.Platform != nil || o.Project != nil || o.Name != nil || o.Class != nil
+		observe = func(name, path string, data []byte) {
+			opts.github.prepare(ctx, name, path, data)
+		}
+	}
+	sub, unlock, err := author.LockEntryObserved(ctx, adapter, entry, o, observe)
 	if err != nil {
 		return recoverEntry(ctx, s, a, o, opts, err)
 	}
@@ -468,6 +523,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
+	opts.github = opts.github.verify(ctx, sub)
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {
 			fmt.Fprintln(s.err, "Sending "+note)
@@ -495,7 +551,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		previewToolHints(ctx, s.err, c, &sub.Spec)
 	}
 	if uploads == nil {
-		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
+		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source, sub.Receipt != "")
 		if err != nil {
 			return err
 		}
@@ -567,13 +623,17 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 	if note := sourceNote(author.ReceiptSource(sub.Receipt)); note != "" {
 		fmt.Fprintln(s.err, job.ID+" source: "+note)
 	}
+	if opts.github != nil {
+		opts.github.skip("the frozen files are unavailable")
+		opts.github = nil
+	}
 	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
 }
 
 func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	terminalSubmission(s.err, job, "a new --key")
+	submissionNotice(s.err, job, sub.Spec, "a new --key")
 	r := entryRunReply{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
@@ -614,12 +674,22 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out)
+	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github)
 }
 
-// A submission acknowledgement can describe a job that already ended.
-func terminalSubmission(out io.Writer, job contract.Job, freshKey string) {
-	if job.State.Terminal() {
+func submissionNotice(out io.Writer, job contract.Job, submitted contract.Spec, freshKey string) {
+	if p := job.Portability; job.State == contract.StateQueued && p != nil && len(p.MissingTools) != 0 {
+		fmt.Fprintf(out, "This job is waiting. No computer that could run it has: %s. It will start when one does.\n", strings.Join(p.MissingTools, ", "))
+		if !slices.ContainsFunc(p.MissingTools, func(tool string) bool { return author.ToolPackage(tool) == "" }) {
+			fmt.Fprintln(out, "Mycelium can supply tools through a project lock or a portable run's --needs. See https://github.com/1kuna/mycelium/blob/main/skills/mycelium/references/submit.md#tools")
+		}
+	}
+	if gpu := submitted.Needs.GPU; gpu != nil && len(gpu.Devices) == 1 && submitted.RequirementReasons["device"] == "" {
+		device := cmpOr(gpu.Devices[0], "DEVICE_ID")
+		fmt.Fprintf(out, "Ignored needs.gpu.devices. Mycelium chooses the GPU. If this job requires that device, remove the list and use advanced: {pin: {device: %q, reason: %q}}.\n",
+			device, "why this exact GPU is required")
+	}
+	if freshKey != "" && job.State.Terminal() {
 		when := ""
 		if job.FinishedAt != nil {
 			when = " from " + job.FinishedAt.Local().Format("Jan 2 3:04 PM MST")
@@ -641,7 +711,7 @@ func registerExtension(ctx context.Context, c *client.Client, x *contract.Extens
 
 // upload sends local inputs and the source bundle, naming each in
 // spec.Files. A name the spec already holds must keep the same bytes.
-func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
+func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string, frozen bool) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {
 		if files == nil {
@@ -652,13 +722,29 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 	uploads := map[string]string{}
 	names := slices.Sorted(maps.Keys(files))
 	refs := make([]contract.FileRef, len(names))
+	if frozen {
+		reuseFrozenInputs(ctx, c, names, spec.Files, refs)
+	}
 	// Each file costs several round trips and disk syncs, however small.
 	// Several at once keep the network busy meanwhile.
 	sending, sendCtx := errgroup.WithContext(ctx)
 	sending.SetLimit(4)
 	for i, name := range names {
 		sending.Go(func() (err error) {
-			if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
+			// Preserve the frozen-receipt check even for a file we won't
+			// transfer, including receipts resumed after a client restart.
+			if refs[i].SHA256 != "" {
+				if err := sendCtx.Err(); err != nil {
+					return err
+				}
+				found, err := client.Identify(files[name])
+				if err != nil {
+					return fmt.Errorf("read frozen input %s: %w", name, err)
+				}
+				if found != refs[i] {
+					return fmt.Errorf("upload %s: the file changed after the entry was read", name)
+				}
+			} else if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
 				return fmt.Errorf("upload %s: %w", name, err)
 			}
 			return nil
@@ -680,6 +766,35 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 	return uploads, nil
 }
 
+// The receipt already hashes frozen copies. An older queue, a failed
+// retention renewal or a cold/missing blob falls back to the regular upload.
+func reuseFrozenInputs(ctx context.Context, c *client.Client, names []string, manifest contract.FileManifest, refs []contract.FileRef) {
+	for names := range slices.Chunk(names, contract.ReuseFilesLimit) {
+		want := make([]contract.FileRef, 0, len(names))
+		for _, name := range names {
+			if ref, ok := manifest[name]; ok {
+				want = append(want, ref)
+			}
+		}
+		if len(want) > 1 {
+			hits, err := c.ReuseFiles(ctx, want)
+			if err != nil {
+				return
+			}
+			confirmed := make(map[contract.FileRef]bool, len(hits))
+			for _, ref := range hits {
+				confirmed[ref] = true
+			}
+			for i, name := range names {
+				if ref := manifest[name]; confirmed[ref] {
+					refs[i] = ref
+				}
+			}
+		}
+		refs = refs[len(names):]
+	}
+}
+
 func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -697,12 +812,25 @@ func writeJSON(path string, v any) error {
 
 // follow waits for a job and fetches its outputs. Attached runs stream logs
 // unless summary mode is selected. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string) error {
+func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string, github *githubReport) error {
 	id := accepted.ID
 	logsOff := accepted.Spec.Logs == "none" || submitted.Logs == "none"
 	limit := summaryLogLimit(accepted.Spec, summaryLogLimit(submitted, outcomeBytes))
 	var cursor int64
 	var last contract.WaitState
+	if github != nil {
+		defer func() {
+			state := last.State
+			if !state.Terminal() {
+				state = accepted.State
+			}
+			if s.after != nil {
+				*s.after = func() { github.finish(ctx, state) }
+			} else {
+				github.finish(ctx, state)
+			}
+		}()
+	}
 	var progress waitProgress
 	retries := retryNotes{client: c, job: id}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
@@ -791,7 +919,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	if err != nil {
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 	}
-	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+	_, err = fmt.Fprintf(s.err, "%s. outputs verified: %d file(s) in %s\n", waitLine(last), n, out)
 	return err
 }
 
@@ -855,7 +983,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		if err != nil {
 			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 		}
-		_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+		_, err = fmt.Fprintf(s.err, "%s. outputs verified: %d file(s) in %s\n", waitLine(last), n, out)
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
@@ -863,6 +991,10 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
+		if errors.Is(err, author.ErrReturnedPathCollision) {
+			return recoveryError(exitInfra, "%s %s, but its files are not here: %s",
+				id, displayState(j.State), err)
+		}
 		return recoveryError(exitInfra, "%s %s, but its files are not here: %s\n%s", id, displayState(j.State), err, resumeRun(id, out))
 	}
 	if note != "" {
@@ -981,6 +1113,19 @@ func resumeRun(id, out string) string {
 		return "Resume with: " + command
 	}
 	return "Repeat the same run command to resume."
+}
+
+func waitForOriginal(f *flag.FlagSet, a *authority, id string) string {
+	c, err := a.client()
+	command := connectionCommand(f, c, "myce", "wait", id)
+	if command == "" || err != nil && (a.config != "" || a.joining != "") {
+		return "To get the original result, run myce wait " + id + " with the same queue and authentication options."
+	}
+	message := "To get the original result, run:\n" + command
+	if isSet(f, "token") {
+		message += "\nUse the same authentication."
+	}
+	return message
 }
 
 // detached recovers an interrupted submit whose reply may have been lost.
@@ -1107,9 +1252,13 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 	return nil
 }
 
-// Keep every original flag, including repeats and trials. Only rewrite
-// project flags and local paths affected by changing directories.
-func projectRetry(f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
+// Keep workload flags, including repeats and trials, and rebase local paths.
+// Rebuild the connection from the effective options.
+func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
+	const guidance = " Set the owning project in your original command and reuse its queue and authentication settings."
+	if isSet(f, "token") {
+		return guidance
+	}
 	rebase := func(word string) string {
 		if !move || word == "" {
 			return word
@@ -1131,9 +1280,11 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 		}
 		return abs
 	}
-	out := []string{"myce", "run", "--project", owner.Project}
+	out := appendConnectionFlags(f, []string{"myce", "run", "--project", owner.Project}, rebase)
+	if out == nil {
+		return guidance
+	}
 	flags := args[:len(args)-f.NArg()]
-	withToken := false
 	for i := 0; i < len(flags); i++ {
 		arg := flags[i]
 		if arg == "--" {
@@ -1150,10 +1301,7 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 			value = flags[i]
 		}
 		switch key {
-		case "project":
-			continue
-		case "token":
-			withToken = true
+		case "project", "queue", "config", "joining-file", "token":
 			continue
 		case "input", "reference":
 			_, statErr := os.Stat(value)
@@ -1168,10 +1316,10 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 				// A lock cannot be supplied from outside the new checkout.
 				// Keep the original checkout and change only its project.
 				if filepath.IsAbs(value) {
-					return projectRetry(f, args, root, owner, false)
+					return projectRetry(c, f, args, root, owner, false)
 				}
 			}
-		case "adapter", "config", "joining-file", "out":
+		case "adapter", "out":
 			value = rebase(value)
 		}
 		if joined {
@@ -1186,16 +1334,16 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 		command = author.RebaseCommand(root, command, rebase)
 	}
 	out = append(out, command...)
-	line := retryLine("", out)
-	if withToken && line != "" {
-		line = strings.Replace(line, "myce run ", `myce run --token "${MYCE_TOKEN:?set MYCE_TOKEN}" `, 1)
+	line := retryLine(c, "", out)
+	if line == "" {
+		return guidance
 	}
-	if !move || line == "" {
+	if !move {
 		return line
 	}
-	cd := retryLine("", []string{"cd", owner.Root})
+	cd := retryLine(c, "", []string{"cd", owner.Root})
 	if cd == "" {
-		return ""
+		return guidance
 	}
 	return cd + " && " + strings.TrimPrefix(line, " Try ")
 }

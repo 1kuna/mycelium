@@ -9,6 +9,20 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Send private workflow feedback
+
+```sh
+myce feedback <<'JSON'
+{"outcome":"Retrieve two finished jobs","observed":"I found the single-job result command first","impact":"I checked each job separately"}
+JSON
+```
+
+Use authenticated HTTPS for remote queues or HTTP on loopback. See
+`myce feedback --help` for fields and redaction guidance. A `received`
+receipt confirms queue storage. A `pending` receipt is saved locally and
+can be retried by a later report or `myce feedback flush` from the same
+account and queue profile.
+
 ## Review private workflow feedback
 
 On the queue's storage host, run `myce feedback review` as the queue service
@@ -801,7 +815,9 @@ machine that moves its own jobs.
 
 The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
 donor and find a new donor by themselves. `myce status` shows these jobs like
-any others.
+any others. If a guest fails a PATH probe, the worker retries it. If the
+failure persists, check the guest service from the worker account and
+keep the queued job ID. Placement can resume after a successful probe.
 
 - Before a job starts, its whole environment is on the Mac, and so is whatever
   jobs of its kind used elsewhere. A first job of a new kind may still fetch a
@@ -1485,7 +1501,9 @@ not a read. Ephemeral jobs and machines that keep no data never prefetch. Backgr
 At startup and hourly the worker brings the store back inside the
 reservation, retries outstanding demand and prunes abandoned staging.
 Staging asks the same sweep for room. A build with unresolved process custody
-stays in place.
+stays in place. If a worker reports `installer_stop_failed`, drain it and
+check that the installer processes are gone before clearing the hold. Use
+the machine and attempt IDs in the hold to trace the reservation.
 
 An interrupted uv install starts with an empty environment and reuses
 the finished package downloads. Public registry pins in `requirements.txt`
@@ -1615,10 +1633,24 @@ pending. Binary convergence continues independently.
 
 After the queue and every expected worker reach the release, the deploy
 script runs `myce skill install` with the signed CLI it just built. It uses
-the release account's default agent folders, including `CODEX_HOME`.
+the release account's default agent folders. Codex uses the shared
+`~/.agents/skills` folder, even with a custom `CODEX_HOME`. After a
+successful shared install, unedited managed copies in `~/.codex/skills` and
+`$CODEX_HOME/skills` move to backups. An edited or unmanaged copy or one
+with extra files stays in place, with a reason in the installer output.
+Passing a folder to `myce skill install DIR` acts on that folder alone.
 A warning and `skill_refresh: failed` in the receipt mean the release still
-succeeded. An edited or unmanaged copy can stop the installer before later
-copies are reached. Check all copies after a warning.
+succeeded. The installer tries every default folder, and reports any that
+need attention. The installer stages the complete new bundle before moving
+the old folder into the agent's backup directory under
+`~/.local/share/mycelium/skill-backups/`, outside the skill search path.
+Legacy replacement folders with a valid Mycelium marker move there on
+refresh. Retired pages leave the active copy with the backup. Changed or
+missing bundled files require an explicit `--replace`. Extra files move
+with the old copy to a permanent backup, and the installer prints its path.
+Finder's `.DS_Store` files and Python's `__pycache__` directories do not
+affect refresh or backup retention. The installer keeps the newest automatic
+backup, and backups from explicit replacements stay until you remove them.
 
 Worker updates run under service accounts and leave agent folders alone.
 Check other accounts, computers and custom folders separately.
@@ -1931,7 +1963,8 @@ identity, which it needed to become the queue. To make those useless:
 
 A machine that leaves gets nothing new. It deletes its copy when the queue tells
 it to. One that's cut off keeps the copy as it was then, and while its process
-still runs, the key to that copy.
+still runs, the key. Removing a machine doesn't change the key, so it opens later
+copies too. Step 4 changes it.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it

@@ -120,6 +120,7 @@ func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, 
 	ports := q.portAdvice
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
+	timing := newJobTiming(j, q.clock.Now())
 	var view contract.View
 	var observations []contract.Observation
 	var learnedPeaks learn.PoolPeaks
@@ -182,7 +183,7 @@ func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, 
 			out.Portability.Comparisons = lines
 		}
 	}
-	out, err = q.history(out, j.NewestSave(), lastGranted)
+	out, err = q.history(out, j.NewestSave(), lastGranted, &timing)
 	if err != nil {
 		return contract.Job{}, err
 	}
@@ -524,12 +525,14 @@ func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
 // history adds a job's stored attempts to its reply: the files failed
 // attempts kept, and the current attempt once it is no longer live. It
 // reads the job's own attempt rows through the job index, outside q.mu.
-func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int) (contract.Job, error) {
+func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int, timing *jobTiming) (contract.Job, error) {
 	if out.Attempt == 0 {
+		out.Timing = timing.result()
 		return out, nil
 	}
 	live := out.Machine != ""
 	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
+		timing.add(a)
 		if !live && a.Ref.Attempt == out.Attempt {
 			current(&out, ck, a)
 		}
@@ -570,6 +573,8 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 	slices.SortFunc(out.MemoryAttempts, func(a, b contract.AttemptMemory) int {
 		return a.Attempt - b.Attempt
 	})
+	out.Timing = timing.result()
+	out.PreemptionCount = out.Timing.Preemptions
 	return out, err
 }
 
@@ -581,6 +586,7 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.WorkerStartedAt = cur.WorkerStartedAt
 	out.ReleaseConfirmed = !cur.Live()
 	out.WorkerSetup, out.Disk, out.Beside, out.CPU = cur.WorkerSetup, cur.Disk, cur.Beside, cur.CPU
+	out.ResultTiming = cur.ResultTiming
 	out.EnvironmentView = cur.EnvironmentView
 	if out.EnvironmentView == nil && cur.Deletion != nil {
 		out.EnvironmentView = cur.Deletion.EnvironmentView
@@ -646,7 +652,25 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
 	}
+	q.displayPlacementReason(r, q.clock.Now())
 	return r
+}
+
+// displayPlacementReason labels only a machine that missed its sample deadline
+// during a queue delay. The planner and worker loss logic use the original facts.
+func (q *Queue) displayPlacementReason(r *contract.Reason, now time.Time) {
+	m := q.machines[r.Machine]
+	if r.Code != contract.ReasonMachineSilent || m == nil || m.lost || m.away || m.lastSeen.IsZero() {
+		return
+	}
+	allowance := m.allowance()
+	deadline := m.lastSeen.Add(allowance)
+	if now.After(deadline) && !deadline.Before(q.mu.lateFrom) && !deadline.After(q.mu.lateTo) && now.Sub(q.mu.lateTo) <= allowance {
+		r.Code = contract.ReasonQueueDelayed
+		r.Clears = "the queue receives a fresh worker check-in"
+		r.Next = "wait for the queue to catch up"
+		r.Detail = "the queue was late and needs a fresh worker check-in"
+	}
 }
 
 // late says what holds up an attempt that ended, or was told to, and should
@@ -752,6 +776,22 @@ func (q *Queue) readView(ctx context.Context, project func(time.Time, uint64, fu
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
 	v := contract.View{OpenedAt: q.openedAt, At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
+	var reasons map[string]contract.Reason
+	for id, reason := range q.plan.Reasons {
+		if reason.Code != contract.ReasonMachineSilent {
+			continue
+		}
+		q.displayPlacementReason(&reason, now)
+		if reason.Code == contract.ReasonQueueDelayed {
+			if reasons == nil {
+				reasons = maps.Clone(q.plan.Reasons)
+			}
+			reasons[id] = reason
+		}
+	}
+	if reasons != nil {
+		v.Plan.Reasons = reasons
+	}
 	// Look up kinds after unlock without exposing the evidence IDs or
 	// reading a newer policy. Writers replace the whole slice.
 	rows := q.approvals
@@ -969,6 +1009,7 @@ type waitSnapshot struct {
 	contract.WaitReply
 	// Defer attempt reads until after releasing q.mu.
 	diagnostics map[int]contract.AttemptRef
+	timings     map[int]jobTiming
 	outputs     map[int]contract.FileManifest
 }
 
@@ -979,7 +1020,7 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 		expired := row.ResultFiles.Expired
 		row.ResultFiles = waitResultFiles(files, expired, len(reply.Jobs) <= contract.WaitResultDetailsLimit)
 	}
-	if len(reply.diagnostics) > 0 {
+	if err == nil && len(reply.diagnostics) > 0 {
 		err = q.db.Read(func(tx *store.Tx) error {
 			for i, ref := range reply.diagnostics {
 				action, err := retainedAction(tx, ref)
@@ -987,6 +1028,21 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 					return err
 				}
 				reply.Jobs[i].Next = action
+			}
+			return nil
+		})
+	}
+	if err == nil && len(reply.timings) > 0 {
+		// Timing is diagnostic. An unreadable attempt must not hide a job's result.
+		_ = q.db.Read(func(tx *store.Tx) error {
+			for i, timing := range reply.timings {
+				row := &reply.Jobs[i]
+				if err := tx.Attempts("job = ?", []any{row.ID}, func(a *store.Attempt) error {
+					timing.add(a)
+					return nil
+				}); err == nil {
+					row.Timing = timing.result()
+				}
 			}
 			return nil
 		})
@@ -1037,6 +1093,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 	now := q.clock.Now()
 	reply.QueueTime = now
 	reply.Jobs = make([]contract.WaitState, 0, len(ids))
+	details := len(ids) <= contract.WaitResultDetailsLimit
 	moved := false
 	for _, id := range ids {
 		j, err := q.find(id)
@@ -1060,10 +1117,32 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			reply.diagnostics[len(reply.Jobs)] = contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
 		}
 		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, now), ExpectedMinutes: j.Spec.ExpectedMinutes}
-		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
+		a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+		if a != nil {
 			s.StartedAt = a.StartedAt
 		}
-		if j.Revision > after[j.ID] {
+		timing := newJobTiming(j, now)
+		seen := after[j.ID]
+		if rev, ok := after[id]; ok {
+			seen = rev
+		}
+		changed := j.Revision > seen
+		if details && (seen == 0 || changed) && j.Starts > 0 && (timing.lastGranted != 1 || a == nil) {
+			if reply.timings == nil {
+				reply.timings = make(map[int]jobTiming)
+			}
+			reply.timings[len(reply.Jobs)] = timing
+		}
+		if a != nil {
+			timing.add(a)
+		}
+		switch {
+		case j.Starts == 0 || timing.lastGranted == 1 && a != nil:
+			s.Timing = timing.result()
+		default:
+			s.Timing = &timing.timing
+		}
+		if changed {
 			moved = true
 		}
 		reply.Jobs = append(reply.Jobs, s)

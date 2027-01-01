@@ -13,13 +13,15 @@ on:
       - 'apps/windows-tray/**'
       - 'clients/python/**'
       - 'examples/**'
+      - 'scripts/agent-usage.py'
       - 'scripts/build-personal-windows.ps1'
-      - 'scripts/gate-checks.sh'
-      - 'scripts/gate-related.py'
-      - 'scripts/gate-expected-skips.txt'
-      - 'scripts/gate-test-*'
+      - 'scripts/check-doc-links.py'
+      - 'scripts/dev.*'
+      - 'scripts/gate*'
+      - 'scripts/go-test-profile.sh'
+      - 'scripts/myce-ci.sh'
+      - 'scripts/test-*.py'
       - 'scripts/v7-deploy.py'
-      - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -77,8 +79,8 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Verify command replay, planning and clock use
-        run: go test -count=1 ./v7/core -run '^Test(CommandExecutorReplay|CommandPlanning|ClockLint)$'
+      - name: Verify clock use
+        run: go test -count=1 ./v7/core -run '^TestClockLint$'
       - name: Check offline smoke under the hosted runner's default namespace policy
         run: &offline-smoke go test -v -race -count=1 ./v7/author ./v7/cli -run '^Test(CLIGolden|.*Smoke.*)$'
       - name: Install Mycelium using a real Linux user service manager
@@ -114,7 +116,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/scenario -run '^Test(PackageBuildCannotReadRunningJobFiles|WorkerCleanupPreservesMountedFiles|WorkerRetriesResultAfterFullUploadVolume)$' -timeout=3m
-          go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
+          go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
           go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
       - name: Exercise npm package views with memory accounting
         if: github.event_name == 'pull_request'
@@ -169,8 +171,17 @@ jobs:
           cache: false
       - if: github.event_name == 'pull_request'
         id: select
+        shell: bash
         run: |
-          python3 scripts/test-gate-related.py
+          if git diff --quiet HEAD^1 HEAD -- scripts .github/workflows/main-quick.yml; then
+            python3 scripts/test-gate-related.py
+          else
+            for test in scripts/test-*.py; do
+              echo "::group::$test"
+              python3 "$test"
+              echo "::endgroup::"
+            done
+          fi
           python3 scripts/gate-related.py --pr-jobs HEAD^1 | tee -a "$GITHUB_OUTPUT"
 
   apple-git:

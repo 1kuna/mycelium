@@ -178,6 +178,37 @@ func (l *raftLog) noted() (*raft.SnapshotMeta, error) {
 	return at, json.Unmarshal(raw[:end], at)
 }
 
+// members is the newest list of them here and its entry, which raft doesn't
+// tell: the Index of its GetConfiguration is always 0.
+func (l *raftLog) members() ([]raft.Server, uint64, error) {
+	servers, index, err := l.changed()
+	if err != nil || index != 0 {
+		return servers, index, err
+	}
+	at, err := l.noted()
+	if err != nil || at == nil {
+		return nil, 0, err
+	}
+	return at.Configuration.Servers, at.ConfigurationIndex, nil
+}
+
+// changed is what the last entry about members says, or 0 if none is kept.
+func (l *raftLog) changed() ([]raft.Server, uint64, error) {
+	var i uint64
+	var e raft.Log
+	err := l.db.QueryRow("SELECT i FROM log WHERE kind=? ORDER BY i DESC LIMIT 1", raft.LogConfiguration).Scan(&i)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, nil
+	}
+	if err == nil {
+		err = l.GetLog(i, &e)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return raft.DecodeConfiguration(e.Data).Servers, i, nil
+}
+
 // has reports whether the log holds this very entry.
 func (l *raftLog) has(i, term uint64) (bool, error) {
 	was, err := l.term(i)

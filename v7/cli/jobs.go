@@ -46,6 +46,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if *project != "" && (f.NArg() > 0 || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
 		return errors.New("usage: myce status --project PROJECT [--since DURATION]")
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -161,6 +162,12 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 					return err
 				}
 				continue
+			}
+			if !j.State.Terminal() {
+				j.Hold = resumeHold(ctx, c, j.Hold)
+				for i := range j.PieceHolds {
+					j.PieceHolds[i].Hold = *resumeHold(ctx, c, &j.PieceHolds[i].Hold)
+				}
 			}
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
@@ -380,13 +387,20 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 }
 
 // A single job can get many revisions while waiting for the same resources.
-type waitProgress struct{ waiting, running, announced bool }
+type waitProgress struct {
+	waiting, announced bool
+	starts             int
+}
 
 func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 	if w.State == contract.StateRunning && w.StartedAt != nil {
-		if !p.running {
-			p.running = true
-			p.line(out, w.ID+" running")
+		starts := 1
+		if w.Timing != nil {
+			starts = max(starts, w.Timing.CommandStarts)
+		}
+		if starts > p.starts {
+			p.starts = starts
+			p.line(out, clauses(" ", w.ID+" running", timingText(w.State, "", w.Timing)))
 		}
 		return
 	}
@@ -454,11 +468,13 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if !*verbose {
 		a.err = io.Discard
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return &exitError{2, err}
 	}
 	var succeeded []string
+	var timedSuccesses []string
 	resultFiles := map[string]*contract.WaitResultFiles{}
 	var ended []outcome
 	var endStates []contract.WaitState
@@ -473,6 +489,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
+			if timing := timingText(w.State, "", w.Timing); timing != "" {
+				timedSuccesses = append(timedSuccesses, w.ID+" succeeded "+timing)
+			}
 			if *outDir == "" && w.ResultFiles != nil {
 				resultFiles[w.ID] = w.ResultFiles
 			}
@@ -530,6 +549,13 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	verdict := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
 	if len(succeeded) == 1 && !failed && f.NArg() == 1 {
 		verdict = succeeded[0] + " succeeded"
+		if len(timedSuccesses) != 0 {
+			verdict = timedSuccesses[0]
+		}
+	} else if !*verbose {
+		for _, line := range timedSuccesses {
+			fmt.Fprintln(s.err, line)
+		}
 	}
 	outcome := verdict
 	sources := author.JobSources(f.Args())
@@ -664,7 +690,7 @@ func waitFailure(w contract.WaitState) string {
 	for _, piece := range w.PieceHolds {
 		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), oneLine(endedHold(piece.Hold))))
 	}
-	return w.ID + " " + clauses("; next: ", clauses(". ", displayState(w.State), reason), oneLine(w.Next))
+	return w.ID + " " + clauses("; next: ", clauses(". ", clauses(" ", displayState(w.State), timingText(w.State, "", w.Timing)), reason), oneLine(w.Next))
 }
 
 // waitIntervention ends a compact wait early: jobs need a fix, or only
@@ -692,7 +718,7 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			detail := clauses("; next: ", oneLine(h.Summary()), h.Next)
 			if h.Code == contract.ReasonCantRunAnywhere {
 				if tool := unavailableJobTool(h.Detail); tool != "" {
 					detail = "No available worker can run this job with " + tool + "."
@@ -732,7 +758,9 @@ func unavailableJobTool(detail string) string {
 func resultRecovery(id string, err error) string {
 	next := "retry myce result " + id + " --out DIR"
 	var result *resultError
-	if errors.As(err, &result) && result.code == contract.CodeResultExpired {
+	if errors.Is(err, author.ErrReturnedPathCollision) {
+		next = "use myce result " + id + " --out DIR on a filesystem that distinguishes both names"
+	} else if errors.As(err, &result) && result.code == contract.CodeResultExpired {
 		next = "look for an earlier download or rerun the job with a new key"
 	}
 	return fmt.Sprintf("%s output retrieval: %s; next: %s", id, oneLine(err.Error()), next)
@@ -764,8 +792,20 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			if !strings.HasPrefix(w.ID, ids[i]) {
 				return fmt.Errorf("wait reply names %q for requested ID %q", w.ID, ids[i])
 			}
+			if !w.State.Terminal() {
+				w.Hold = resumeHold(ctx, c, w.Hold)
+				for i := range w.PieceHolds {
+					w.PieceHolds[i].Hold = *resumeHold(ctx, c, &w.PieceHolds[i].Hold)
+				}
+			}
 			if !ended[w.ID] { // a prefix and the full ID can name one job
-				line := waitLine(w)
+				// Compare stable facts. Running durations change on every read.
+				untimed := w
+				untimed.Timing = nil
+				line := waitLine(untimed)
+				if w.Timing != nil {
+					line += fmt.Sprintf(" %d", w.Timing.CommandStarts)
+				}
 				if err := observe(w, shown[w.ID] != line); err != nil {
 					return err
 				}
@@ -1044,6 +1084,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	if *after < 0 {
 		return errors.New("logs --after must be nonnegative")
 	}
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1443,16 +1484,18 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {
+	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source, sub.Receipt != ""); err != nil {
 		return err
 	}
 	job, err := c.Submit(ctx, sub.Spec, *target)
 	if err != nil {
 		return err
 	}
+	freshKey := ""
 	if sub.Spec.SubmissionKey != "" {
-		terminalSubmission(s.err, job, "a new submission_key in the YAML")
+		freshKey = "a new submission_key in the YAML"
 	}
+	submissionNotice(s.err, job, sub.Spec, freshKey)
 	_ = printPortability(s.err, job.Portability)
 	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)

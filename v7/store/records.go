@@ -41,6 +41,9 @@ type Job struct {
 	Fingerprint          string            `json:"fingerprint,omitempty"`
 	Notify               string            `json:"notify,omitempty"` // completion target (--notify)
 
+	// LockTargets is frozen during admission. Old jobs have no inferred restriction.
+	LockTargets []contract.ExecutionTarget `json:"lock_targets,omitempty"`
+
 	Attempt         int       `json:"attempt"`                // current attempt
 	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
 	Starts          int       `json:"starts"`
@@ -64,7 +67,8 @@ type Job struct {
 	OutputLosses    int    `json:"output_losses,omitempty"` // attempts whose outputs could not be read
 	RAMProbeTried   bool   `json:"ram_probe_tried,omitempty"`
 	RAMProbeFloor   uint64 `json:"ram_probe_floor,omitempty"`
-	MemoryKills     int    `json:"memory_kills,omitempty"` // runs in a row that the kernel killed for memory
+	LostOverRAM     bool   `json:"lost_over_ram,omitempty"` // a unified GPU attempt was lost after exceeding its RAM grant
+	MemoryKills     int    `json:"memory_kills,omitempty"`  // runs in a row that the kernel killed for memory
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`
@@ -317,6 +321,7 @@ type Attempt struct {
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
+	ResultTiming      *contract.ResultTiming       `json:"result_timing,omitempty"`
 	Disk              *contract.DiskUse            `json:"disk,omitempty"`
 	Beside            *contract.Load               `json:"beside,omitempty"`
 	CPU               *contract.CPUUse             `json:"cpu,omitempty"`

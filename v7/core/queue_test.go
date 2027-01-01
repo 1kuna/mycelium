@@ -1062,12 +1062,19 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 		t.Fatalf("normal work for idle time only: %v", err)
 	}
 	s.Preemptible, s.ReplicaSpare = false, false
-	s.JobPriority = "low"
+	s.Class, s.Priority = s.EffectiveClass(), "low"
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_priority_invalid" {
 		t.Fatalf("unsafe low: %v", err)
 	}
 	s.Preemptible, s.ReplicaSpare = true, true
 	j := e.submit(s)
+	if j.Spec.Class != s.Class || j.Spec.JobPriority != "low" {
+		t.Fatalf("scheduling spelling changed class or priority: %+v", j.Spec)
+	}
+	s.Priority, s.JobPriority = "", "low"
+	if got := e.submit(s); got.ID != j.ID {
+		t.Fatalf("canonical spelling created a second job: %s != %s", got.ID, j.ID)
+	}
 	req := contract.PriorityRequest{Project: "other", Priority: "urgent"}
 	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); code(err) != "job_project_mismatch" {
 		t.Fatalf("wrong owner: %v", err)
@@ -3116,6 +3123,144 @@ func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 	if got := e.job(j.ID); got.Attempt != 1 || got.Starts != 0 || got.Losses != 0 || !got.ReleaseConfirmed {
 		t.Fatalf("unsafe grant not retired cleanly: %+v", got)
 	}
+}
+
+func TestEnvironmentCoverageAcrossPlacement(t *testing.T) {
+	t.Parallel()
+	linux := inventory
+	mac := inventory
+	mac.Kind.OS, mac.Kind.Arch, mac.Sandbox = "darwin", "arm64", []string{"seatbelt"}
+	for _, tc := range []struct {
+		name           string
+		backend, lock  string
+		files          map[string][]byte
+		linuxOK, macOK bool
+	}{
+		{"uv", "uv", "uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\nsupported-markers = [\"sys_platform == 'darwin' and platform_machine == 'arm64'\"]"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1.0'"),
+		}, false, true},
+		{"unknown uv", "uv", "uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\nsupported-markers = [\"python_version >= '3.12'\"]"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1.0'"),
+		}, true, true},
+		{"pixi", "pixi", "pixi.lock", map[string][]byte{
+			"pixi.toml": []byte("[workspace]\nplatforms = ['linux-64']"),
+			"pixi.lock": []byte("version: 7\nenvironments: {}\npackages: []"),
+		}, true, false},
+		{"node", "npm", "package-lock.json", map[string][]byte{
+			"package.json":      []byte("{}"),
+			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+			"pixi.toml":         []byte("[workspace]"),
+			"pixi.lock":         []byte("version: 7\nenvironments: {default: {packages: {linux-64: []}}}\npackages: []"),
+		}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec("true")
+			s.Environment = contract.Environment{Backend: tc.backend, LockFile: tc.lock, Files: tc.files}
+			if tc.backend == "uv" {
+				s.Environment.Python = "3.12"
+			}
+			variants, err := buildenv.Variants(s, nil)
+			must(t, err)
+			buildenv.ApplyLockTargets(variants, buildenv.FrozenLockTargets(s))
+			j := contract.JobView{ID: "job", Project: s.Project, Class: s.EffectiveClass(), State: contract.StateQueued,
+				Ready: true, Queued: t0, Variants: variants, Work: "fixture"}
+			for _, laptop := range []struct {
+				inv  contract.Inventory
+				want bool
+			}{{linux, tc.linuxOK}, {mac, tc.macOK}} {
+				t.Run(laptop.inv.Kind.OS, func(t *testing.T) {
+					m := contract.MachineView{ID: "laptop", Inventory: laptop.inv, Fresh: true, Lending: true, Role: "node",
+						Sample: contract.Sample{At: t0, FreeCPUs: 8,
+							Pools: []contract.Pool{{Name: "ram", CapacityBytes: laptop.inv.RAMBytes, FreeBytes: 30 << 30}}}}
+					snapshot := contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}}
+					preview := previewSpec(t, contract.View{At: t0, Machines: snapshot.Machines}, s)
+					if len(preview.Targets) != 1 || preview.Targets[0].Eligible != laptop.want {
+						t.Fatalf("preview: %+v", preview)
+					}
+					planner := pour.New()
+					plan := planner.Plan(snapshot)
+					if (len(plan.Starts) == 1) != laptop.want {
+						t.Fatalf("plan starts: %+v, reasons: %+v", plan.Starts, plan.Reasons)
+					}
+					if got := allowsEnvironment(&m.Inventory, variants[0]); got != laptop.want {
+						t.Fatalf("environment admission = %v, want %v", got, laptop.want)
+					}
+					start := contract.Start{Job: j.ID, Variant: 0, Machine: m.ID}
+					if laptop.want {
+						start = plan.Starts[0]
+					}
+					delivery := planner.(contract.Deliverer).Delivery(t0, snapshot.Policy, m, snapshot.Jobs)
+					if reason, _ := delivery.Check(start); (reason == "") != laptop.want ||
+						!laptop.want && reason != preview.Targets[0].Reason {
+						t.Fatalf("delivery %q disagreed with preview %q", reason, preview.Targets[0].Reason)
+					}
+
+					// Check the same route when it needs an isolated build
+					// before a grant and the worker can prepare it.
+					cold := j
+					cold.Variants = slices.Clone(variants)
+					image := *cold.Variants[0].Environment
+					image.ImageKey = image.Key
+					cold.Variants[0].Environment = &image
+					m.Inventory.IsolatedEnvironmentBuilds = "ready"
+					m.Prewarm, m.SetupPermits = true, 1
+					m.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+						TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 80 << 30, LentBytes: 100 << 30}}
+					snapshot.Machines[0], snapshot.Jobs[0] = m, cold
+					coldPlan := planner.Plan(snapshot)
+					delivery = planner.(contract.Deliverer).Delivery(t0, snapshot.Policy, m, snapshot.Jobs)
+					if built, staged := coldPlan.Build(m.ID, image.Key) != nil, delivery.CanStage(cold, image.Key); built != laptop.want || staged != laptop.want {
+						t.Fatalf("preparation planned=%v deliverable=%v, want %v", built, staged, laptop.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := spec("true")
+	s.Environment = contract.Environment{Backend: "pixi", LockFile: "pixi.lock", Files: map[string][]byte{
+		"pixi.toml": []byte("[workspace]\nplatforms = ['osx-arm64']"),
+		"pixi.lock": []byte("version: 7\nenvironments: {}\npackages: []"),
+	}}
+	oldSpec, err := s.PrepareJob()
+	must(t, err)
+	old := &store.Job{ID: "before-upgrade", Spec: oldSpec, State: contract.StateQueued, Queued: t0, WaitingSince: t0}
+	must(t, e.q.write(func(tx *store.Tx) error { return tx.PutJob(old) }))
+	e.cfg.Variants = buildenv.Variants
+	e.reopen()
+
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	s.SubmissionKey = "platform-coverage"
+	job := e.submit(s)
+	linux := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	check := func() {
+		t.Helper()
+		e.q.mu.RLock()
+		defer e.q.mu.RUnlock()
+		for _, id := range append([]string{job.ID}, e.q.jobs[job.ID].Children...) {
+			vs := e.q.variants[id]
+			if len(vs) != 1 || vs[0].EnvironmentBlocker(linux) == "" || vs[0].EnvironmentBlocker(mac) != "" {
+				t.Fatalf("wrong frozen coverage for %s: %+v", id, vs)
+			}
+		}
+		vs := e.q.variants[old.ID]
+		if len(vs) != 1 || vs[0].EnvironmentBlocker(linux) != "" || vs[0].EnvironmentBlocker(mac) != "" {
+			t.Fatalf("legacy job eligibility changed: %+v", vs)
+		}
+	}
+	check()
+	e.reopen()
+	if retry := e.submit(s); retry.ID != job.ID {
+		t.Fatalf("restored submission key changed %s to %s", job.ID, retry.ID)
+	}
+	check()
 }
 
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {

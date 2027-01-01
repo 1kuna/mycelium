@@ -306,7 +306,7 @@ func queueRole(args []string) error {
 			allow, cfg.FileStore = n.NotifyAllow, at.SharedStore(n.NASRoot, settings.Store)
 			member.Package.Settings = settings
 		}
-		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.Shadow = n.FileRetention, allow, n.Planner, n.Shadow
+		cfg.Retention, cfg.NotifyAllow = n.FileRetention, allow
 		q, err = at.Open(cfg)
 		return err
 	})

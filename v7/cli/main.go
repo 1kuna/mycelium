@@ -49,6 +49,7 @@ Run myce COMMAND --help for command options.`
 type stdio struct {
 	in       io.Reader
 	out, err io.Writer
+	after    *func() // optional work after Main prints the command result
 }
 
 type command func(ctx context.Context, s stdio, args []string) error
@@ -88,7 +89,13 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signalContext()
 	defer stop()
-	err := cmd(ctx, stdio{stdin, stdout, stderr}, args[1:])
+	var after func()
+	defer func() {
+		if after != nil {
+			after()
+		}
+	}()
+	err := cmd(ctx, stdio{stdin, stdout, stderr, &after}, args[1:])
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
 	}

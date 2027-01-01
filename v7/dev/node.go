@@ -49,8 +49,6 @@ type QueueConfig struct {
 	Retention        time.Duration // file retention, 72 h by default; 0 keeps everything
 	NASRoot          string        // shared inputs, when set
 	Hook             string        // health hook executable
-	Planner          string        // ignored legacy setting
-	Shadow           string        // ignored legacy setting
 	PlanRecordingDir string        // optional private directory for replay inputs
 	NotifyAllow      []string      // receivers besides public HTTPS
 	API              api.Options
@@ -100,13 +98,6 @@ func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 
 func (n *QueueNode) open() error {
 	cfg := n.cfg
-	if cfg.Planner != "" {
-		log.Printf("queue: planner %q is ignored, using pour", cfg.Planner)
-	}
-	if cfg.Shadow != "" {
-		log.Printf("queue: shadow planner %q is ignored", cfg.Shadow)
-	}
-
 	local := filepath.Dir(cfg.DB)
 
 	if err := cfg.FileStore.validate(local); err != nil {
@@ -138,6 +129,8 @@ func (n *QueueNode) open() error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.Queue.FileReused(ctx, ref)
+	}), files.OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
+		return n.Queue.ReuseFiles(ctx, refs, present)
 	}))
 	if err != nil {
 		return err
@@ -357,10 +350,13 @@ func (n *QueueNode) Run(ctx context.Context) (err error) {
 			if ctx.Err() == nil {
 				return err
 			}
-		case <-clock.After(tickEvery):
+		case scheduled := <-clock.After(tickEvery):
 			// A tick is periodic and idempotent: a failed one is retried by
 			// the next instead of taking the queue down.
-			if err := n.Queue.Tick(ctx); err != nil && ctx.Err() == nil {
+			if _, real := clock.(contract.SystemClock); !real {
+				scheduled = clock.Now() // deliberate clock advances are not server delays
+			}
+			if err := n.Queue.TickAt(ctx, scheduled); err != nil && ctx.Err() == nil {
 				log.Printf("queue: tick failed, retrying: %v", err)
 			}
 		}
@@ -514,6 +510,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 				checkLaunch = checker.CheckLaunch
 			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
+		} else {
+			runtime.AwaitSandbox()
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
@@ -620,4 +618,4 @@ type imageShare struct {
 
 func (i imageShare) Machine() string { return i.machine }
 
-func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.AdoptArchive(ctx, f) }

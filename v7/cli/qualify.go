@@ -56,7 +56,7 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 			return errors.New("missing or invalid trial identity, update the queue before qualification")
 		}
 		if len(ids) == 0 {
-			opts.uploads, err = upload(ctx, c, &base, sub.LocalInputs, sub.Source)
+			opts.uploads, err = upload(ctx, c, &base, sub.LocalInputs, sub.Source, sub.Receipt != "")
 			if err != nil {
 				return err
 			}

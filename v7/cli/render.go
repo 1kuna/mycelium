@@ -1,18 +1,89 @@
 package cli
 
 import (
+	"cmp"
+	"context"
+	"flag"
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
 
 func clauses(sep string, parts ...string) string {
 	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), sep)
+}
+
+type recoveryFlagsKey struct{}
+
+// connectionCommand carries the caller's queue selection to another subcommand.
+func connectionCommand(f *flag.FlagSet, c *client.Client, args ...string) string {
+	args = appendConnectionFlags(f, args, nil)
+	if args == nil {
+		return ""
+	}
+	return safeRetryWords(c, args)
+}
+
+// Append only effective connection options. Authentication tokens stay local.
+func appendConnectionFlags(f *flag.FlagSet, args []string, rebase func(string) string) []string {
+	if isSet(f, "queue") {
+		address := f.Lookup("queue").Value.String()
+		u, err := url.Parse(address)
+		if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return nil
+		}
+	}
+	for _, option := range []string{"queue", "config", "joining-file"} {
+		if isSet(f, option) {
+			value := f.Lookup(option).Value.String()
+			if rebase != nil && option != "queue" {
+				value = rebase(value)
+			}
+			if strings.ContainsFunc(value, func(r rune) bool {
+				return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+			}) {
+				return nil
+			}
+			args = append(args, "--"+option, value)
+		}
+	}
+	return args
+}
+
+// Finish the next-step text here, so rendering never rewrites quoted arguments.
+func resumeHold(ctx context.Context, c *client.Client, h *contract.Hold) *contract.Hold {
+	if h == nil {
+		return nil
+	}
+	code := cmp.Or(h.Code, h.Kind)
+	hold := *h
+	if code != contract.ReasonPaused && code != contract.ReasonNeedsYou {
+		hold.Next = oneLine(h.Next)
+		return &hold
+	}
+	hold.Next = "resume the pause using the same queue and authentication"
+	if code == contract.ReasonNeedsYou {
+		hold.Next = "fix the inputs or checkpoint, then " + hold.Next
+	}
+	f, ok := ctx.Value(recoveryFlagsKey{}).(*flag.FlagSet)
+	if !ok || isSet(f, "token") || !simpleWord.MatchString(h.ResumeJob) || strings.HasPrefix(h.ResumeJob, "-") {
+		return &hold
+	}
+	if command := connectionCommand(f, c, "myce", "resume", h.ResumeJob); command != "" {
+		hold.Next = command
+		if code == contract.ReasonNeedsYou {
+			hold.Next = "fix the inputs or checkpoint, then run " + command
+		}
+	}
+	return &hold
 }
 
 func endedHold(h contract.Hold) string {
@@ -34,7 +105,7 @@ func jobReason(j contract.Job) (reason, next string) {
 		return clauses(". ", j.Reason, strings.ReplaceAll(c.DetailCode, "_", " ")), ""
 	}
 	if reason, next := j.RefusedResult(); reason != "" && j.State == contract.StateSucceeded {
-		return reason, next
+		return reason, oneLine(next)
 	}
 	if j.Stall != nil {
 		return j.Stall.String(), j.Stall.Action(j.ID)
@@ -62,7 +133,35 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
-	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning))
+	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning), setupPhaseText(j.WorkerSetup))
+}
+
+func setupPhaseText(setup *contract.WorkerSetup) string {
+	if setup == nil {
+		return ""
+	}
+	const slow = 2 * time.Second
+	var lines []string
+	if in := setup.Phases.SlowestInput; seconds(setup.StagingSeconds) >= slow && in.Total > 0 {
+		size := ""
+		if in.Bytes > 0 {
+			size = fmt.Sprintf(", %.2f MB", float64(in.Bytes)/1e6)
+		}
+		fetch := "fetch/verify"
+		if in.Tree {
+			fetch = "fetch/verify/build"
+		}
+		lines = append(lines, fmt.Sprintf("Staging %s (slowest input %s%s, cache wait %s, %s %s)",
+			span(seconds(setup.StagingSeconds)), in.Total.Round(time.Millisecond), size,
+			in.Wait.Round(time.Millisecond), fetch, in.Fetch.Round(time.Millisecond)))
+	}
+	env := setup.Phases.Environment
+	if env.Wait+env.Install+env.Activate+env.Publish >= slow {
+		lines = append(lines, fmt.Sprintf("Environment (build wait %s, download/install %s, activation %s, publish %s)",
+			env.Wait.Round(time.Millisecond), env.Install.Round(time.Millisecond),
+			env.Activate.Round(time.Millisecond), env.Publish.Round(time.Millisecond)))
+	}
+	return strings.Join(lines, ". ")
 }
 
 func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) string {
@@ -75,6 +174,9 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
 	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), duration), attempt), j.Machine)
+	if timing := timingText(j.State, j.Machine, j.Timing); timing != "" {
+		head = jobVerdict(j.State, j.ExitCode) + " " + timing
+	}
 	if j.State == contract.StateRunning && j.StartedAt != nil && reason == idleWords[j.State] {
 		reason = ""
 	}
@@ -105,7 +207,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 	if j.Spec.JobPriority != "" && j.Spec.JobPriority != "normal" {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
-	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	parts := []string{head, clauses("; next: ", oneLine(reason), next)}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
 		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))
 	}
@@ -130,7 +232,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 		if j.State.Terminal() {
 			detail = "last wait: " + oneLine(endedHold(group.Hold))
 		} else {
-			detail = clauses("; next: ", detail, oneLine(group.Hold.Next))
+			detail = clauses("; next: ", detail, group.Hold.Next)
 		}
 		parts = append(parts, fmt.Sprintf("%d %s: %s", group.Count, plural(group.Count, "piece"), detail))
 	}
@@ -141,10 +243,51 @@ func detailedWait(s contract.WaitState) string {
 	return clauses(". ", waitLine(s), strings.Join(s.VariantAdvice, " "))
 }
 
-// Compare the reason and next step, without a ticking clock or placement suggestions.
 func waitLine(s contract.WaitState) string {
-	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, Stall: s.Stall}, s.NoStartRecorded, "")
+	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, Stall: s.Stall, ExitCode: s.ExitCode, Timing: s.Timing}, s.NoStartRecorded, "")
 	return s.ID + " " + clauses("; next: ", line, s.Next)
+}
+
+func jobVerdict(state contract.JobState, code *int) string {
+	head := displayState(state)
+	if code != nil && *code != 0 {
+		head += fmt.Sprintf(" with exit code %d", *code)
+	}
+	return head
+}
+
+func timingText(state contract.JobState, machine string, t *contract.JobTiming) string {
+	if t == nil || t.CommandStarts == 0 {
+		return ""
+	}
+	if t.CommandStarts == 1 && (t.LastRunSeconds == nil ||
+		t.ElapsedSeconds-*t.LastRunSeconds < max(1, *t.LastRunSeconds)) {
+		return "" // keep the short line when the command was most of the wait
+	}
+	since := " since it was sent"
+	if state.Terminal() {
+		since = " after it was sent"
+	}
+	run := ""
+	if t.LastRunSeconds != nil {
+		label := "last run"
+		if t.CommandStarts == 1 {
+			label = "ran"
+		}
+		if state == contract.StateRunning {
+			label = "current run"
+		}
+		run = clauses(" on ", label+" "+seconds(*t.LastRunSeconds).Round(time.Second).String(), machine)
+	}
+	elapsed := seconds(t.ElapsedSeconds).Round(time.Second).String() + since
+	if t.CommandStarts == 1 {
+		return clauses(" · ", elapsed, run)
+	}
+	starts := fmt.Sprintf("started %d times", t.CommandStarts)
+	if t.InterruptedSeconds != nil {
+		starts += ", " + seconds(*t.InterruptedSeconds).Round(time.Second).String() + " lost to interruptions"
+	}
+	return clauses(" · ", elapsed, run, starts)
 }
 
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }

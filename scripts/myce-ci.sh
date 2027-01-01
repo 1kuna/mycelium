@@ -183,9 +183,8 @@ for i in "${!entries[@]}"; do
   fi
 done
 
-failed=0
-for i in "${!entries[@]}"; do
-  pid=${pids[i]}
+collect_result() {
+  local i=$1 pid=${pids[$1]} code job state
   # An interrupted shell wait resumes only to collect the same child.
   while :; do
     code=0
@@ -227,5 +226,21 @@ for i in "${!entries[@]}"; do
   esac
   [[ $code == 0 ]] || failed=1
   report "$sha ${entries[i]}: $state; job ${job:-none}"
+}
+
+failed=0
+remaining=${#entries[@]}
+while (( remaining > 0 )); do
+  # Bash 3.2 has no wait -n. Read the shell's job table so a slow entry
+  # cannot delay reporting a finished one.
+  live=$(jobs -pr; jobs -ps)
+  for i in "${!pids[@]}"; do
+    [[ $'\n'$live$'\n' == *$'\n'"${pids[i]}"$'\n'* ]] && continue
+    collect_result "$i"
+    remaining=$((remaining - 1))
+  done
+  if (( remaining > 0 )); then
+    sleep 0.2
+  fi
 done
 exit "$((failed || stopped))"

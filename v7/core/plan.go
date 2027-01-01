@@ -669,6 +669,12 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
+	v.LostOverRAM, v.ResidentStage = j.LostOverRAM, pipelineResident(j)
+	if s.WallTime != "" {
+		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
+			v.WallTime = d
+		}
+	}
 	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.PlacementCost = s.PlacementCost
@@ -758,11 +764,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.YieldTo, v.CarryTo, v.CutOff = j.YieldTo, j.CarryTo, j.CutOff
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
-	if s.WallTime != "" {
-		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
-			v.WallTime = d
-		}
-	}
 	if !v.Ready {
 		v.Upstream = q.producer(j)
 	}
@@ -772,8 +773,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 			break
 		}
 	}
-	if pipelineResident(j) {
-		v.ResidentStage = true
+	if v.ResidentStage {
 		v.Stage = j.Pipeline.Index
 	}
 	v.Reason = coreReason(j)
@@ -899,22 +899,20 @@ func ownFiles(j *store.Job) (*contract.SharedFiles, contract.FileManifest) {
 // coreReason describes an explicit pause or a pause already recorded by an
 // older release. Every other wait comes from the plan.
 func coreReason(j *store.Job) *contract.Reason {
-	switch {
-	case j.State == contract.StatePaused && j.NeedsYou != "":
-		return &contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Clears: "the job's inputs or checkpoint are fixed and it is resumed",
-			Next: "fix the job, then myce resume " + j.ID, Detail: j.NeedsYou}
-	case j.State == contract.StatePaused:
-		next := "myce resume " + j.ID
-		var detail string
-		if j.Pause != nil && j.Pause.Parent != "" {
-			next = "myce resume " + j.Pause.Parent
-		}
-		if j.Pause != nil {
-			detail = j.Pause.Reason
-		}
-		return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed", Next: next, Detail: detail}
+	if j.State != contract.StatePaused {
+		return nil
 	}
-	return nil
+	target, detail := j.ID, ""
+	if j.Pause != nil {
+		target = cmp.Or(j.Pause.Parent, target)
+		detail = j.Pause.Reason
+	}
+	if j.NeedsYou != "" {
+		return &contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Clears: "the job's inputs or checkpoint are fixed and it is resumed",
+			Next: "fix the job, then myce resume " + j.ID, ResumeJob: target, Detail: j.NeedsYou}
+	}
+	return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed",
+		Next: "myce resume " + target, ResumeJob: target, Detail: detail}
 }
 
 // fillEstimates asks the estimator about every route.

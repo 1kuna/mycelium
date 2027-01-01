@@ -95,6 +95,14 @@ On Linux without a user service manager, add `--foreground` to each install
 command. Start the queue and worker in separate terminals with the commands
 each install prints. Keep those terminals open while the hub is in use.
 
+Run `./myce status --sections machines` to see each worker's startup checks.
+`isolated_python_builds` shows whether the worker can isolate Python package
+builds, or gives the missing prerequisite. `npm_cache_protection` shows
+whether it can keep a shared npm cache read-only. On Linux, these features
+require [bubblewrap](docs/native-isolation.md), and bounded Python build
+storage also needs FUSE and ext4 tools. Plain CPU commands can run without
+these package build features.
+
 To update this installation, follow [the source upgrade steps](docs/operations.md#update-a-single-hub-built-from-source).
 
 Third-party notices ship with releases and are available via `myce version --licenses`.
