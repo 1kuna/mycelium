@@ -1,6 +1,6 @@
 # GPU work
 
-A plain command gets no GPU unless you ask. Add `--gpu cuda`, `xpu` or `metal`. If the code runs on several, list them: `--needs '{platform: [cuda, xpu, metal]}'`.
+Add `--gpu` before `--` to request a GPU for a project command. Mycelium checks the job's locked packages, native builds and declared platforms. If it needs more information, use `--gpu cuda`, `--gpu xpu` or `--gpu metal`. If you know the code supports several backends, you can declare them with `--needs '{platform: [cuda, xpu, metal]}'`.
 
 - **Read the device from `MYCE_DEVICE`,** and leave `CUDA_VISIBLE_DEVICES` and `ZE_AFFINITY_MASK` as they are.
 - **Memory:** leave it out on the first run and Mycelium measures it.

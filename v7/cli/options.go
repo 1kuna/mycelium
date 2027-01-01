@@ -3,8 +3,38 @@ package cli
 import (
 	"flag"
 	"fmt"
+	"slices"
 	"strings"
+
+	"mycelium/v7/author"
 )
+
+// Supply the optional value before flag.Parse, following its option boundaries.
+func optionalGPU(f *flag.FlagSet, args []string) []string {
+	for i := 0; i < len(args); i++ {
+		word := args[i]
+		if word == "-" || word == "--" || !strings.HasPrefix(word, "-") {
+			break
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(word, "-"), "-")
+		if _, _, assigned := strings.Cut(name, "="); assigned {
+			continue
+		}
+		opt := f.Lookup(name)
+		if opt == nil {
+			break
+		}
+		if name == "gpu" && (i+1 == len(args) || strings.HasPrefix(args[i+1], "-")) {
+			args = slices.Clone(args)
+			args[i] = "--gpu=" + author.InferGPU
+			continue
+		}
+		if b, ok := opt.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+			i++
+		}
+	}
+	return args
+}
 
 // Keep flag's parsing rules and add a next step only for an option it refused.
 // In particular, flag values and arguments after -- are never inspected here.
