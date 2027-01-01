@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -814,26 +815,26 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 
 func (l *live) shareWorker(name string) {
 	l.t.Helper()
-	// A bound worker may not have sent the reading a shared profile needs.
+	set := func(request contract.HostOff) error {
+		request.Machine = name
+		_, err := l.node.Queue.SetHostOff(l.ctx, request)
+		return err
+	}
+	if err := set(contract.HostOff{Off: true}); err != nil {
+		l.t.Fatal(err)
+	}
+	// The profile needs a current memory reading, and a worker's newest one can
+	// be missing or stale for a moment. Only the queue can say when it has one.
 	l.eventually(name+" reports its memory", func() bool {
-		v, err := l.node.Queue.View(l.ctx)
-		if err != nil {
+		err := set(contract.HostOff{Action: "profile", InteractiveReserveGB: 1})
+		var api *contract.APIError
+		if err != nil && (!errors.As(err, &api) || api.Code != "host_control_invalid") {
 			l.t.Fatal(err)
 		}
-		return slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool {
-			return m.ID == name && !m.Sample.MemoryStale && slices.ContainsFunc(m.Sample.Pools, func(p contract.Pool) bool {
-				return p.Name == "ram" && p.Ceiling() > 0
-			})
-		})
+		return err == nil
 	})
-	for _, request := range []contract.HostOff{
-		{Machine: name, Off: true},
-		{Machine: name, Action: "profile", InteractiveReserveGB: 1},
-		{Machine: name},
-	} {
-		if _, err := l.node.Queue.SetHostOff(l.ctx, request); err != nil {
-			l.t.Fatal(err)
-		}
+	if err := set(contract.HostOff{}); err != nil {
+		l.t.Fatal(err)
 	}
 }
 
