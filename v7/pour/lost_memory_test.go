@@ -1,10 +1,84 @@
 package pour
 
 import (
+	"math/rand/v2"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
+
+func TestLostMemoryKeepsAnOpeningBesideResidentWork(t *testing.T) {
+	random := rand.New(rand.NewPCG(71, 25))
+	for trial := range 80 {
+		ram, guest := uint64(32+random.IntN(33)), uint64(0)
+		resident, batch := uint64(random.IntN(21)), uint64(random.IntN(17))
+		floor := uint64(16+random.IntN(90)) * gb
+		if trial%2 == 1 {
+			guest = 20 + uint64(random.IntN(30))
+		}
+		if trial == 0 {
+			ram, resident, batch, floor = 32, 16, 10, 40*gb
+		}
+		m := box("worker", 12, ram, "linux")
+		if guest != 0 {
+			m.Inventory.Lanes = []contract.ExecutionLane{{Kind: m.Inventory.Kind, RAMPool: "guest", GuestRAM: 2 * gb}}
+			m.Sample.Pools = append(m.Sample.Pools, contract.Pool{Name: "guest", CapacityBytes: guest * gb, FreeBytes: guest * gb})
+		}
+		service := work("service", time.Hour, 1, resident, "linux")
+		service.v.Class = "interactive"
+		finite := work("batch", time.Minute, 1, batch, "linux")
+		job := lostMemoryJob(m, floor)
+		for phase, active := range [][]*truth{nil, {service, finite}, {service}, nil} {
+			w := newWorld(m)
+			for _, live := range active {
+				if live.ram == 0 {
+					continue
+				}
+				live.on = &contract.RunningAttempt{
+					Ref: contract.AttemptRef{Job: live.v.ID, Attempt: 1}, Machine: m.ID,
+					Cores: 1, StartedAt: t0.Add(-time.Second), Class: live.v.Class,
+					Expected: map[string]uint64{"ram": live.ram},
+				}
+				if guest != 0 {
+					live.on.Expected["guest"] = live.ram
+				}
+				w.submit(live)
+			}
+			s := w.snapshot()
+			if guest != 0 {
+				pool := &s.Machines[0].Sample.Pools[1]
+				for _, rd := range s.Machines[0].Sample.Attempts {
+					rd.Footprint["guest"] = rd.Footprint["ram"]
+					pool.FreeBytes -= min(pool.FreeBytes, rd.Footprint["guest"])
+				}
+			}
+			running := len(s.Jobs)
+			opening := func(floor uint64) (*route, time.Time, bool) {
+				e := job.Estimates[contract.RouteKey{Machine: m.ID}]
+				e.LostHost = floor
+				job.Estimates[contract.RouteKey{Machine: m.ID}] = e
+				s.Jobs = append(s.Jobs[:running], job)
+				p := newPass(&s)
+				r := p.route(p.jobs[job.ID], 0, p.machines[0])
+				at, _, fits := p.opening(r, true)
+				return r, at, fits
+			}
+			baseline, _, fits := opening(0)
+			raised, at, stillFits := opening(floor)
+			if fits && (!stillFits || raised.ram < baseline.ram) {
+				t.Fatalf("trial %d phase %d, RAM %d guest %d service %d batch %d: baseline %d, raised %d, fits %t",
+					trial, phase, ram, guest, resident, batch, baseline.ram, raised.ram, stillFits)
+			}
+			if trial == 0 {
+				want := []uint64{32, 16, 16, 32}[phase] * gb
+				if !stillFits || raised.ram != int64(want) || at.After(t0) != (phase == 1) {
+					t.Fatalf("phase %d: want %d GiB, got %d bytes, opening %v", phase, want/gb, raised.ram, at)
+				}
+			}
+		}
+	}
+}
 
 func lostMemoryJob(m contract.MachineView, floor uint64) contract.JobView {
 	j := work("job", 0, 2, 8, "linux").v

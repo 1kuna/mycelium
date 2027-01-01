@@ -77,8 +77,9 @@ platform family.
 If a worker loses contact after reporting a RAM peak above the grant, the
 next attempt raises the RAM reservation for that exact recipe and memory
 layout. This includes the shared pool on unified GPUs. Each candidate caps
-the increase at the RAM it can lend after other jobs leave. A clean accepted
-RAM reading replaces the temporary floor with measured history.
+the increase at the RAM it can lend once work with a forecast end has
+finished. Services keep their RAM. A clean accepted RAM reading replaces
+the temporary floor with measured history.
 
 Checkout history gives ordinary CPU work a starting guess and follows the
 same admission safeguards as the RAM family median. It matches the project,

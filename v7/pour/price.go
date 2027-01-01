@@ -120,6 +120,9 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	p.takes(r)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
 	r.block = p.blocked(r, lane, pending)
+	if r.block == nil && r.est.LostHost > 0 {
+		r.sizeLostHost(lane.GuestRAM)
+	}
 	if r.missing != nil {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
@@ -324,18 +327,6 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
 	}
 	r.unsized[0] = r.guessed
-	if floor := beside(r.est.LostHost); floor > 0 {
-		// A lost worker can raise a quote only into space this route can open.
-		limit := m.empty
-		if r.guest != "" {
-			limit = min(limit, m.freeFor(r, r.guest, func(*hold) bool { return true }))
-		}
-		if host := min(floor, limit); host > r.ram && r.est.HostSource != contract.MemoryHardLimit && r.est.HostSource != contract.MemoryDoubled {
-			r.ram, r.stated[0] = host, max(host, r.stated[0])
-			r.est.HostSource, r.est.CheckoutHost, r.unsized[0] = contract.MemoryLearned, false, false
-		}
-		r.lostShort = r.ram < floor
-	}
 	if v.Cards == 0 {
 		return ""
 	}
@@ -417,6 +408,35 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return why
 	}
 	return r.j.v.FailedCheck(v)
+}
+
+// sizeLostHost books a lost attempt's peak only into a real opening.
+// Services and work with no forecast end keep their claims on the pools.
+func (r *route) sizeLostHost(guestRAM uint64) {
+	floor := clamp(contract.AddBytes(r.est.LostHost, guestRAM))
+	r.lostShort = r.ram < floor
+	if !r.lostShort || r.est.HostSource == contract.MemoryHardLimit || r.est.HostSource == contract.MemoryDoubled {
+		return
+	}
+	m := r.m
+	ending := func(h *hold) bool { return h.leaves || !h.end.IsZero() && (h.j != nil || !h.serves()) }
+	limit := m.freeFor(r, "ram", ending)
+	if r.guest != "" {
+		limit = min(limit, m.freeFor(r, r.guest, ending))
+	}
+	host := min(floor, limit)
+	if host <= r.ram {
+		return
+	}
+	trial := *r
+	trial.ram, trial.stated[0] = host, max(host, r.stated[0])
+	// A share of unified CUDA also needs immediately available RAM. Reuse
+	// admission's checks so a higher quote cannot lose the only opening.
+	if _, fits := m.fit(&trial, ending); fits {
+		trial.est.HostSource, trial.est.CheckoutHost, trial.unsized[0] = contract.MemoryLearned, false, false
+		trial.lostShort = host < floor
+		*r = trial
+	}
 }
 
 // leastMemory is what the job's author says it cannot work below: RAM, and
