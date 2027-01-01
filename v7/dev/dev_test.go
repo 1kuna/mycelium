@@ -386,6 +386,7 @@ cat detached/r.txt
 	errOut.Reset()
 	code = Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
 mkdir input
+echo source >input/source.txt
 cat > adapter.yaml <<'YAML'
 project: example
 entries:
@@ -428,7 +429,8 @@ cat verified/r.txt
 	if finished.WorkerStartedAt == nil || finished.StartedAt == nil {
 		t.Fatal("missing worker command start or queue receipt")
 	}
-	if setup := finished.WorkerSetup; setup == nil || setup.StagingSeconds+setup.PreparationSeconds <= 0 {
+	if setup := finished.WorkerSetup; setup == nil || setup.StagingSeconds+setup.PreparationSeconds <= 0 ||
+		setup.Phases.SlowestInput.Bytes == 0 || setup.Phases.SlowestInput.Total <= 0 {
 		t.Fatalf("missing worker timing in finished status: %+v", setup)
 	}
 	if timing := finished.ResultTiming; timing == nil || timing.CommandSeconds == nil || *timing.CommandSeconds <= 0 || timing.UploadSeconds <= 0 ||

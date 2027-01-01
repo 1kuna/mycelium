@@ -3617,6 +3617,33 @@
         "worker_setup": {
           "description": "Worker time from grant receipt through recording process custody, split at the end of input staging.",
           "properties": {
+            "phases": {
+              "description": "Optional measurements within staging and preparation. The totals can also include other work.",
+              "type": "object",
+              "properties": {
+                "environment": {
+                  "type": "object",
+                  "properties": {
+                    "wait_ns": {"minimum": 0, "type": "integer"},
+                    "install_ns": {"minimum": 0, "type": "integer"},
+                    "activation_ns": {"minimum": 0, "type": "integer"},
+                    "publish_ns": {"minimum": 0, "type": "integer"}
+                  }
+                },
+                "slowest_input": {
+                  "description": "One input by elapsed time. Size is present when known. For trees, fetching includes assembling the tree.",
+                  "type": "object",
+                  "properties": {
+                    "bytes": {"minimum": 0, "type": "integer"},
+                    "wait_ns": {"minimum": 0, "type": "integer"},
+                    "fetch_verify_ns": {"minimum": 0, "type": "integer"},
+                    "total_ns": {"minimum": 0, "type": "integer"},
+                    "tree": {"type": "boolean"}
+                  },
+                  "required": ["total_ns"]
+                }
+              }
+            },
             "preparation_seconds": {
               "minimum": 0,
               "type": "number"

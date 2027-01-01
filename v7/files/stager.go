@@ -127,6 +127,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		s = private
 	}
 	out := contract.Staged{Env: map[string]string{}}
+	ctx = context.WithValue(ctx, inputTimingKey{}, &stageTimings{slowest: &out.SlowestInput})
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return out, err
 	}
@@ -360,11 +361,22 @@ func (s *Stager) stageSource(ctx context.Context, parts []contract.FileRef, dir 
 			err = nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err)
 		}
 	}()
-	paths := make([]string, len(parts))
+	timings, _ := ctx.Value(inputTimingKey{}).(*stageTimings)
+	type archive struct {
+		path   string
+		timing contract.InputSetup
+	}
+	archives := make([]archive, len(parts))
 	for i := range parts {
 		var n uint64
 		ref = parts[i]
-		paths[i], n, err = s.file(ctx, ref, dir, s.fromQueue(ref))
+		if timings != nil {
+			timings.current = &archives[i].timing
+		}
+		archives[i].path, n, err = s.file(ctx, ref, dir, s.fromQueue(ref))
+		if timings != nil {
+			timings.current = nil
+		}
 		if total += n; err != nil {
 			return total, err
 		}
@@ -372,7 +384,14 @@ func (s *Stager) stageSource(ctx context.Context, parts []contract.FileRef, dir 
 	unpacked := unpackTime()
 	for i := range parts {
 		ref = parts[i]
-		if err := s.unpackSource(ctx, paths[i], ref, dir, names, unpacked); err != nil {
+		a := &archives[i]
+		began := time.Now()
+		err := s.unpackSource(ctx, a.path, ref, dir, names, unpacked)
+		if timings != nil {
+			a.timing.Total += time.Since(began)
+			timings.observe(a.timing)
+		}
+		if err != nil {
 			return total, err
 		}
 	}
@@ -412,6 +431,16 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	}
 	if err := names.add(dest); err != nil {
 		return 0, err
+	}
+	if timings, _ := ctx.Value(inputTimingKey{}).(*stageTimings); timings != nil {
+		var timing contract.InputSetup
+		timings.current = &timing
+		began := time.Now()
+		defer func() {
+			timings.current = nil
+			timing.Total = time.Since(began)
+			timings.observe(timing)
+		}()
 	}
 	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ref))
 	if err != nil {
@@ -468,6 +497,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	var build func(context.Context, string, func(uint64) error) (uint64, error)
 	var names func(*apart) error // names every file of the tree
 	var bytes uint64
+	var size uint64
 	var err error
 	switch {
 	case len(in.Manifest) > 0:
@@ -510,6 +540,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 {
 			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with unpacked_bytes"))
 		}
+		size = uint64(max(ref.SizeBytes, 0))
 		names = func(a *apart) error {
 			at := a.at + ".archive"
 			defer os.Remove(at)
@@ -571,7 +602,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		return "", 0, err
 	}
 	if runtime.GOOS == "linux" {
-		return s.tree(ctx, key, dir, bytes, build)
+		return s.tree(ctx, key, dir, bytes, size, build)
 	}
 	// A tree from a release that didn't look may have lost a file already. Jobs
 	// of this machine's own go on using it as they did.
@@ -594,7 +625,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 			}
 		}
 	}
-	return s.tree(ctx, key, dir, bytes, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
+	return s.tree(ctx, key, dir, bytes, size, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 		n, err := build(ctx, tmp, reserve)
 		if err == nil {
 			err = note()
@@ -898,7 +929,11 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 	}
 	key := contract.FileKey(ref)
+	timing := contract.InputSetup{Bytes: uint64(ref.SizeBytes)}
+	began := time.Now()
+	defer recordInputTiming(ctx, began, &timing)
 	release, err := s.enter(ctx, key)
+	timing.Wait = time.Since(began)
 	if err != nil {
 		return "", 0, err
 	}
@@ -907,7 +942,10 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		return "", 0, err
 	}
 	path := filepath.Join(s.root, key)
-	if ok, err := s.cachedFile(ctx, path, ref); err != nil {
+	verify := time.Now()
+	ok, err := s.cachedFile(ctx, path, ref)
+	timing.Fetch = time.Since(verify)
+	if err != nil {
 		if errors.Is(err, ErrIntegrity) {
 			return "", 0, fail("input_staging", "integrity", "", err)
 		}
@@ -926,11 +964,43 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	}
 	s.moved.misses.Add(1)
 	start := time.Now()
-	if err := s.installFile(ctx, ref, path, fetch); err != nil {
+	err = s.installFile(ctx, ref, path, func(ctx context.Context, dest string) error {
+		start := time.Now()
+		err := fetch(ctx, dest)
+		timing.Fetch += time.Since(start)
+		return err
+	})
+	if err != nil {
 		return "", 0, err
 	}
 	s.read(ctx, key, time.Since(start), uint64(ref.SizeBytes))
 	return path, uint64(ref.SizeBytes), nil
+}
+
+type inputTimingKey struct{}
+
+// Stage handles inputs in order. A source part or copied file is not finished
+// when its cache entry is ready, so its caller supplies the total time.
+type stageTimings struct {
+	slowest *contract.InputSetup
+	current *contract.InputSetup
+}
+
+func (s *stageTimings) observe(timing contract.InputSetup) {
+	if timing.Total > s.slowest.Total {
+		*s.slowest = timing
+	}
+}
+
+func recordInputTiming(ctx context.Context, started time.Time, timing *contract.InputSetup) {
+	if stats, _ := ctx.Value(inputTimingKey{}).(*stageTimings); stats != nil {
+		timing.Total = time.Since(started)
+		if stats.current != nil {
+			*stats.current = *timing
+		} else {
+			stats.observe(*timing)
+		}
+	}
 }
 
 // installFile publishes one verified copy under the caller's file key lock.
@@ -1165,8 +1235,12 @@ func moveCached(path, dest string) bool {
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.
-func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(context.Context, string, func(uint64) error) (uint64, error)) (string, uint64, error) {
+func (s *Stager) tree(ctx context.Context, key, dir string, bytes, size uint64, build func(context.Context, string, func(uint64) error) (uint64, error)) (string, uint64, error) {
+	timing := contract.InputSetup{Bytes: size, Tree: true}
+	began := time.Now()
+	defer recordInputTiming(ctx, began, &timing)
 	release, err := s.enter(ctx, key)
+	timing.Wait = time.Since(began)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1218,7 +1292,12 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", 0, err
 	}
+	fetch := time.Now()
 	n, err := build(writing, tmp, reserve)
+	timing.Fetch = time.Since(fetch)
+	if timing.Bytes == 0 {
+		timing.Bytes = n
+	}
 	if err != nil {
 		return "", 0, err
 	}

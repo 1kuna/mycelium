@@ -775,7 +775,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := errors.Join(findings...); err != nil {
 		return w.refuse(a, causeOf(err, "staging_failed"), err)
 	}
-	result, lateViewErr := w.prepareAndStart(a, st, staged, staging, wd, devices, "")
+	phases := contract.SetupPhases{SlowestInput: st.SlowestInput}
+	result, lateViewErr := w.prepareAndStart(a, st, staged, staging, wd, devices, "", &phases)
 	if lateViewErr == nil {
 		return result
 	}
@@ -796,13 +797,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		return w.refuseViewFallback(a, "the worker could not verify that the previous environment view is idle", err)
 	}
 	fmt.Fprintf(ours{a.spool}, "environment: %s; retrying launch preparation\n", reason)
-	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason)
+	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason, &phases)
 	return result
 }
 
 // prepareAndStart returns a retry signal only for a failed view attachment
 // before its process began. The caller can switch activation without staging again.
-func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, staging time.Duration, wd string, devices []contract.Device, fallbackReason string) (*contract.AttemptResult, error) {
+func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, staging time.Duration, wd string, devices []contract.Device, fallbackReason string, phases *contract.SetupPhases) (*contract.AttemptResult, error) {
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
 	}
@@ -872,7 +873,27 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
+		phase, phaseAt := "", began
+		req.BuildPhase = func(next string) {
+			if phase == next {
+				return
+			}
+			now := w.clock.Now()
+			elapsed := max(0, now.Sub(phaseAt))
+			switch phase {
+			case "wait":
+				phases.Environment.Wait += elapsed
+			case "install":
+				phases.Environment.Install += elapsed
+			case "activate":
+				phases.Environment.Activate += elapsed
+			case "publish":
+				phases.Environment.Publish += elapsed
+			}
+			phase, phaseAt = next, now
+		}
 		act, err = w.prepareEnvironment(a, req)
+		req.BuildPhase("")
 		defer act.CloseViews()
 		a.envKeys = append(a.envKeys, act.HeldKeys...)
 		if res, stopped := w.interrupted(a); stopped {
@@ -1055,6 +1076,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.SetupPhases = *phases
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
@@ -2190,6 +2212,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Setup:           a.rec.Setup,
 		Staging:         a.rec.Staging,
 		StagedBytes:     a.rec.Staged,
+		SetupPhases:     a.rec.SetupPhases,
 		Quiet:           a.quiet.longest,
 		Peaks:           peaks(a.reading, a.launch.Expected),
 		PeakSamples:     a.reading.HighWater,

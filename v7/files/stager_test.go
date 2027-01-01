@@ -87,6 +87,32 @@ func TestStageStopsAfterCancellationAtCopyAdmission(t *testing.T) {
 	}
 }
 
+func TestStageReportsSlowestInputWaitingForCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, work := t.TempDir(), t.TempDir()
+		stage := NewStager(cache, "", nil, nil)
+		data := []byte("input already being staged")
+		slow, fast := refOf(data), refOf([]byte("available"))
+		writeFile(t, filepath.Join(cache, contract.FileKey(slow)), data)
+		writeFile(t, filepath.Join(cache, contract.FileKey(fast)), []byte("available"))
+		release, err := stage.enter(t.Context(), contract.FileKey(slow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(3 * time.Second)
+			release()
+		}()
+		staged, err := stage.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"first": slow, "second": fast}}, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := staged.SlowestInput; got.Bytes != uint64(slow.SizeBytes) || got.Wait != 3*time.Second || got.Total < got.Wait || got.Fetch >= got.Wait || staged.Bytes != 0 {
+			t.Fatalf("staging timing = %+v, fetched bytes = %d", got, staged.Bytes)
+		}
+	})
+}
+
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	cache, nas := t.TempDir(), t.TempDir()
 	payload := make([]byte, 7*mib)
@@ -335,14 +361,19 @@ func TestStageSourceInParts(t *testing.T) {
 					}
 				}}
 				tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rivalTransport(q.directReads)})
-				if _, err := NewStager(t.TempDir(), "", tr, slow).Stage(t.Context(), l, dir); err != nil {
+				staged, err := NewStager(t.TempDir(), "", tr, slow).Stage(t.Context(), l, dir)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if got := staged.SlowestInput; got.Bytes != uint64(inputs[contract.SourceBundle+".000"].SizeBytes) ||
+					got.Total < 2*time.Second || got.Wait+got.Fetch >= got.Total {
+					t.Fatalf("slowest input should be the source part whose extraction paused: %+v", got)
 				}
 				if !delayed {
 					t.Fatal("staging never paused between source parts")
 				}
 				got, times := map[string]string{}, map[time.Time]bool{}
-				err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
+				err = fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
 					if err != nil || d.IsDir() {
 						return err
 					}

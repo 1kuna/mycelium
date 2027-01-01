@@ -64,9 +64,34 @@ type CPUUse struct {
 // WorkerSetup splits the worker's local interval from grant receipt to
 // recording process custody. It excludes queue delivery and sidecar readiness.
 type WorkerSetup struct {
-	StagingSeconds     float64 `json:"staging_seconds"`
-	PreparationSeconds float64 `json:"preparation_seconds"`
-	StagedBytes        uint64  `json:"staged_bytes"`
+	StagingSeconds     float64     `json:"staging_seconds"`
+	PreparationSeconds float64     `json:"preparation_seconds"`
+	StagedBytes        uint64      `json:"staged_bytes"`
+	Phases             SetupPhases `json:"phases,omitzero"`
+}
+
+// SetupPhases describes work inside Staging and PreparationSeconds.
+// The stage totals also include work outside these measurements.
+type SetupPhases struct {
+	Environment  EnvironmentSetup `json:"environment,omitzero"`
+	SlowestInput InputSetup       `json:"slowest_input,omitzero"`
+}
+
+type EnvironmentSetup struct {
+	Wait     time.Duration `json:"wait_ns,omitempty"`
+	Install  time.Duration `json:"install_ns,omitempty"`
+	Activate time.Duration `json:"activation_ns,omitempty"`
+	Publish  time.Duration `json:"publish_ns,omitempty"`
+}
+
+// InputSetup contains timings for one cache operation. A tree's fetch can
+// include assembling and verifying its files. Size is omitted when unknown.
+type InputSetup struct {
+	Bytes uint64        `json:"bytes,omitempty"`
+	Wait  time.Duration `json:"wait_ns,omitempty"`
+	Fetch time.Duration `json:"fetch_verify_ns,omitempty"`
+	Total time.Duration `json:"total_ns"`
+	Tree  bool          `json:"tree,omitempty"`
 }
 
 // ResultTiming splits command execution from result handling. Queue finishing

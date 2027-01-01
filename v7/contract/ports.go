@@ -405,6 +405,7 @@ type Staged struct {
 	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
 	// Models an ephemeral attempt read from the machine's cache, as REPO@REVISION.
 	SharedModels []string
+	SlowestInput InputSetup
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the

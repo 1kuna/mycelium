@@ -969,6 +969,7 @@ type AttemptResult struct {
 	Setup           time.Duration       `json:"setup"`   // worker grant receipt to process custody
 	Staging         time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
 	StagedBytes     uint64              `json:"staged_bytes"`
+	SetupPhases     SetupPhases         `json:"setup_phases,omitzero"`
 	EnvironmentView *EnvironmentView    `json:"environment_view,omitempty"`
 	CPUCores        float64             `json:"cpu_cores"`
 	CPU             *CPUUse             `json:"cpu,omitempty"`

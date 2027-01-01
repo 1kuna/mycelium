@@ -89,7 +89,7 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 			return s.public.model(ctx, m, dir, guest)
 		}
 	}
-	return s.tree(ctx, key, dir, 0, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
+	return s.tree(ctx, key, dir, 0, 0, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 		partial := ""
 		if !s.private {
 			partial = filepath.Join(s.root, "tmp", "partial", filepath.Base(key))

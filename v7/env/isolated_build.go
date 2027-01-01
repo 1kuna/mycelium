@@ -658,6 +658,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildPhase(name)
 		}
 	}
+	defer foregroundBuildPhase(req, "")
 	// The first size is a guess: a lock can leave out the size of its largest
 	// wheels. The volume takes more room from the machine as the installer needs
 	// it, for itself and for the copy it publishes. Near the end of that room,
