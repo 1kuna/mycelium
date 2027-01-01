@@ -1285,7 +1285,7 @@ class Client:
                 raise ValueError("upload source size or SHA-256 mismatch")
         ref = {"sha256": digest.hexdigest(), "size_bytes": size}
         endpoint = "/api/files/uploads/" + ref["sha256"]
-        headers = {"Tus-Resumable": "1.0.0"}
+        headers = {"Tus-Resumable": "1.0.0", "X-Myce-Input-Upload": "1"}
         if project:
             claim = self._call("POST", "/api/files/input-claims", {"project": project, "class": class_, "file": ref})
             headers["X-Myce-Input-Claim"] = claim["id"]
@@ -1337,14 +1337,20 @@ class Client:
                 nonlocal last_body_read
                 last_body_read = self._clock.monotonic()
             body = _UploadBody(read, length, body_progress)
-            with request("PATCH", endpoint, body, {
-                    **({"Expect": "100-continue"} if join and length else {}),
-                    **headers, "Content-Type": "application/offset+octet-stream",
-                    "Content-Length": str(length), "Upload-Offset": str(offset)}) as response:
-                if body.remaining or int(response.headers["Upload-Offset"]) != size:
-                    raise ValueError("invalid upload acknowledgement")
-                if response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
-                    return ref
+            try:
+                with request("PATCH", endpoint, body, {
+                        **({"Expect": "100-continue"} if join and length else {}),
+                        **headers, "Content-Type": "application/offset+octet-stream",
+                        "Content-Length": str(length), "Upload-Offset": str(offset)}) as response:
+                    if body.remaining or int(response.headers["Upload-Offset"]) != size:
+                        raise ValueError("invalid upload acknowledgement")
+                    if response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
+                        return ref
+            except APIError as error:
+                if (error.status, error.code) in {(507, "file_store_capacity"), (503, "file_upload_unavailable")}:
+                    # The reservation was accepted. Retry from the queue's durable offset.
+                    raise _UploadPendingError(str(error)) from error
+                raise
             return verified_blob()
 
         def reconciled_attempt():

@@ -31,6 +31,7 @@ class ExtensionClientTests(unittest.TestCase):
         digest = hashlib.sha256(b"data").hexdigest()
         def request(method, endpoint, data=None, headers=None, **_):
             self.assertEqual(headers["X-Myce-Input-Claim"], "issued")
+            self.assertEqual(headers["X-Myce-Input-Upload"], "1")
             calls.append(method)
             if method == "HEAD" and "/blobs/" in endpoint and calls.count("HEAD") <= 2:
                 raise APIError(404, "missing")
@@ -50,6 +51,55 @@ class ExtensionClientTests(unittest.TestCase):
                 ref = client.upload_file(source, project="demo", class_="experiment")
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
         self.assertEqual(calls, ["HEAD", "POST", "PATCH"])
+
+    def test_capacity_retries_patch_from_durable_offset_within_deadline(self):
+        for refusal in ("POST", "PATCH", "persistent PATCH"):
+            with self.subTest(refusal=refusal):
+                clock = Clock()
+                client = Client(token="fixture", transfer_timeout=2)
+                client._clock, client._jitter = clock, lambda: 0
+                digest = hashlib.sha256(b"data").hexdigest()
+                offsets = []
+
+                def request(method, endpoint, data=None, headers=None, **kwargs):
+                    self.assertEqual(headers["X-Myce-Input-Upload"], "1")
+                    self.assertEqual(kwargs["deadline"], 2)
+                    capacity = APIError(507, '{"code":"file_store_capacity"}')
+                    if method == "HEAD":
+                        raise APIError(404, "missing")
+                    reply = io.BytesIO()
+                    if method == "POST":
+                        if refusal == "POST":
+                            raise capacity
+                        reply.headers = {"Upload-Length": "4", "Upload-Offset": "2" if offsets else "0"}
+                    else:
+                        offset = int(headers["Upload-Offset"])
+                        self.assertEqual(data.read(int(headers["Content-Length"])), b"data"[offset:])
+                        offsets.append(offset)
+                        if len(offsets) == 1 or refusal == "persistent PATCH":
+                            raise capacity
+                        reply.headers = {"Upload-Offset": "4", "X-Myce-Verified-Upload": digest}
+                    return reply
+
+                with tempfile.TemporaryDirectory() as folder:
+                    source = Path(folder, "input")
+                    source.write_bytes(b"data")
+                    with patch.object(client, "_file_request", side_effect=request):
+                        if refusal == "POST":
+                            with self.assertRaises(APIError) as caught:
+                                client.upload_file(source)
+                            self.assertEqual(caught.exception.status, 507)
+                            self.assertEqual(clock.sleeps, [])
+                        elif refusal == "persistent PATCH":
+                            with self.assertRaises(TransferStalledError):
+                                client.upload_file(source)
+                            self.assertEqual(clock.now, 2)
+                            self.assertEqual(offsets[0], 0)
+                            self.assertTrue(all(offset == 2 for offset in offsets[1:]))
+                        else:
+                            self.assertEqual(client.upload_file(source)["sha256"], digest)
+                            self.assertTrue(clock.sleeps)
+                            self.assertEqual(offsets, [0, 2])
 
     @unittest.skipUnless(os.name == "posix", "requires the shared file-lock rate limiter")
     def test_upload_bodies_share_the_quiet_rate(self):

@@ -858,21 +858,26 @@ func TestInputAdmissionLeavesRoomForResults(t *testing.T) {
 	if res := patch(ref, "0", data[:4], session); res.StatusCode != http.StatusNoContent || res.Header.Get("Upload-Offset") != "4" {
 		t.Fatalf("first result PATCH: %s, offset %q", res.Status, res.Header.Get("Upload-Offset"))
 	}
-	free.Store(floor + uint64(len(input)+len(data)-4))
-	if res := createResult(stale); res.StatusCode != http.StatusConflict {
-		t.Fatalf("stale session resumed a result POST: %s", res.Status)
+	// Free space shrank after admission. Either outstanding upload fits
+	// individually even though their combined reservations no longer fit.
+	free.Store(floor + uint64(len(input)+len(data)-5))
+	if res := createResult(stale); res.StatusCode != http.StatusCreated || res.Header.Get("Upload-Offset") != "4" {
+		t.Fatalf("old session could not resume the reserved digest: %s, offset %q", res.Status, res.Header.Get("Upload-Offset"))
 	}
-	if res := patch(ref, "4", data[4:], stale); res.StatusCode != http.StatusConflict || errorCode(t, res) != "request_stale" {
-		t.Fatalf("stale session resumed a result PATCH: %s", res.Status)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated || res.Header.Get("Upload-Offset") != "4" {
+		t.Fatalf("same-digest input could not join: %s, offset %q", res.Status, res.Header.Get("Upload-Offset"))
+	}
+	if res := patch(ref, "4", data[4:6], stale); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("result sender could not resume the reserved digest: %s", res.Status)
 	}
 	if res := patch(inputRef, "0", input, contract.WorkerSession{}); res.StatusCode != http.StatusNoContent {
 		t.Fatalf("input lost its earlier reservation: %s", res.Status)
 	}
 	free.Store(0)
-	if res := patch(ref, "4", data[4:], session); res.StatusCode != http.StatusInsufficientStorage {
+	if res := patch(ref, "6", data[6:], session); res.StatusCode != http.StatusInsufficientStorage {
 		t.Fatalf("result wrote on an exhausted disk: %s", res.Status)
 	}
-	free.Store(floor + uint64(len(data)-4))
+	free.Store(floor + uint64(len(data)-6))
 	path := filepath.Join(t.TempDir(), "result")
 	writeFile(t, path, data)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -882,6 +887,37 @@ func TestInputAdmissionLeavesRoomForResults(t *testing.T) {
 		t.Fatalf("resumed result: %v, %v", got, err)
 	}
 	readBlob(t, q.store, got, string(data))
+}
+
+func TestPatchSavesAcceptedBytesWhenSpaceShrinks(t *testing.T) {
+	q := newQueueSide(t)
+	const total = 512 * gib
+	floor := Floor(total)
+	data := bytes.Repeat([]byte{'a'}, 2*mib)
+	ref := refOf(data)
+	var probes atomic.Int64
+	q.store.disk = func(string) (uint64, uint64, error) {
+		if probes.Add(1) <= 2 { // POST and the first chunk
+			return floor + 2*mib, total, nil
+		}
+		return floor, total, nil
+	}
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	r := httptest.NewRequest(http.MethodPatch, uploadsPath+ref.SHA256, bytes.NewReader(data))
+	r.Header.Set("Tus-Resumable", tusVersion)
+	r.Header.Set("Content-Type", tusContent)
+	r.Header.Set("Upload-Offset", "0")
+	w := httptest.NewRecorder()
+	q.store.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusInsufficientStorage || q.store.Demand() != mib {
+		t.Fatalf("pressure: HTTP %d, demand %d", w.Code, q.store.Demand())
+	}
+	res := rawRequest(t, q, http.MethodHead, r.URL.Path, nil, map[string]string{"Tus-Resumable": tusVersion})
+	if got := res.Header.Get("Upload-Offset"); got != strconv.Itoa(mib) {
+		t.Fatalf("accepted offset = %q, want %d", got, mib)
+	}
 }
 
 func TestAdmittedInputWaitsForTheHardFloor(t *testing.T) {
@@ -1046,7 +1082,7 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	}
 	const body = "accepted after the index commit"
 	ref := refOf([]byte(body))
-	st, err := store.createUpload(ref, uploadOrdinary)
+	st, err := store.createUpload(ref, func() uploadKind { return uploadOrdinary })
 	if err != nil {
 		t.Fatal(err)
 	}

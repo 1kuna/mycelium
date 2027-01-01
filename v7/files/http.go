@@ -41,10 +41,6 @@ func ForResult(ctx context.Context, ref contract.AttemptRef, session contract.Wo
 	return context.WithValue(ctx, resultOwner{}, resultOwner{ref, session})
 }
 
-var staleResultUpload = &contract.APIError{
-	Status: http.StatusConflict, Code: contract.CodeRequestStale, Message: "resuming a result upload requires a current exited attempt",
-}
-
 func (s *Store) uploadKind(r *http.Request) uploadKind {
 	if claim := r.Header.Get(resultUpload); claim != "" {
 		var owner resultOwner
@@ -517,7 +513,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	st, err := s.createUpload(ref, s.uploadKind(r))
+	st, err := s.createUpload(ref, func() uploadKind { return s.uploadKind(r) })
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -554,23 +550,12 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		uploadReadFailure(w, err)
 		return
 	}
-	// A result session's digest and reserved size survive a worker or
-	// queue upgrade. An older sender can finish that reservation, while
-	// a sender using the newer headers must present a current result claim.
-	if st.Result && s.result != nil && s.uploadKind(r) == uploadInput {
-		writeFailure(w, staleResultUpload)
-		return
-	}
 	if offset != st.Offset {
 		writeError(w, http.StatusConflict, "file_upload_offset_mismatch", "upload offset does not match accepted progress")
 		return
 	}
 	if r.ContentLength > st.Size-st.Offset {
 		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
-		return
-	}
-	if err := s.admitRequest(0, "upload"); err != nil {
-		writeFailure(w, err)
 		return
 	}
 	if st.Offset < st.Size {

@@ -63,7 +63,7 @@ type Store struct {
 
 	mu       sync.Mutex // the upload writer table
 	writers  map[string]*writer
-	admitMu  sync.Mutex // one admission at a time, so reservations add up
+	admitMu  sync.Mutex // serialize reservations and bounded upload writes
 	inflight uint64     // temporary writes reserved during admission
 }
 
@@ -642,6 +642,11 @@ func (s *Store) admitLocked(size uint64, input bool) (string, uint64, error) {
 	}
 	reserved := pending + min(s.inflight, ^uint64(0)-pending)
 	need := reserved + min(size, ^uint64(0)-reserved)
+	return s.checkRoom(size, need, input)
+}
+
+// checkRoom measures required bytes against the volume. Call with admitMu held.
+func (s *Store) checkRoom(size, need uint64, input bool) (string, uint64, error) {
 	free, total, err := s.disk(s.root)
 	if err != nil {
 		return "", 0, err
@@ -743,7 +748,6 @@ type uploadState struct {
 	Size   int64  `json:"size"`
 	Offset int64  `json:"offset"`
 	Sum    []byte `json:"sum,omitempty"`
-	Result bool   `json:"result,omitempty"`
 }
 
 func (s *Store) readUpload(sha string) (uploadState, error) {
@@ -821,13 +825,10 @@ const (
 
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef, kind uploadKind) (uploadState, error) {
+func (s *Store) createUpload(ref contract.FileRef, kind func() uploadKind) (uploadState, error) {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return uploadState{}, errUploadConflict
-		}
-		if st.Result && s.result != nil && kind == uploadInput {
-			return uploadState{}, staleResultUpload
 		}
 		if st.Size != 0 {
 			return st, nil
@@ -841,7 +842,7 @@ func (s *Store) createUpload(ref contract.FileRef, kind uploadKind) (uploadState
 	} else if !missing(err) {
 		return uploadState{}, err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), kind == uploadInput)
+	release, err := s.reserve(uint64(ref.SizeBytes), kind() == uploadInput)
 	if err != nil {
 		return uploadState{}, err
 	}
@@ -853,7 +854,7 @@ func (s *Store) createUpload(ref contract.FileRef, kind uploadKind) (uploadState
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return uploadState{}, err
 	}
-	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes, Result: kind == uploadResult}
+	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes}
 	return st, s.writeUpload(st)
 }
 
@@ -915,11 +916,15 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 	for offset < st.Size {
 		n, rerr := body.Read(buf[:min(int64(len(buf)), st.Size-offset)])
 		if n > 0 {
-			if _, err := f.Write(buf[:n]); err != nil {
+			written, err := s.writeUploadChunk(f, buf[:n])
+			h.Write(buf[:written])
+			offset += int64(written)
+			if err != nil {
+				if offset > st.Offset {
+					err = errors.Join(err, save(offset))
+				}
 				return st, err
 			}
-			h.Write(buf[:n])
-			offset += int64(n)
 			if unsaved += int64(n); unsaved >= saveEvery {
 				if err := save(offset); err != nil {
 					return st, err
@@ -938,6 +943,24 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		}
 	}
 	return st, save(offset)
+}
+
+// A session already paid for its reservation. Check physical room for this
+// chunk only so admitted uploads can make progress when free space shrinks.
+func (s *Store) writeUploadChunk(f *os.File, buf []byte) (int, error) {
+	s.admitMu.Lock()
+	size := uint64(len(buf))
+	remedy, bytes, err := s.checkRoom(size, size, false)
+	if err == nil {
+		n, err := f.Write(buf)
+		s.admitMu.Unlock()
+		return n, err
+	}
+	s.admitMu.Unlock()
+	if s.refused != nil && remedy != "" {
+		s.refused("upload", remedy, bytes)
+	}
+	return 0, err
 }
 
 // finishUpload verifies a complete session and places its bytes. A digest

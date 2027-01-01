@@ -578,6 +578,43 @@ func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
 	}
 }
 
+func TestResultUploadAdmissionDuringRecoverableCustody(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("finished output under disk pressure"))
+	ref := e.start("m1", "s1")
+	owner := contract.WorkerSession{Machine: "m1", Session: "s1"}
+	if e.q.ResultUploadAllowed(ref, owner) {
+		t.Fatal("an attempt that has not exited got result headroom")
+	}
+	e.checkin(owner.Machine, owner.Session, contract.AttemptReport{Ref: ref, Phase: contract.PhaseExited})
+	if !e.q.ResultUploadAllowed(ref, owner) {
+		t.Fatal("current exited attempt could not reserve space")
+	}
+	e.clock.Advance(machineLossGrace)
+	e.tick()
+	if err := e.complete(owner.Machine, owner.Session, ref, true, "", nil); code(err) != contract.CodeCustodyPending {
+		t.Fatalf("expected pending custody, got %v", err)
+	}
+	if !e.q.ResultUploadAllowed(ref, owner) {
+		t.Fatal("recoverable exited attempt could not reserve space")
+	}
+	for _, wrong := range []contract.WorkerSession{{Machine: "m2", Session: "s1"}, {Machine: "m1", Session: "s2"}} {
+		if e.q.ResultUploadAllowed(ref, wrong) {
+			t.Fatalf("wrong owner could reserve space: %+v", wrong)
+		}
+	}
+	e.clock.Advance(machineLossGrace)
+	if e.q.ResultUploadAllowed(ref, owner) {
+		t.Fatal("overdue custody could reserve space")
+	}
+	if err := e.complete(owner.Machine, owner.Session, ref, true, "", nil); code(err) != contract.CodeRequestStale {
+		t.Fatalf("expected stale custody, got %v", err)
+	}
+	if e.q.ResultUploadAllowed(ref, owner) {
+		t.Fatal("settled custody could reserve space")
+	}
+}
+
 func TestCustodyPublicationPendingEnds(t *testing.T) {
 	t.Parallel()
 	for _, trigger := range []string{"publication", "tick", "check-in", "cancel", "maintenance", "leave"} {

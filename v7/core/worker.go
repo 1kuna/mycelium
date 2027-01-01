@@ -1598,12 +1598,22 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 	return a
 }
 
-// ResultUploadAllowed checks the committed ownership and exit phase.
+// ResultUploadAllowed checks the committed ownership and exit phase for
+// admission. Completion still needs current custody.
 func (q *Queue) ResultUploadAllowed(ref contract.AttemptRef, owner contract.WorkerSession) bool {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	a := q.current(ref, owner.Machine, owner.Session)
-	return a != nil && a.Phase == contract.PhaseExited
+	if a != nil {
+		return a.Phase == contract.PhaseExited
+	}
+	a = q.attempts[store.AttemptID(ref)]
+	return suspendedBy(a, owner.Machine, owner.Session) &&
+		a.Phase == contract.PhaseExited && !expiryOverdue(a, q.clock.Now())
+}
+
+func suspendedBy(a *store.Attempt, machine, session string) bool {
+	return a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil
 }
 
 // publicationFence distinguishes a suspended original from a settled one.
@@ -1613,7 +1623,7 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 		return nil
 	}
 	a := q.attempts[store.AttemptID(ref)]
-	if a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil {
+	if suspendedBy(a, machine, session) {
 		if !expiryOverdue(a, q.clock.Now()) {
 			return apiErr(503, contract.CodeCustodyPending, "check in to reconcile attempt custody")
 		}
