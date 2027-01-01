@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
+
+	"mycelium/v7/contract"
 )
 
 const UnstagedNote = "Unstaged new files stay here. Use git add FILE or --input FILE=FILE to send them."
@@ -332,4 +335,73 @@ func JobCommand(id string) ([]string, string) {
 		return r.Spec.Run.Command, r.Spec.Environment.LockFile
 	}
 	return nil, ""
+}
+
+// ToolRetryDeclaration confirms a portable declaration against the local
+// checkout and the saved job's targets. A wait can fall back to its usual
+// advice when the receipt is absent or a lock can't be solved promptly.
+func ToolRetryDeclaration(ctx context.Context, id string, tools []string) bool {
+	if len(tools) == 0 || slices.ContainsFunc(tools, func(tool string) bool { return ToolPackage(tool) == "" }) {
+		return false
+	}
+	r := jobReceipt(id)
+	if r == nil || r.root != "." || r.Spec.EffectiveClass() == "production" || r.Spec.WorkerData == contract.WorkerDataEphemeral ||
+		r.Spec.Run.Env["PATH"] != "" || r.Spec.Environment.LockFile != "" || len(r.Spec.Targets) == 0 {
+		return false
+	}
+	command := r.Spec.Run.Command
+	if slices.Contains(command, "myce-cd") {
+		return false
+	}
+	command = UnwrapCommand(command)
+	if len(command) == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	requested := slices.Concat(r.Spec.Needs.Tools, tools)
+	discovery := &Discovery{}
+	preview, _, err := Portable(ctx, PortableOptions{
+		Command: command, Project: r.Spec.Project, Resolve: true, Discovery: discovery,
+		Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: requested}},
+	}, contract.Overrides{})
+	if err != nil || ctx.Err() != nil || slices.ContainsFunc(tools, func(tool string) bool {
+		return !discovery.suite.supplies(tool) || slices.Contains(preview.Spec.Needs.Tools, tool)
+	}) {
+		return false
+	}
+	targets := lockTargets(preview.Spec.Environment.Files["pixi.toml"])
+	has := func(os, arch string) bool {
+		return slices.Contains(targets, contract.ExecutionTarget{OS: os, Arch: arch})
+	}
+	for _, t := range r.Spec.Targets {
+		switch {
+		case t.Arch != "":
+			if !has(t.OS, t.Arch) {
+				return false
+			}
+		case t.OS == "linux":
+			if !has("linux", "amd64") || !has("linux", "arm64") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// UnwrapCommand removes the staging helpers from a saved command.
+func UnwrapCommand(command []string) []string {
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-files", "myce-git":
+			command = command[4:]
+		case "myce-cd":
+			command = command[5:]
+		default:
+			return nil
+		}
+	}
+	return command
 }
