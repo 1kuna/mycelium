@@ -832,8 +832,17 @@ func TestPreparationDoesNotYieldToCommitments(t *testing.T) {
 
 func TestPreparationProtectsPromisedRAM(t *testing.T) {
 	const gib = 1 << 30
-	for _, class := range []string{"production", "interactive", "experiment"} {
-		t.Run(class, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		mixed       bool
+	}{
+		{name: "production", class: "production"},
+		{name: "interactive", class: "interactive"},
+		{name: "experiment", class: "experiment"},
+		{name: "production beside ordinary work", class: "production", mixed: true},
+		{name: "interactive beside ordinary work", class: "interactive", mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			w.cfg.Envs = stalledEnvs{entered: make(chan struct{}, 1)}
@@ -857,16 +866,25 @@ func TestPreparationProtectsPromisedRAM(t *testing.T) {
 			}
 			prep.usedRAM = 5 * gib
 			job := &attempt{ref: ref1, phase: contract.PhaseRunning,
-				launch: contract.Launch{Class: class, Expected: map[string]uint64{"ram": 5 * gib}}}
+				launch: contract.Launch{Class: tc.class, Expected: map[string]uint64{"ram": 5 * gib}}}
 			w.attempts[ref1] = job
 			sample := w.sample
 			sample.Pools = slices.Clone(sample.Pools)
-			sample.Pools[0].FreeBytes = 9 * gib
 			sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 0}}}
+			var other *attempt
+			if tc.mixed {
+				prep.usedRAM = 4 * gib
+				ref := contract.AttemptRef{Job: "job-2", Attempt: 1}
+				other = &attempt{ref: ref, phase: contract.PhaseRunning,
+					launch: contract.Launch{Class: "experiment", Expected: map[string]uint64{"ram": 5 * gib}}}
+				w.attempts[ref] = other
+				sample.Attempts = append(sample.Attempts, contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": 0}})
+			}
+			sample.Pools[0].FreeBytes = 14*gib - prep.usedRAM
 			w.checkPreparations(sample)
 			evidence := prep.stopEvidence
 			w.mu.Unlock()
-			if class == "experiment" {
+			if tc.class == "experiment" {
 				if evidence != "" {
 					t.Fatalf("the ordinary grant restarted the build with 9 GiB free: %s", evidence)
 				}
@@ -885,17 +903,21 @@ func TestPreparationProtectsPromisedRAM(t *testing.T) {
 				return
 			}
 			if !errors.Is(context.Cause(prep.ctx), errPreparationPressure) {
-				t.Fatalf("the %s grant did not get its room back before growth: %s", class, evidence)
+				t.Fatalf("the grants did not get their room back before growth: %s", evidence)
 			}
 			<-prep.done
 
-			// The installer released five GiB. The job can now grow
-			// into all five GiB of its grant and leave the reserve intact.
+			// After the installer releases its RAM, both jobs can grow
+			// into their full grants while leaving the reserve intact.
 			w.mu.Lock()
 			sample.At = h.clock.Now().Add(contract.MemoryPeriod)
-			sample.Attempts[0].Footprint["ram"] = 5 * gib
+			sample.Pools[0].FreeBytes = 14 * gib
+			for _, reading := range sample.Attempts {
+				reading.Footprint["ram"] = 5 * gib
+				sample.Pools[0].FreeBytes -= 5 * gib
+			}
 			w.applyLocked(sample, 0)
-			stopped := job.stop != nil
+			stopped := job.stop != nil || other != nil && other.stop != nil
 			w.mu.Unlock()
 			if stopped {
 				t.Fatal("the job was stopped after growing into its grant")

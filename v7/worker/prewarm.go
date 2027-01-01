@@ -588,10 +588,10 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 		w.buildLeft = nil
 	}
-	// Ordinary promises govern admission. A running build yields to
-	// measured scarcity or to the room protected jobs were promised.
+	// Without protected work, unused grants only govern admission.
+	// Beside protected work, leave room for every job to grow into its grant.
 	ram := s.Pools[i]
-	free := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
+	headroom := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
 	var held, reckoned uint64
 	for _, p := range w.preparations {
@@ -601,20 +601,21 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 	}
 	short := ram.AtAdmissionReserve()
-	hasJobs, protectedShort := false, false
+	hasJobs := false
 	if !short && !s.MemoryStale && running > 0 {
-		protected := w.memoryViewLocked(s)
-		hasJobs = len(protected.Running) > 0
-		protected.Running = slices.DeleteFunc(protected.Running, func(a contract.RunningAttempt) bool {
-			return contract.JobTier(a.Class, "") > contract.JobTier("interactive", "low")
-		})
-		protected.Sample.Relieves = false // charge the full promise, including interactive jobs
-		protectedShort = len(protected.Running) > 0 && room.RAM(&protected, now) == 0
+		mv := w.memoryViewLocked(s)
+		hasJobs = len(mv.Running) > 0
+		if slices.ContainsFunc(mv.Running, func(a contract.RunningAttempt) bool {
+			return contract.JobTier(a.Class, "") <= contract.JobTier("interactive", "low")
+		}) {
+			mv.Sample.Relieves = false // count every job at its full grant
+			headroom = min(headroom, room.RAM(&mv, now))
+		}
 	}
 	// A build alone can use RAM all the way to the reserve. With other
 	// work present, start giving it back before an impending shortage.
-	soon := !short && !s.MemoryStale && (running > 1 || hasJobs) && float64(free) <= w.ramFalls*yieldTime.Seconds()
-	if !short && !protectedShort && !soon {
+	soon := !s.MemoryStale && headroom > 0 && (running > 1 || hasJobs) && float64(headroom) <= w.ramFalls*yieldTime.Seconds()
+	if headroom > 0 && !soon {
 		w.ramYield = time.Time{}
 		return
 	}
@@ -628,7 +629,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	switch {
 	case short:
 		trigger = "physical_reserve"
-	case protectedShort:
+	case headroom == 0:
 		trigger = "protected_promise"
 	}
 	w.ramYield = now
@@ -639,7 +640,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		if running == 0 && !s.MemoryStale {
 			w.buildLeft, p.stoppedAt = p, w.probeGeneration
 		}
-		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, free)) {
+		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, headroom)) {
 			return
 		}
 	}
