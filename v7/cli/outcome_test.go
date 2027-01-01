@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -124,6 +127,72 @@ func TestMissingTools(t *testing.T) {
 	log := "sh: git: command not found\nFileNotFoundError: [Errno 2] No such file or directory: 'sh'\nexec: \"no-such-tool\": executable file not found in $PATH\nprobe_tool_missing:git\n"
 	if got := missingTools(log); !slices.Equal(got, []string{"git", "sh"}) {
 		t.Fatalf("missing %v", got)
+	}
+	log = "sh: deno: command not found\nspawn ffmpeg ENOENT\nexec: \"jq\": executable file not found in $PATH\n"
+	if got := portableMissingTools(log); !slices.Equal(got, []string{"deno", "ffmpeg", "jq"}) {
+		t.Fatalf("declarable missing executables: %v", got)
+	}
+}
+
+func TestOutcomeSuggestsDeclarationOnlyWhenToolCanBeSupplied(t *testing.T) {
+	t.Chdir(project(t))
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	for name, body := range map[string]string{
+		"ffmpeg": "echo ffmpeg version 8.1",
+		"pixi":   `printf 'version: 6\n' > "${3%/*}/pixi.lock"`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receipt := filepath.Join(".mycelium", "receipts", "test", "receipt.json")
+	if err := os.MkdirAll(filepath.Dir(receipt), 0700); err != nil {
+		t.Fatal(err)
+	}
+	api, url := newFake(t)
+	c, err := client.New(client.Config{Queue: url, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := contract.Job{ID: jobID, State: contract.StateFailed, Spec: contract.Spec{Project: "example"}}
+	api.add(j)
+	api.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 1, Text: "sh: ffmpeg: command not found\n"}}
+	for _, tc := range []struct {
+		os, arch string
+		want     string
+		noSolve  bool
+	}{
+		{"linux", "amd64", "--needs '{tools: [ffmpeg]}'", false},
+		{"windows", "amd64", "pixi init --platform", false},
+		{"", "", "pixi init --platform", false},
+		{"linux", "amd64", "pixi init --platform", true},
+	} {
+		if tc.noSolve {
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			if err := os.WriteFile(filepath.Join(bin, "pixi"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s := j.Spec
+		s.Run.Command = []string{"sh", "-c", "exit 1"}
+		if tc.os != "" {
+			s.Targets = []contract.ExecutionTarget{{OS: tc.os, Arch: tc.arch}}
+		}
+		data, err := json.Marshal(map[string]any{"job_id": j.ID, "source": map[string]any{}, "spec": s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(receipt, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, detail, note := commandOutcome(t.Context(), c, j, outcomeBytes)
+		if !strings.Contains(detail, tc.want) {
+			t.Fatalf("on %s/%s: want %q, got %q (%s)", tc.os, tc.arch, tc.want, detail, note)
+		}
 	}
 }
 
