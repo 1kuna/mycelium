@@ -3546,6 +3546,20 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "job_timing": {
+          "additionalProperties": false,
+          "description": "Whole-job elapsed time and command attempt timings from the queue's retained history.",
+          "properties": {
+            "command_starts": { "type": "integer", "minimum": 0 },
+            "elapsed_seconds": { "type": "number", "minimum": 0 },
+            "interrupted_seconds": { "type": "number", "minimum": 0 },
+            "last_run_seconds": { "type": "number", "minimum": 0 },
+            "preemptions": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["command_starts", "elapsed_seconds", "preemptions"],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "storage_attempts": {
           "items": {
             "$ref": "#/$defs/AttemptStorageFacts"

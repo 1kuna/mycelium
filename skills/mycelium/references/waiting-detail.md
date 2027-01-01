@@ -146,9 +146,8 @@ under `release_pending`.
 
 ## Why an attempt ended
 
-Use `myce status JOB_ID --history` to trace repeated grants. A grant
-withdrawn before delivery spent no execution retry. Read its reason before
-attributing time to setup or the command.
+Use `myce status JOB_ID --history` to trace repeated grants. Withdrawn grants
+spend no execution retry.
 
 `execution_cause` names the operation, class and `code`; `reason` says
 what happened. “No command start recorded” means the queue saw no
@@ -246,7 +245,8 @@ the loss in its history. A command failure still ends the job.
 
 ## Job reply fields
 
-`myce status --json JOB` describes the current attempt:
+`myce status --json JOB` includes whole-job `job_timing` in seconds. It counts
+command starts and time lost after accepted saves. Attempt fields describe the last grant.
 
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.

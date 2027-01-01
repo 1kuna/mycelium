@@ -146,6 +146,9 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
 	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), duration), attempt), j.Machine)
+	if timing := timingText(j.State, j.Machine, j.Timing); timing != "" {
+		head = jobVerdict(j.State, j.ExitCode) + " " + timing
+	}
 	if j.State == contract.StateRunning && j.StartedAt != nil && reason == idleWords[j.State] {
 		reason = ""
 	}
@@ -212,10 +215,44 @@ func detailedWait(s contract.WaitState) string {
 	return clauses(". ", waitLine(s), strings.Join(s.VariantAdvice, " "))
 }
 
-// Compare the reason and next step, without a ticking clock or placement suggestions.
 func waitLine(s contract.WaitState) string {
-	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, Stall: s.Stall}, s.NoStartRecorded, "")
+	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, Stall: s.Stall, ExitCode: s.ExitCode, Timing: s.Timing}, s.NoStartRecorded, "")
 	return s.ID + " " + clauses("; next: ", line, s.Next)
+}
+
+func jobVerdict(state contract.JobState, code *int) string {
+	head := displayState(state)
+	if code != nil && *code != 0 {
+		head += fmt.Sprintf(" with exit code %d", *code)
+	}
+	return head
+}
+
+func timingText(state contract.JobState, machine string, t *contract.JobTiming) string {
+	if t == nil || t.CommandStarts == 0 {
+		return ""
+	}
+	if t.CommandStarts == 1 && (t.LastRunSeconds == nil ||
+		t.ElapsedSeconds-*t.LastRunSeconds < max(1, *t.LastRunSeconds)) {
+		return "" // keep the short line when the command was most of the wait
+	}
+	since := " since it was sent"
+	if state.Terminal() {
+		since = " after it was sent"
+	}
+	run := ""
+	if t.LastRunSeconds != nil {
+		run = "last run " + seconds(*t.LastRunSeconds).Round(time.Second).String()
+		if state == contract.StateRunning {
+			run = "current run " + seconds(*t.LastRunSeconds).Round(time.Second).String()
+		}
+		run = clauses(" on ", run, machine)
+	}
+	starts := fmt.Sprintf("started %d %s", t.CommandStarts, plural(t.CommandStarts, "time"))
+	if t.InterruptedSeconds != nil && (t.CommandStarts > 1 || *t.InterruptedSeconds > 0) {
+		starts += ", " + seconds(*t.InterruptedSeconds).Round(time.Second).String() + " lost to interruptions"
+	}
+	return clauses(" · ", seconds(t.ElapsedSeconds).Round(time.Second).String()+since, run, starts)
 }
 
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
