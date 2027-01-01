@@ -350,7 +350,8 @@ func (e *releasedTreeError) detail() string {
 	var failure *fs.PathError
 	switch {
 	case errors.As(e.err, &mount):
-		path = mount.Path
+		// Even a stat at the mount point can block on the mounted filesystem.
+		return fmt.Sprintf("Owner unknown. %v", e.err)
 	case errors.As(e.err, &failure):
 		path = failure.Path
 	}
