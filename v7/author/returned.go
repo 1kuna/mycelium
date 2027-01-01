@@ -175,7 +175,11 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 	}
 	defer root.Close()
 	tr := tar.NewReader(f)
-	written := map[[2]uint64]string{}
+	type member struct {
+		name string
+		info fs.FileInfo
+	}
+	written := map[returnedFileStamp][]member{}
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -197,11 +201,22 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		key, err := returnedIdentity(root, name)
-		if err != nil {
+		info, err := root.Lstat(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return names, left, err
 		}
-		prior := written[key]
+		var prior string
+		var key returnedFileStamp
+		oldIndex := -1
+		if info != nil && info.Mode().IsRegular() {
+			key = stampOf(info)
+			for i, old := range written[key] {
+				if os.SameFile(old.info, info) {
+					prior, oldIndex = old.name, i
+					break
+				}
+			}
+		}
 		next, err := unpackFile(root, name, prior, h, tr)
 		if err != nil {
 			return names, left, err
@@ -209,72 +224,72 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		if prior == "" {
 			names = append(names, name)
 		}
-		if prior == "" || prior == name {
-			delete(written, key)
-			written[next] = name
+		if next != nil {
+			if oldIndex >= 0 {
+				written[key] = slices.Delete(written[key], oldIndex, oldIndex+1)
+			}
+			stamp := stampOf(next)
+			written[stamp] = append(written[stamp], member{name, next})
 		}
 	}
 }
 
-func returnedIdentity(root *os.Root, name string) ([2]uint64, error) {
-	info, err := root.Lstat(name)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
-		return [2]uint64{}, nil
-	}
-	if err != nil {
-		return [2]uint64{}, err
-	}
-	file, err := root.Open(name)
-	if err != nil {
-		return [2]uint64{}, err
-	}
-	defer file.Close()
-	return localfs.FileIdentity(file)
+// Group candidates by metadata so only a few need an identity comparison.
+type returnedFileStamp struct {
+	modified time.Time
+	size     int64
 }
 
-func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader) (identity [2]uint64, err error) {
+func stampOf(info fs.FileInfo) returnedFileStamp {
+	return returnedFileStamp{info.ModTime(), info.Size()}
+}
+
+func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader) (result fs.FileInfo, err error) {
 	mode := fs.FileMode(h.Mode)&0777 | 0400
 	if h.Typeflag == tar.TypeLink { // a second name for a file above
 		first, openErr := root.Open(path.Clean(h.Linkname))
 		if openErr != nil {
-			return identity, openErr
+			return nil, openErr
 		}
 		defer func() { err = errors.Join(err, first.Close()) }()
 		info, statErr := first.Stat()
 		if statErr != nil {
-			return identity, statErr
+			return nil, statErr
 		}
 		mode, data = info.Mode().Perm(), first
 	}
 	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-		return identity, err
+		return nil, err
 	}
 	// Publish only after reading the full member, preserving earlier results.
 	tmp := path.Join(path.Dir(name), ".myce-unpack-"+rand.Text())
 	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
-		return identity, err
+		return nil, err
 	}
 	defer root.Remove(tmp)
 	_, copyErr := io.Copy(out, data)
 	if h.Typeflag == tar.TypeLink && copyErr == nil {
 		copyErr = out.Chmod(mode)
 	}
-	identity, idErr := localfs.FileIdentity(out)
-	if err := errors.Join(copyErr, idErr, out.Close()); err != nil {
-		return identity, err
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return nil, err
 	}
 	if prior != "" && prior != name {
 		equal, err := sameReturnedFile(root, name, tmp)
 		if err != nil {
-			return identity, err
+			return nil, err
 		}
 		if !equal {
-			return identity, fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results: %w", prior, name, ErrReturnedPathCollision)
+			return nil, fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results: %w", prior, name, ErrReturnedPathCollision)
 		}
-		return identity, nil
+		return nil, nil
 	}
-	return identity, root.Rename(tmp, name)
+	info, err := root.Lstat(tmp)
+	if err != nil {
+		return nil, err
+	}
+	return info, root.Rename(tmp, name)
 }
 
 // Compare only on a collision, after the tar member has been read in full.

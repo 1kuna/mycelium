@@ -147,6 +147,36 @@ func TestUnpackDistinctResultsWithCaseVariants(t *testing.T) {
 	}
 }
 
+func TestUnpackReplacesUnreadableDestination(t *testing.T) {
+	var data bytes.Buffer
+	tw := tar.NewWriter(&data)
+	if err := tw.WriteHeader(&tar.Header{Name: "report", Mode: 0600, Size: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), WrittenFiles)
+	if err := os.WriteFile(archive, data.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	dest := filepath.Join(out, "report")
+	if err := os.WriteFile(dest, []byte("old"), 0); err != nil {
+		t.Fatal(err)
+	}
+	names, _, err := Unpack(archive, out)
+	if err != nil || !slices.Equal(names, []string{"report"}) {
+		t.Fatalf("unpacked %v: %v", names, err)
+	}
+	if body, err := os.ReadFile(dest); err != nil || string(body) != "new" {
+		t.Fatalf("report = %q: %v", body, err)
+	}
+}
+
 func TestReturnFilesPreservesExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name, exit string
