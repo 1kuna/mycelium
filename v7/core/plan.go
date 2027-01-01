@@ -669,6 +669,12 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
+	v.LostOverRAM, v.ResidentStage = j.LostOverRAM, pipelineResident(j)
+	if s.WallTime != "" {
+		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
+			v.WallTime = d
+		}
+	}
 	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.PlacementCost = s.PlacementCost
@@ -758,11 +764,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.YieldTo, v.CarryTo, v.CutOff = j.YieldTo, j.CarryTo, j.CutOff
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
-	if s.WallTime != "" {
-		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
-			v.WallTime = d
-		}
-	}
 	if !v.Ready {
 		v.Upstream = q.producer(j)
 	}
@@ -772,8 +773,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 			break
 		}
 	}
-	if pipelineResident(j) {
-		v.ResidentStage = true
+	if v.ResidentStage {
 		v.Stage = j.Pipeline.Index
 	}
 	v.Reason = coreReason(j)

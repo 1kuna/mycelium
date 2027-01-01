@@ -1520,6 +1520,7 @@ type JobView struct {
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
+	LostOverRAM   bool   `json:",omitempty"` // keep other batch jobs off its unified GPU after a lost over-grant attempt
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 
@@ -2258,8 +2259,8 @@ type Fence struct {
 }
 
 // IdleSlot is a slot (card or CPU pool) with room while a ready job that
-// could use it doesn't start there. Legitimate only under another owner's
-// reason, or a Mycelium reason still inside its By.
+// could use it doesn't start there. Legitimate only when a checked blocker
+// or reservation prevents that start on the slot's route.
 type IdleSlot struct {
 	Machine     string
 	Slot        string // device ID or "cpu"

@@ -74,6 +74,11 @@ platform family.
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
+If a worker is lost after reporting a RAM peak above the grant on a unified
+GPU, the same job waits for other batch jobs to leave that GPU before retrying.
+Other batch jobs wait for the retry to finish before joining that GPU. The
+usual memory bookings and sharing rules still apply to services and CPU work.
+
 Checkout history gives ordinary CPU work a starting guess and follows the
 same admission safeguards as the RAM family median. It matches the project,
 invocation, inputs and execution family. A proven memory stop raises that

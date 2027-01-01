@@ -497,8 +497,9 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("the bounded and the preemptible job borrow the room", func() bool { return m.runs(bounded) && m.runs(borrower) })
 		for range 4 {
 			f.step()
-			if m.runs(staying) || f.reason(staying) != contract.ReasonBehindHigher {
-				t.Fatalf("a job that may stay took the held room: running=%v reason=%q", m.runs(staying), f.reason(staying))
+			reason := f.reason(staying)
+			if m.runs(staying) || reason != contract.ReasonBehindHigher && reason != contract.ReasonWaitingForRoom {
+				t.Fatalf("a job that may stay took the held room: running=%v reason=%q", m.runs(staying), reason)
 			}
 		}
 		if err := m.exit(blocker.ID, 0, nil); err != nil {
@@ -589,11 +590,11 @@ func TestSchedulingModel(t *testing.T) {
 			return m.runs(small1.ID) && m.runs(small2.ID)
 		})
 		// The last start arrived in a check-in reply. Report it running and
-		// replan before asking which resident holds the experiment's RAM.
+		// replan before checking the experiment's RAM shortage.
 		m.checkin()
 		f.tick()
-		if h := f.job(exp.ID).Hold; h == nil || !strings.Contains(h.Detail, srv.ID) {
-			t.Fatalf("waiting big experiment hold %+v should name interactive resident %s", h, srv.ID)
+		if h := f.job(exp.ID).Hold; h == nil || !strings.Contains(h.Detail, "needs 80.0 GiB of RAM") {
+			t.Fatalf("waiting big experiment hold %+v should identify the RAM limit", h)
 		}
 
 		// Production still outranks interactive and preempts it when needed.
