@@ -9,15 +9,15 @@ Put `myce run --` in front of the project's own command, in the folder you'd run
 
 `myce run -- ./scripts/test.sh`
 
-Mycelium picks a computer, sends uncommitted files, and returns output and changed files. Let it finish in the background. Put options before `--`.
+Mycelium works out what the command needs and picks the computer, so leave that choice to it. It sends uncommitted files and returns output and changed files. Let it finish in the background. Put options before `--`.
 
 - **Saved job:** if `.mycelium/adapter.yaml` names one, use `myce run --summary --entry NAME`.
 - **PR tests:** When running an attached test on an already-pushed PR commit, use `--github-status SUITE` with a stable public suite name unless the saved entry declares `github_status`.
 - **One run per value:** `myce run -- python3 try.py --seed {} ::: 1 2 3`
 - **Required GPU backend:** add `--gpu cuda`, `xpu` or `metal`.
 - **Keep here:** a check of a few seconds, such as one small test file, or work that needs this computer's hardware, a signed-in app, a running database or Git history. Send whole test suites, even for a quick check.
-- **The same command and files** return the saved result. Add `--key NEW` to run it again.
+- **Running the same command on the same files** returns the saved result while it's kept. Add `--key NEW` for a fresh run.
 - **If it's refused or stops,** follow the message. If it's only waiting, leave it.
 - **Already have a job ID?** Run `myce wait ID` once in the background.
 
-More: [files, tools and options](references/submit.md) · [waiting and errors](references/waiting.md) · [pause or cancel](references/control.md) · [results](references/results.md) · [GPU](references/gpu.md) · [shared local models](references/models.md) · [saves and private data](references/execution.md) · [set up a project](setup-project.md). Tell us what was confusing with [`myce feedback`](references/feedback.md).
+More: [files, tools and results](references/submit.md) · [failed, slow or stopped](references/waiting.md) · [GPU](references/gpu.md) · [shared local models](references/models.md) · [private data and saves](references/execution.md) · [set up a project](setup-project.md). If something was confusing, tell us with `myce feedback` (`--help` shows how).

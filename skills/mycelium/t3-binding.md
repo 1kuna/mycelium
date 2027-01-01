@@ -2,8 +2,8 @@
 
 For ordinary jobs, use the [command in the Mycelium skill](SKILL.md) with
 T3's background command runner. It reports the result when the command
-exits. The [waiting reference](references/waiting.md#wait) covers batches,
-output files, holds and interruptions.
+exits. The [waiting reference](references/waiting.md) covers errors, holds and
+interruptions. See [files, tools and results](references/submit.md) for batches.
 
 ## Opt in to per-job completion wakes
 

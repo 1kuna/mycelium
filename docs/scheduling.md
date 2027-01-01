@@ -300,6 +300,15 @@ more before that computer tries again, and loses no attempt. The planner keeps t
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
 
+On the unified-memory CUDA route, the worker can start an NVIDIA MPS server
+for each job. Interactive jobs and exclusive jobs run without it. A GPU fault
+can affect every process sharing that server. Finish and synchronize each
+process before it exits. For profiling tools such as `cuda-gdb` or code that
+requires CUDA dynamic parallelism, clear `CUDA_MPS_PIPE_DIRECTORY` inside the
+command, for example `env CUDA_MPS_PIPE_DIRECTORY= python profile.py`. The
+worker sets this variable after applying `run.env`. A job that loses its
+server twice can start without one.
+
 ## Usage and idle time
 
 ```sh
