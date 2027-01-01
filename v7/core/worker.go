@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/slowlog"
 	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
@@ -1618,24 +1619,40 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 	return contract.ErrStale
 }
 
+var slowCompletions slowlog.Logger
+
 // Complete accepts an attempt's result. Outputs are verified in the store
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
+	received := q.clock.Now()
 	q.mu.Lock()
+	firstWait := q.clock.Now().Sub(received)
 	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.beginFileCheck(), q.specOf(r.Ref.Job)
 	q.mu.Unlock()
 	defer q.endFileCheck(epoch)
 	if err != nil {
 		return err
 	}
+	verify := q.clock.Now()
 	files := resultFiles(r)
 	statErr := q.checkHeld(ctx, "outputs", spec, files)
+	publish := q.clock.Now()
+	var finalWait time.Duration
+	defer func() {
+		now := q.clock.Now()
+		if elapsed := now.Sub(received); elapsed >= slowlog.Threshold {
+			slowCompletions.Printf("queue: slow complete elapsed=%s turn_wait=%s verify=%s publish=%s",
+				elapsed.Round(time.Millisecond), (firstWait + finalWait).Round(time.Millisecond),
+				publish.Sub(verify).Round(time.Millisecond), (now.Sub(publish) - finalWait).Round(time.Millisecond))
+		}
+	}()
 	q.mu.Lock()
+	finalWait = q.clock.Now().Sub(publish)
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
 		return err
 	}
-	return q.complete(r, epoch, files, statErr)
+	return q.complete(r, epoch, files, statErr, received)
 }
 
 func resultFiles(r contract.AttemptResult) contract.FileManifest {
@@ -1649,7 +1666,7 @@ func resultFiles(r contract.AttemptResult) contract.FileManifest {
 	return files
 }
 
-func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.FileManifest, statErr error) error {
+func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.FileManifest, statErr error, received time.Time) error {
 	if err := q.fenced("outputs", epoch, files); err != nil {
 		return err
 	}
@@ -1671,6 +1688,17 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		j := w.job(r.Ref.Job)
 		w.name(j.Spec, refs(r.Kept)...)
 		a.ResultTransferred = true
+		if !r.ExitedAt.IsZero() && r.Upload >= 0 && r.AfterExit >= r.Upload {
+			a.ResultTiming = &contract.ResultTiming{
+				UploadSeconds:       r.Upload.Seconds(),
+				WorkerFinishSeconds: (r.AfterExit - r.Upload).Seconds(),
+				QueueFinishSeconds:  max(0, w.now.Sub(received)).Seconds(),
+			}
+			if r.StartedAt != nil && r.Command != nil && *r.Command >= 0 {
+				seconds := r.Command.Seconds()
+				a.ResultTiming.CommandSeconds = &seconds
+			}
+		}
 		outcome := r.Outcome
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt {
 			outcome = sidecarOutcome(j, a, &r)
