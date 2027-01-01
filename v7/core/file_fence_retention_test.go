@@ -2,12 +2,48 @@ package core
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 )
+
+func TestCanceledReuseDoesNotRenewRetention(t *testing.T) {
+	e := newEnv(t)
+	file := ref(1)
+	e.blobs.add(file)
+	must(t, e.q.FileStored(e.ctx, file))
+	before, _, err := e.q.FileLastUse(file.SHA256)
+	must(t, err)
+	e.clock.Advance(time.Second)
+
+	checking, continueCheck := make(chan struct{}), make(chan struct{})
+	e.blobs.mu.Lock()
+	e.blobs.statEntered, e.blobs.block = checking, continueCheck
+	e.blobs.mu.Unlock()
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := e.q.FileReused(ctx, file)
+		result <- err
+	}()
+	<-checking
+	e.q.mu.Lock()
+	close(continueCheck)
+	cancel()
+	e.q.mu.Unlock()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled HEAD returned %v", err)
+	}
+	after, _, err := e.q.FileLastUse(file.SHA256)
+	must(t, err)
+	if !after.Equal(before) {
+		t.Fatal("canceled HEAD renewed retention")
+	}
+}
 
 func TestFileIdleRechecksTheQueue(t *testing.T) {
 	e := newEnv(t)

@@ -72,6 +72,153 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, err
 }
 
+func TestUploadBlobHeadWaitsForDecisionAndRecoversFromLostConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		first    func(*http.Request) error
+		requests int
+		elapsed  time.Duration
+	}{
+		{"slow decision", func(r *http.Request) error {
+			select {
+			case <-time.After(2 * time.Second):
+				return nil
+			case <-r.Context().Done():
+				return r.Context().Err()
+			}
+		}, 1, 2 * time.Second},
+		{"cut connection", func(*http.Request) error { return io.ErrUnexpectedEOF }, 2, time.Second},
+		{"silent connection", func(r *http.Request) error {
+			<-r.Context().Done()
+			return r.Context().Err()
+		}, 2, 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte("already stored")
+			ref := refOf(data)
+			path := filepath.Join(t.TempDir(), "file")
+			writeFile(t, path, data)
+			synctest.Test(t, func(t *testing.T) {
+				requests := 0
+				hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+					requests++
+					if r.Method != http.MethodHead || r.URL.Path != blobsPath+ref.SHA256 {
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					}
+					if requests == 1 {
+						if err := tc.first(r); err != nil {
+							return nil, err
+						}
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, ContentLength: ref.SizeBytes,
+						Header: http.Header{"Etag": {strconv.Quote(ref.SHA256)}}}, nil
+				})}
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				defer cancel()
+				start := time.Now()
+				got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+				if got != ref || err != nil || requests != tc.requests || time.Since(start) != tc.elapsed {
+					t.Fatalf("got %v, %v in %s with %d requests", got, err, time.Since(start), requests)
+				}
+			})
+		})
+	}
+}
+
+func TestSlowBlobMissDoesNotDelayStalledUploadRecovery(t *testing.T) {
+	data := []byte("new file")
+	ref := refOf(data)
+	path := filepath.Join(t.TempDir(), "file")
+	writeFile(t, path, data)
+	synctest.Test(t, func(t *testing.T) {
+		heads, patches := 0, 0
+		hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+			switch r.Method {
+			case http.MethodHead:
+				heads++
+				if heads == 1 {
+					time.Sleep(3 * time.Second)
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			case http.MethodPost:
+				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Header: http.Header{
+					"Upload-Offset": {"0"}, "Upload-Length": {strconv.FormatInt(ref.SizeBytes, 10)},
+				}}, nil
+			case http.MethodPatch:
+				patches++
+				if patches == 1 {
+					start := time.Now()
+					<-r.Context().Done()
+					if elapsed := time.Since(start); elapsed != time.Second {
+						t.Errorf("silent PATCH canceled after %s, want 1s", elapsed)
+					}
+					return nil, r.Context().Err()
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody,
+					Header: http.Header{http.CanonicalHeaderKey(verifiedHead): {ref.SHA256}}}, nil
+			}
+			return nil, errors.New("unexpected method")
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		start := time.Now()
+		got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+		if got != ref || err != nil || heads != 2 || patches != 2 || time.Since(start) != 5*time.Second {
+			t.Fatalf("got %v, %v in %s with %d HEADs and %d PATCHes", got, err, time.Since(start), heads, patches)
+		}
+	})
+}
+
+func TestUploadWaitsForEachStorageDecision(t *testing.T) {
+	data := []byte("new file")
+	ref := refOf(data)
+	path := filepath.Join(t.TempDir(), "file")
+	writeFile(t, path, data)
+	synctest.Test(t, func(t *testing.T) {
+		var requested []string
+		hc := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+			requested = append(requested, r.Method+" "+r.URL.Path)
+			res := &http.Response{Body: http.NoBody, Header: make(http.Header)}
+			switch {
+			case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, blobsPath):
+				res.StatusCode = http.StatusNotFound
+			case r.Method == http.MethodPost:
+				res.StatusCode = http.StatusCreated // older queues omit the offset
+			case r.Method == http.MethodHead:
+				res.StatusCode = http.StatusOK
+				res.Header.Set("Upload-Offset", "0")
+				res.Header.Set("Upload-Length", strconv.FormatInt(ref.SizeBytes, 10))
+			case r.Method == http.MethodPatch:
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return nil, err
+				}
+				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				res.StatusCode = http.StatusNoContent
+				res.Header.Set(verifiedHead, ref.SHA256)
+			default:
+				return nil, errors.New("unexpected method")
+			}
+			select {
+			case <-time.After(3 * time.Second):
+				return res, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		got, err := putPath(ctx, NewTransfer("https://queue.example", "", hc), path)
+		want := []string{"HEAD " + blobsPath + ref.SHA256, "POST " + uploadsPath,
+			"HEAD " + uploadsPath + ref.SHA256, "PATCH " + uploadsPath + ref.SHA256}
+		if got != ref || err != nil || !slices.Equal(requested, want) {
+			t.Fatalf("got %v, %v with requests %v", got, err, requested)
+		}
+	})
+}
+
 func TestBatchReuseLeavesDoubtfulBlobForUploadToRepair(t *testing.T) {
 	q := newQueueSide(t, OnReuseFiles(func(ctx context.Context, refs []contract.FileRef, present func(context.Context, contract.FileRef) (bool, error)) ([]contract.FileRef, error) {
 		var reused []contract.FileRef
