@@ -99,6 +99,8 @@ func TestPortableInlineXcodeBuildRequiresFullXcode(t *testing.T) {
 		{"tool installed by script", "bash setup.sh\nxcodebuild -version", false},
 		{"custom Xcode", "DEVELOPER_DIR=/opt/Xcode xcodebuild -version", false},
 		{"optional Xcode", "xcodebuild -version || true", false},
+		{"nonfatal Xcode", "xcodebuild -version\necho continuing", false},
+		{"direct Xcode", "xcodebuild -version", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sub, _, err := Portable(t.Context(), PortableOptions{

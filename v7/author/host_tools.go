@@ -164,7 +164,8 @@ func (s *toolScan) shell(dir, text string, inline bool) {
 	if err != nil {
 		return
 	}
-	for _, stmt := range f.Stmts {
+	errexit := false
+	for i, stmt := range f.Stmts {
 		if stmt.Background || stmt.Negated {
 			inline = false
 			continue
@@ -187,12 +188,15 @@ func (s *toolScan) shell(dir, text string, inline bool) {
 				inline = false
 			}
 		}
-		// A literal xcodebuild at the start of an inline recipe needs full
-		// Xcode. After other commands, the recipe could have installed or
-		// selected its own tools, so retain the ordinary placement hint.
-		if inline && len(args) > 0 && !shellErrexit(args) {
-			s.requiresXcode = args[0] == "xcodebuild"
-			inline = false
+		// Require full Xcode only if the inline recipe starts with
+		// xcodebuild and its failure would fail the recipe.
+		if inline && len(args) > 0 {
+			if shellErrexit(args) {
+				errexit = true
+			} else {
+				s.requiresXcode = args[0] == "xcodebuild" && (errexit || i == len(f.Stmts)-1)
+				inline = false
+			}
 		}
 		if len(args) == 0 {
 			continue
