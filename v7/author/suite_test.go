@@ -923,7 +923,6 @@ func TestGitCheckoutWithThousandsOfInputs(t *testing.T) {
 	}
 }
 
-// Naming a file sends it, whether Git ignores it or it lies elsewhere.
 func TestNameFilesAfterShellCD(t *testing.T) {
 	dir, run := checkout(t, map[string]string{
 		"scripts/check/.gitkeep": "",
@@ -942,8 +941,32 @@ func TestNameFilesAfterShellCD(t *testing.T) {
 		strings.Contains(mapped, outside) || len(n.outside) != 1 {
 		t.Fatalf("mapped command %q, result folders %v", mapped, n.outside)
 	}
+	input := filepath.Join(filepath.Dir(dir), "input.txt")
+	if err := os.WriteFile(input, []byte("input"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"(cd scripts; :); cat ../input.txt", "cd scripts | :; cat ../input.txt"} {
+		command := [][]string{{"sh", "-c", text}}
+		n, err := nameFiles(t.Context(), dir, tree, command, nil, nil, nil, false, "", "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(n.inputs) != 1 || strings.Contains(command[0][2], "../") {
+			t.Fatalf("%q sent %v as %q", text, n.inputs, command[0][2])
+		}
+	}
+	for text, rest := range map[string]string{
+		"cd scripts && cat ../docs/index.md":                 "cat ../docs/index.md",
+		"echo a; cd scripts 2>/dev/null && ls ../docs":       "ls ../docs",
+		"cd scripts && true || exit 1; cat ../docs/index.md": "cat ../docs/index.md",
+	} {
+		if at := afterShellCD(text); at < 0 || !strings.HasSuffix(text[at:], rest) || strings.Contains(text[at:], "cd ") {
+			t.Fatalf("%q: cd ends at %d", text, at)
+		}
+	}
 }
 
+// Naming a file sends it, whether Git ignores it or it lies elsewhere.
 func TestNameFiles(t *testing.T) {
 	ctx := context.Background()
 	dir, _ := checkout(t, map[string]string{".gitignore": "local-only/\nout\n*.npz\n.env*\n", "lib.py": "1", "data/readme": "1"})
