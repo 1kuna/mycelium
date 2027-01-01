@@ -270,7 +270,7 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, false, viewUnavailable("environment image cache key is busy")
 		}
 	} else {
-		unlock, err = c.lockKeyContext(ctx, recipe)
+		unlock, err = c.lockBuildKey(ctx, recipe, req)
 		if err != nil {
 			return marker{}, false, err
 		}
@@ -395,6 +395,7 @@ func (c *Cache) holdReadyImage(r contract.EnvironmentRecipe, key string, install
 }
 
 func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan) (m marker, reused bool, err error) {
+	defer foregroundBuildPhase(req, "")
 	recipe := req.Recipe.Key
 	start := time.Now()
 	stage := c.buildStage(recipe)
@@ -419,10 +420,12 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		return marker{}, false, publicStep("could not resolve the wheel build folder", err, ctx)
 	}
 	image := filepath.Join(installRoot, "image")
+	foregroundBuildPhase(req, "install")
 	m, err = c.installPublic(ctx, req, logs, resolved, stage, image)
 	if err != nil {
 		return marker{}, false, publicStep("could not build a verified wheel image", err, ctx)
 	}
+	foregroundBuildPhase(req, "publish")
 	if resolved.document != nil {
 		m.Key = resolved.imageKey(recipe, m.WheelDigests)
 		if m.Key == "" {

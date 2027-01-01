@@ -180,6 +180,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				StagingSeconds:     res.Staging.Seconds(),
 				PreparationSeconds: (res.Setup - res.Staging).Seconds(),
 				StagedBytes:        res.StagedBytes,
+				Phases:             res.SetupPhases,
 			}
 		}
 		if len(a.Devices) == 1 && !a.Whole && res.DeviceOverlap != nil &&

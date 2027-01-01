@@ -12,6 +12,25 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestStatusShowsSlowSetupPhases(t *testing.T) {
+	setup := &contract.WorkerSetup{StagingSeconds: 3, PreparationSeconds: 5,
+		Phases: contract.SetupPhases{
+			Environment:  contract.EnvironmentSetup{Wait: time.Second, Install: 3 * time.Second, Activate: 50 * time.Millisecond, Publish: 100 * time.Millisecond},
+			SlowestInput: contract.InputSetup{Bytes: 4e6, Wait: 2 * time.Second, Fetch: 300 * time.Millisecond, Total: 3 * time.Second},
+		}}
+	job := contract.Job{State: contract.StateSucceeded, WorkerSetup: setup}
+	for _, want := range []string{"Staging 3s", "4.00 MB, cache wait 2s, fetch/verify 300ms", "download/install 3s, activation 50ms, publish 100ms"} {
+		if got := statusLine(job); !strings.Contains(got, want) {
+			t.Errorf("status %q misses %q", got, want)
+		}
+	}
+	setup.StagingSeconds = 0.25
+	setup.Phases.Environment = contract.EnvironmentSetup{Wait: time.Millisecond}
+	if got := statusLine(job); strings.Contains(got, "Staging") || strings.Contains(got, "Environment") {
+		t.Errorf("fast setup crowded status: %q", got)
+	}
+}
+
 func TestHealthShowsTheReportedWindow(t *testing.T) {
 	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {

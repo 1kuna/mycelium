@@ -261,6 +261,10 @@ Wait replies limit history reads. Attempt fields describe the last grant.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker
   records process custody. Queue delivery and later sidecar startup fall
   outside both intervals. Missing timing means unknown.
+  For slow setup, status also shows the foreground build's cache wait,
+  download/install, activation and publishing, and the slowest input's
+  cache wait and fetch/verification. The JSON `worker_setup.phases` field
+  carries these optional measurements in nanoseconds even for fast jobs.
 - `result_timing` separates command time, output collection and upload, and
   the remaining finish time on the worker and queue. The command interval
   requires observed start and exit times for the main process. Queue

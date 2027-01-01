@@ -40,6 +40,7 @@ type record struct {
 	Setup                time.Duration             `json:"setup"`
 	Staging              time.Duration             `json:"staging"`
 	Staged               uint64                    `json:"staged_bytes"`
+	SetupPhases          contract.SetupPhases      `json:"setup_phases,omitzero"`
 	DiskBase             uint64                    `json:"disk_base,omitempty"`   // in the attempt's folders when its command started
 	Released             bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
 	Preserved            bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release

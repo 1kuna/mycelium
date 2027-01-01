@@ -312,6 +312,8 @@ func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io
 }
 
 func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, published contract.EnvironmentImage, logs io.Writer) (_ marker, err error) {
+	foregroundBuildPhase(req, "install")
+	defer foregroundBuildPhase(req, "")
 	r := req.Recipe
 	var m marker
 	if err := json.Unmarshal(published.Marker, &m); err != nil {
@@ -359,6 +361,7 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if err := checkWheelRecords(ctx, image, m); err != nil {
 		return marker{}, err
 	}
+	foregroundBuildPhase(req, "publish")
 	m.Bytes = treeBytes(image)
 	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, err

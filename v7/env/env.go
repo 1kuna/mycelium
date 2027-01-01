@@ -316,6 +316,18 @@ func (c *Cache) lockKeyContext(ctx context.Context, key string) (func(), error) 
 	}
 }
 
+func foregroundBuildPhase(req contract.EnvRequest, phase string) {
+	if req.BuildPhase != nil && req.BackgroundRAM == 0 {
+		req.BuildPhase(phase)
+	}
+}
+
+func (c *Cache) lockBuildKey(ctx context.Context, key string, req contract.EnvRequest) (func(), error) {
+	foregroundBuildPhase(req, "wait")
+	defer foregroundBuildPhase(req, "")
+	return c.lockKeyContext(ctx, key)
+}
+
 func (c *Cache) tryLockKey(key string) (func(), bool) {
 	gate := c.keyGate(key)
 	select {
@@ -881,7 +893,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 		return contract.Activation{}, cacheMiss(r.Key)
 	}
-	unlock, err := c.lockKeyContext(ctx, r.Key)
+	unlock, err := c.lockBuildKey(ctx, r.Key, req)
 	if err != nil {
 		return contract.Activation{}, err
 	}
@@ -1133,6 +1145,7 @@ func writeFile(p string, b []byte) error {
 // the payload. A later sync trusts the metadata, so an unpublished uv
 // install must start clean. Shared package downloads survive the reset.
 func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer, hold contract.DiskReservation) (_ marker, err error) {
+	defer foregroundBuildPhase(req, "")
 	dir := c.envDir(r.Key)
 	custom := len(r.Build) > 0
 	npm := r.LockedNPM()
@@ -1165,6 +1178,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
+	foregroundBuildPhase(req, "install")
 	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
 		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
 		if err != nil {
@@ -1204,6 +1218,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
 	for _, step := range steps {
+		foregroundBuildPhase(req, "install")
 		argv := step.argv
 		tool := argv[0]
 		stepEnv := maps.Clone(env)
@@ -1257,6 +1272,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		layer := step.activate
 		if step.pixi != "" {
+			foregroundBuildPhase(req, "activate")
 			var vars map[string]string
 			if layer, vars, err = c.pixiActivation(ctx, argv[0], step.pixi, dir, stepEnv, req); err != nil {
 				return marker{}, err
@@ -1269,6 +1285,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		activate(m.Activation, layer)
 	}
+	foregroundBuildPhase(req, "publish")
 	if m.needsGoCache(runtime.GOOS) {
 		c.prepareGoCache(ctx, dir, req, &m)
 		if err := ctx.Err(); err != nil {

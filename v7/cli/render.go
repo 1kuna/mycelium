@@ -133,7 +133,35 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
-	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning))
+	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning), setupPhaseText(j.WorkerSetup))
+}
+
+func setupPhaseText(setup *contract.WorkerSetup) string {
+	if setup == nil {
+		return ""
+	}
+	const slow = 2 * time.Second
+	var lines []string
+	if in := setup.Phases.SlowestInput; seconds(setup.StagingSeconds) >= slow && in.Total > 0 {
+		size := ""
+		if in.Bytes > 0 {
+			size = fmt.Sprintf(", %.2f MB", float64(in.Bytes)/1e6)
+		}
+		fetch := "fetch/verify"
+		if in.Tree {
+			fetch = "fetch/verify/build"
+		}
+		lines = append(lines, fmt.Sprintf("Staging %s (slowest input %s%s, cache wait %s, %s %s)",
+			span(seconds(setup.StagingSeconds)), in.Total.Round(time.Millisecond), size,
+			in.Wait.Round(time.Millisecond), fetch, in.Fetch.Round(time.Millisecond)))
+	}
+	env := setup.Phases.Environment
+	if env.Wait+env.Install+env.Activate+env.Publish >= slow {
+		lines = append(lines, fmt.Sprintf("Environment (build wait %s, download/install %s, activation %s, publish %s)",
+			env.Wait.Round(time.Millisecond), env.Install.Round(time.Millisecond),
+			env.Activate.Round(time.Millisecond), env.Publish.Round(time.Millisecond)))
+	}
+	return strings.Join(lines, ". ")
 }
 
 func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) string {
