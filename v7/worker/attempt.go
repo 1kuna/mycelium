@@ -107,6 +107,8 @@ type attempt struct {
 	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
+
+	recoveryCustodies []contract.Custody
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {

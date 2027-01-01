@@ -2313,8 +2313,48 @@ func (e sharedSidecarCache) Prepare(ctx context.Context, req contract.EnvRequest
 	return act, err
 }
 
+func TestEnvironmentHoldRecoveryAtLaunchWriteBoundaries(t *testing.T) {
+	state := t.TempDir()
+	dirs := attemptDirs(state, "job-1-1")
+	if err := os.MkdirAll(dirs.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(custodyDir(state), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Ref: ref1, Dirs: dirs}
+	for _, boundary := range []string{"before-custody", "after-custody", "before-go-ahead"} {
+		t.Run(boundary, func(t *testing.T) {
+			if boundary == "after-custody" {
+				rec.Custody = &contract.Custody{Ref: ref1, Dirs: dirs, Leader: 42, Birth: "fixture"}
+				rec.EnvironmentHolds = []string{}
+			}
+			if err := writeRecord(state, rec); err != nil {
+				t.Fatal(err)
+			}
+			if boundary == "before-go-ahead" {
+				if err := writeEnvironmentHoldReceipt(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			records, err := readRecords(state)
+			if err != nil || len(records) != 1 {
+				t.Fatalf("restart read %d journals: %v", len(records), err)
+			}
+			prior := recoverLaunch(fakeEnvs{}, records[0])
+			started := boundary != "before-custody"
+			if prior.started != started || (prior.hold != nil) != started {
+				t.Fatalf("recovery at %s: launch evidence=%t, hold=%t", boundary, prior.started, prior.hold != nil)
+			}
+			if prior.hold != nil {
+				prior.hold()
+			}
+		})
+	}
+}
+
 func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
-	for _, kind := range []string{"current", "legacy", "incomplete", "empty", "wrong", "missing-receipt", "missing"} {
+	for _, kind := range []string{"current", "legacy", "incomplete", "empty", "wrong", "missing-receipt", "missing-custody", "missing"} {
 		t.Run(kind, func(t *testing.T) {
 			h := makeHarness(t)
 			root := filepath.Join(h.root, "cache")
@@ -2371,6 +2411,8 @@ func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
 					rec.EnvironmentHolds = []string{}
 				case "wrong":
 					rec.EnvironmentHolds = []string{idle.Key}
+				case "missing-custody":
+					rec.Custody = nil
 				case "missing":
 					if err := os.Remove(recordPath(h.root, rec.Ref)); err != nil {
 						t.Fatal(err)
@@ -2378,6 +2420,12 @@ func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
 					continue
 				}
 				if err := writeRecord(h.root, rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "current" {
+				// A legacy empty attempt directory has no evidence of a launch.
+				if err := os.MkdirAll(attemptDirs(h.root, "old-job-1").Root, 0700); err != nil {
 					t.Fatal(err)
 				}
 			}

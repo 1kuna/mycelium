@@ -113,7 +113,9 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 	}
 	preservedAttempts{w.cfg.Node.StateRoot}.receipts(func(receipt string, ref contract.AttemptRef, kept preservation) {
 		w.mu.Lock()
-		held := w.attempts[ref] != nil || w.reclaiming[ref]
+		a := w.attempts[ref]
+		recovering := a != nil && a.phase == contract.PhaseRecovering && !a.cleaning
+		held := a != nil && !recovering || w.reclaiming[ref]
 		_, unknown := w.orphanHolds[kept.Path]
 		w.mu.Unlock()
 		if held {
@@ -122,7 +124,7 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		job, err := jobs.Job(ctx, ref.Job, "status")
 		var api *contract.APIError
 		expired := errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == contract.CodeJobUnknown
-		if expired && unknown {
+		if expired && (unknown || recovering) {
 			return
 		}
 		if !expired && (err != nil || job.ID != ref.Job) {
@@ -141,6 +143,15 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 					log.Printf("worker: %v: retained attempt needs operator reconciliation: %s; queue has no exact settlement and release for this machine", ref, kept.Reason)
 				}
 			}
+			return
+		}
+		if recovering {
+			w.mu.Lock()
+			if w.attempts[ref] == a && a.phase == contract.PhaseRecovering && !a.cleaning {
+				a.cleaning = true
+				close(a.exited)
+			}
+			w.mu.Unlock()
 			return
 		}
 		// The read can overlap the arrival of a directive. Check local
