@@ -1353,6 +1353,181 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 	}
 }
 
+// The launcher forwards TERM to its detached rank. A second TERM after
+// the rank restores its default handler would interrupt the save.
+func TestXPUStopLetsLauncherForwardTERM(t *testing.T) {
+	s := spec(t, `
+exec perl -e 'use POSIX;
+    alarm 8;
+    my $stopping = 0;
+    $SIG{TERM} = sub { $stopping = 1 };
+    my $child = fork();
+    die "fork: $!" unless defined $child;
+    if ($child == 0) {
+        POSIX::setsid() >= 0 or die "setsid: $!";
+        open F, ">rank-ready"; close F;
+        select(undef, undef, undef, 0.01) until $stopping;
+        $SIG{TERM} = "DEFAULT";
+        select(undef, undef, undef, 1.5);
+        open F, ">rank-saved"; close F;
+        exit 0;
+    }
+    select(undef, undef, undef, 0.01) until $stopping;
+    # Tear down coordination before signalling the rank.
+    select(undef, undef, undef, 0.25);
+    kill "TERM", -$child;
+    waitpid($child, 0);
+    exit(128 + ($? & 127)) if $? & 127;
+    exit 7;'
+`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	waitFor(t, "detached rank ready", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-ready"))
+		return err == nil
+	})
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	exit := waitExitOf(t, p)
+	_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-saved"))
+	if exit.Code == 143 && os.IsNotExist(err) {
+		t.Fatal("worker checkpoint interrupted by a second TERM")
+	}
+	if exit.Code != 7 || err != nil {
+		t.Fatalf("cooperative stop exit=%+v, saved=%v", exit, err)
+	}
+}
+
+func TestXPUTermRetriesWhenGroupSignalWasNotDelivered(t *testing.T) {
+	for _, first := range []syscall.Errno{syscall.EINTR, syscall.ESRCH} {
+		t.Run(first.Error(), func(t *testing.T) {
+			member := launchMember{cmd: &exec.Cmd{Process: &os.Process{Pid: 101}}}
+			calls := 0
+			send := func(pid int, sig syscall.Signal) error {
+				if pid != -101 || sig != syscall.SIGTERM {
+					t.Fatalf("signal %v to %d", sig, pid)
+				}
+				calls++
+				if calls == 1 {
+					return first
+				}
+				return nil
+			}
+			wantErr := error(first)
+			if first == syscall.ESRCH {
+				wantErr = nil
+			}
+			if err := member.signalGroup(syscall.SIGTERM, true, send); err != wantErr {
+				t.Fatalf("first send = %v, want %v", err, wantErr)
+			}
+			for range 2 {
+				if err := member.signalGroup(syscall.SIGTERM, true, send); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if calls != 2 {
+				t.Fatalf("delivery attempts = %d, want 2", calls)
+			}
+		})
+	}
+}
+
+func TestXPUStopSignalsEachGroupOnce(t *testing.T) {
+	for _, mode := range []string{"stop", "repeat", "ordinary exit", "sidecar failure"} {
+		t.Run(mode, func(t *testing.T) {
+			s := spec(t, `
+trap 'echo TERM >> main-signals' TERM
+touch main-ready
+while [ ! -f finish-main ]; do sleep .02; done
+exit 7
+`)
+			s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+			s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", `
+trap 'echo TERM >> sidecar-signals' TERM
+touch sidecar-ready
+while [ ! -f finish-sidecar ]; do sleep .02; done
+touch sidecar-exited-cleanly
+`}}}
+			if mode == "sidecar failure" {
+				s.Sidecars = append(s.Sidecars, contract.Sidecar{Name: "fails", Command: []string{"/bin/sh", "-c",
+					"while [ ! -f fail-sidecar ]; do sleep .02; done; exit 3"}})
+			}
+			touch := func(name string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(s.Dirs.Work, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			await := func(name string) {
+				t.Helper()
+				waitFor(t, name, func() bool {
+					_, err := os.Stat(filepath.Join(s.Dirs.Work, name))
+					return err == nil
+				})
+			}
+			p := start(t, New(Config{Slice: testSlice()}), s)
+			t.Cleanup(func() {
+				touch("finish-main")
+				touch("finish-sidecar")
+			})
+			await("main-ready")
+			await("sidecar-ready")
+
+			switch mode {
+			case "ordinary exit":
+			case "sidecar failure":
+				touch("fail-sidecar")
+				await("main-signals")
+				if _, err := os.Stat(filepath.Join(s.Dirs.Work, "sidecar-signals")); !os.IsNotExist(err) {
+					t.Fatalf("surviving sidecar signalled before main exited: %v", err)
+				}
+			default:
+				if err := p.Terminate(); err != nil {
+					t.Fatal(err)
+				}
+				await("main-signals") // first TERM saved
+				await("sidecar-signals")
+				if mode == "repeat" {
+					if err := p.Terminate(); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(250 * time.Millisecond)
+				}
+			}
+			touch("finish-main")
+			await("sidecar-signals")
+			hold := 500 * time.Millisecond
+			if mode == "stop" {
+				hold += sidecarGrace // a TERM-resistant sidecar outlives ordinary escalation
+			}
+			select {
+			case exit := <-p.Done():
+				t.Fatalf("sidecar still holds the fake card: premature exit %+v", exit)
+			case <-time.After(hold):
+			}
+			touch("finish-sidecar")
+			if exit := waitExitOf(t, p); exit.Code != 7 || exit.Signaled {
+				t.Fatalf("exit %+v", exit)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "sidecar-exited-cleanly")); err != nil {
+				t.Fatalf("sidecar did not exit voluntarily: %v", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(s.Dirs.Work, "sidecar-signals")); err != nil || string(data) != "TERM\n" {
+				t.Errorf("sidecar signals = %q, %v; want one TERM", data, err)
+			}
+			data, err := os.ReadFile(filepath.Join(s.Dirs.Work, "main-signals"))
+			if mode == "ordinary exit" {
+				if !os.IsNotExist(err) {
+					t.Errorf("main signals = %q, %v; want none", data, err)
+				}
+			} else if err != nil || string(data) != "TERM\n" {
+				t.Errorf("main signals = %q, %v; want one TERM", data, err)
+			}
+		})
+	}
+}
+
 // Sidecars start first, are ready before main, share their ports through the
 // environment, and stop after main. The command's start is when main began,
 // after the sidecar was ready, not when the tree did (round-9 B5).
@@ -1801,9 +1976,13 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		cooperative bool
+		eof         bool
+		termFirst   bool
 	}{
 		{name: "ordinary"},
 		{name: "intel", cooperative: true},
+		{name: "intel EOF", cooperative: true, eof: true},
+		{name: "intel EOF after TERM", cooperative: true, eof: true, termFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1817,9 +1996,10 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 			}
 			p := plan{Members: []member{
 				{Name: "early", Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
-					`while [ ! -f fail ]; do sleep .02; done; exit 1`}},
+					`trap 'echo TERM >> sidecar-term' TERM; touch sidecar-ready
+while [ ! -f fail ] && [ ! -f finish ]; do sleep .02; done; exit 1`}},
 				{Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
-					`trap 'touch term' TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`}},
+					`trap 'echo TERM >> term' TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`}},
 			}}
 			// Exercise the launcher's real Intel policy without opening a card.
 			if tc.cooperative {
@@ -1862,16 +2042,37 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 				<-ended
 			})
 			waitFor(t, "main installs its TERM trap", func() bool { return hasFile("ready") })
+			waitFor(t, "sidecar installs its TERM trap", func() bool { return hasFile("sidecar-ready") })
 			failedAt := time.Now()
-			if err := makeFile("fail"); err != nil {
-				t.Fatal(err)
+			if tc.eof {
+				awaitSignals := func() {
+					waitFor(t, "both groups receive TERM", func() bool { return hasFile("term") && hasFile("sidecar-term") })
+				}
+				if tc.termFirst {
+					if _, err := io.WriteString(input, "term\n"); err != nil {
+						t.Fatal(err)
+					}
+					awaitSignals()
+				}
+				if err := input.Close(); err != nil {
+					t.Fatal(err)
+				}
+				awaitSignals()
+			} else {
+				if err := makeFile("fail"); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "sidecar failure sends TERM", func() bool { return hasFile("term") })
 			}
-			waitFor(t, "sidecar failure sends TERM", func() bool { return hasFile("term") })
 			if tc.cooperative {
+				hold := sidecarGrace + 500*time.Millisecond
+				if tc.eof {
+					hold = 250 * time.Millisecond
+				}
 				select {
 				case <-ended:
 					t.Fatal("Intel launcher ended while its main command was still running")
-				case <-time.After(sidecarGrace + 500*time.Millisecond):
+				case <-time.After(hold):
 				}
 				if err := makeFile("finish"); err != nil {
 					t.Fatal(err)
@@ -1889,6 +2090,17 @@ func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
 			dec := json.NewDecoder(result)
 			if err := errors.Join(dec.Decode(&started), dec.Decode(&exit)); err != nil {
 				t.Fatal(err)
+			}
+			if tc.eof {
+				if started.Started == nil || exit.Detail != "supervisor_gone" || exit.Code != 125 || exit.Signaled {
+					t.Fatalf("unexpected supervisor EOF status: %+v", exit)
+				}
+				for _, name := range []string{"term", "sidecar-term"} {
+					if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != "TERM\n" {
+						t.Errorf("%s = %q, %v; want one TERM", name, got, err)
+					}
+				}
+				return
 			}
 			if started.Started == nil || exit.Fault != faultSidecar || !strings.Contains(exit.Cause, "sidecar early exited") {
 				t.Fatalf("sidecar failure lost: %+v", exit)
