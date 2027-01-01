@@ -1870,11 +1870,10 @@ for its age by that clock until the queue's home, or most of the computers that
 report, show the same time. Until then only the time that passes counts, so
 clean-up goes on by itself, later.
 
-**Never put a member's whole disk back to an earlier image and let it rejoin.** The
-machine has then forgotten decisions it helped to confirm and votes it gave, and
-nothing on it shows that. If a machine that lacks the last decisions is all this one
-finds, the two can run the queue without them. If a disk was put back,
-[follow the disk-image recovery steps](#recover-a-damaged-standby-copy).
+**Keep a member fenced after putting its disk back to an earlier image.**
+The queue cannot detect a whole-disk rollback. If the restored member forms a
+quorum with a lagging voter, it can lose confirmed jobs. Follow the
+[disk-image recovery steps](#recover-a-damaged-standby-copy) before reconnecting it.
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
@@ -1908,32 +1907,40 @@ what was deleted. The home's own files in `standby/` are the same. Its key is
 `queue.key` beside the database at the queue's home, and `queue.key.ID` in the
 NAS folder of the queue's files. The database names the ID of the key it needs,
 so a damaged or wrong file at home is replaced from the NAS, and the one there is
-never overwritten by another. The other members get it from the queue while they
-belong to it, and have it in memory only. Without a NAS, keep a copy of that file
-somewhere safe: if the home's disk is lost, only the running members have it.
+never overwritten by another. Standbys normally keep the key in memory only. The running
+queue grants the key based on fleet API credentials and a claimed current
+member ID. A home that cannot run the queue uses the shared joining identity,
+the caller's address and the members' voter lists. Without a NAS, save the
+home's current `queue.key` in secure storage independent of the home. After all
+survivors restart with home gone, use `myce queue copy --db QUEUE_DB --key KEY_FILE NEW_DB`
+to recover from a stopped copy. If the surviving group still has quorum, supplying
+the saved key as `queue.key` beside one survivor's database also lets the group
+serve again. Give only that queue's service account access to the file.
 
 With the setting off, the queue's database is a plain file. Its backup always
 is: restoring one needs no key.
 
-**When a machine that held a copy is lost or sold,** the files on its disk can't
-be read without that key. It does keep the fleet token and the queue's joining
-identity, which it needed to become the queue. To make those useless:
+**Retiring a machine that held a copy requires replacing the fleet token,
+joining identity and database key.** Schedule the rotation as maintenance.
 
-1. Set a [`queue` rule](scheduling.md) that leaves the machine out, and run
-   `myce detach NAME`.
-2. Replace the fleet token: run `myce install queue` at the queue's home with
-   `MYCE_TOKEN` set to a new one, and give that to every client that used the old one.
-3. If someone else may have the machine, replace the joining identity too: stop
-   the queue, delete `joining/identity.json` at its home, install the queue again and
-   attach every machine again. Until then, someone with the old one who can also
-   redirect your network's traffic can pose as the queue.
-4. If the machine may have been taken over while it ran, replace the key: turn
-   `standbys` off, delete `queue.key` at the home, and turn it on again.
+1. Exclude the machine with a [`queue` rule](scheduling.md#machine-and-queue-restrictions), revoke
+   its worker credential with `myce detach NAME`, and keep its old queue service
+   off or isolated from the fleet.
+2. While the survivors still use the old credentials, remove `standbys` at home
+   and restart it. Wait until home serves from the plain database and the
+   survivors have given up their old copies. Drain and uninstall workers that
+   need to reattach while they can still contact the old joining address.
+3. Stop home. Set aside the old `queue.key` securely if you need to read historical
+   backups, then remove `queue.key` and `joining/identity.json` from the active
+   queue folder. Run `myce install queue` with a fresh `MYCE_TOKEN`. Give
+   token-based clients the new token and reattach workers using the new joining
+   identity.
+4. Turn `standbys` back on. Home makes a new database key and the eligible
+   survivors get new copies. Check that the old token is rejected, that old
+   joining pins fail, and that the expected members hold copies.
 
-A machine that leaves gets nothing new. It deletes its copy when the queue tells
-it to. One that's cut off keeps the copy as it was then, and while its process
-still runs, the key. Removing a machine doesn't change the key, so it opens later
-copies too. Step 4 changes it.
+A retired machine may still read an old copy with a key it kept. Rotation
+protects copies made with the new key.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it
@@ -2011,14 +2018,31 @@ Find out on the other machines, because this one's list of them can be out of da
   queue out of it, and says if the last decisions could be missing. Otherwise
   [restore a backup](#restore-an-independent-queue-backup) into an empty directory.
 
-**If the whole disk of a machine was put back** from an image or a snapshot, or the
-queue's whole folder was, `standby.proof` is as old as the log and shows nothing:
+**If a member's whole disk or queue folder was restored from an older image,**
+its voting state and `standby.proof` were rolled back together. Recover it in
+this order.
 
-1. Keep the queue on this machine off. If it already started, stop it.
-2. If another machine holds the queue, delete `standby.proof` here, and start it. It
-   can't prove its log then, and gets a new copy as above.
-3. If nobody does, what was put back is a backup like any other. What was confirmed
-   after it is gone.
+1. Keep the restored queue service off. Isolate its client and peer ports from
+   the fleet before booting the restored image, and keep a separate, untouched
+   copy of the entire image.
+2. Check from the other machines that the current queue has a serving quorum.
+   If only one intact member is left and it cannot get a quorum, keep the old
+   group fenced. [Start a new queue in an empty folder](#run-the-queue-on-more-than-one-machine)
+   from that intact member's copy.
+3. With the restored service still stopped and isolated, record its old ID from
+   `standby/id`. Remove `standby.proof` beside `queue.db`, then remove
+   `standby/id` from the restored active folder. If interrupted here, keep the
+   service stopped and finish removing both files before starting it. Keep the
+   other files so the service can find the current group.
+4. Allow only traffic needed to reach and join the serving group, then start
+   the restored service. It gets a fresh ID and joins as a nonvoter. The serving
+   group removes the old membership, sends a new copy and promotes the fresh
+   member after catch-up. If interrupted after starting, resume with the fresh
+   state. Keep the older image isolated.
+5. Compare `standby/id` with the recorded ID and verify the replacement has
+   caught up (`behind` is zero or omitted) and is the restored machine's only
+   entry in `myce health --json`. Wait for its vote before lifting the remaining
+   isolation.
 
 An error about a missing permission, a full disk or a file that is in use isn't
 about damage. Fix what it names and start the queue again.
