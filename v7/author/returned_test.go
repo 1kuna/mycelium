@@ -102,7 +102,7 @@ func TestLandReturnedCaseAliases(t *testing.T) {
 func TestUnpackDistinctResultsWithCaseVariants(t *testing.T) {
 	var data bytes.Buffer
 	tw := tar.NewWriter(&data)
-	for _, name := range []string{"Out.txt", "out.txt"} {
+	for _, name := range []string{"Out.txt", "out.txt", "other.txt"} {
 		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(name))}); err != nil {
 			t.Fatal(err)
 		}
@@ -121,11 +121,19 @@ func TestUnpackDistinctResultsWithCaseVariants(t *testing.T) {
 	names, _, err := Unpack(archive, out)
 	switch {
 	case err == nil:
-		if !slices.Equal(names, []string{"Out.txt", "out.txt"}) {
+		if !slices.Equal(names, []string{"Out.txt", "out.txt", "other.txt"}) {
 			t.Fatalf("unpacked %v", names)
 		}
-	case !strings.Contains(err.Error(), `returned paths "Out.txt" and "out.txt" name one file`):
+	case !errors.Is(err, ErrReturnedPathCollision):
 		t.Fatal(err)
+	default:
+		if !slices.Equal(names, []string{"Out.txt"}) || !strings.Contains(err.Error(), `"Out.txt" and "out.txt"`) {
+			t.Fatalf("unpacked %v: %v", names, err)
+		}
+	}
+	entries, readErr := os.ReadDir(out)
+	if readErr != nil || len(entries) != len(names) {
+		t.Fatalf("expected only published files in the output folder, got %v: %v", entries, readErr)
 	}
 	for _, name := range names {
 		contents, err := os.ReadFile(filepath.Join(out, name))

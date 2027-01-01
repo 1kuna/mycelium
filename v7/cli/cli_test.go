@@ -73,6 +73,51 @@ func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	}
 }
 
+func TestWaitFetchesDistinctOutputNames(t *testing.T) {
+	var data bytes.Buffer
+	archive := tar.NewWriter(&data)
+	names := []string{"Out.txt", "out.txt", "other.txt"}
+	for _, name := range names {
+		if err := archive.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(name))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(archive, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	j := contract.Job{ID: jobID}
+	succeed(f, map[string]string{author.WrittenFiles: data.String()})(&j)
+	f.add(j)
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "CaseProbe")
+	if err := os.WriteFile(probe, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, probeErr := os.Stat(filepath.Join(dir, "caseprobe"))
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	_, diagnostic, code := runCLI(t, url, "", "wait", j.ID, "--out", dir)
+	if probeErr == nil {
+		if code == 0 || !strings.Contains(diagnostic, "filesystem that distinguishes both names") {
+			t.Fatalf("wait exit %d: %s", code, diagnostic)
+		}
+		names = names[:1]
+	} else if !errors.Is(probeErr, os.ErrNotExist) || code != 0 {
+		t.Fatalf("filesystem probe: %v; wait exit %d: %s", probeErr, code, diagnostic)
+	}
+	for _, name := range names {
+		value, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(value) != name {
+			t.Fatalf("%s: %q, %v", name, value, err)
+		}
+	}
+}
+
 func TestResultKeepsValidFilesAfterAnInvalidName(t *testing.T) {
 	f, url := newFake(t)
 	j := contract.Job{ID: jobID}

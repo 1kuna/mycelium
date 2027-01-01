@@ -979,6 +979,10 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
+		if errors.Is(err, author.ErrReturnedPathCollision) {
+			return recoveryError(exitInfra, "%s %s, but its files are not here: %s\nUse myce wait %s --out DIR with a destination that distinguishes the two names.",
+				id, displayState(j.State), err, id)
+		}
 		return recoveryError(exitInfra, "%s %s, but its files are not here: %s\n%s", id, displayState(j.State), err, resumeRun(id, out))
 	}
 	if note != "" {

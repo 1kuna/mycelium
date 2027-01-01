@@ -42,6 +42,9 @@ const ExtraMiB = 100
 // ShortListLength bounds both CLI lists and notices stored in the archive.
 const ShortListLength = 5
 
+// ErrReturnedPathCollision means distinct returned files cannot share a destination.
+var ErrReturnedPathCollision = errors.New("use an output folder on a filesystem that distinguishes both names")
+
 //go:embed return_sizes.py
 var returnSizes string
 
@@ -246,7 +249,7 @@ func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader
 		if equal, err := sameReturnedFile(root, name, tmp, h.Typeflag == tar.TypeLink); err != nil {
 			return err
 		} else if !equal {
-			return fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results; use a destination that distinguishes both paths", prior, name)
+			return fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results: %w", prior, name, ErrReturnedPathCollision)
 		}
 		return nil
 	}
