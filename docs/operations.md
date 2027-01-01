@@ -633,11 +633,9 @@ Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back,
-wait for jobs to finish (`myce host off --wait HOST` when the queue is reachable),
-then stop the worker with `launchctl bootout gui/$(id -u)/local.mycelium.worker`
-from the worker's account and run `myce dedicate --undo` on the Mac. If the
-helper starts the worker again, stop the helper first with
-`sudo launchctl bootout system/local.mycelium.machine`. Undo compares the current value
+run `myce dedicate --undo` on the Mac. Undo refuses while jobs are running.
+If the worker is running, undo stops it, checks for jobs again, and starts
+it after restoring the settings. Undo compares the current value
 of each setting with the value Mycelium applied. It restores the saved
 original only when they match, and reports later changes it left in place.
 If the helper reapplies a setting during dedication, undo restores its pre-setup
@@ -648,7 +646,7 @@ step is recorded. If undo says it kept the password, turn off automatic
 login and restore the screen-lock password requirement in System Settings,
 then retry undo before restarting. Setup and undo require the same build
 as the installed worker. After updating the worker, wait for a current
-check-in before setup. Undo works with the worker stopped and the queue offline.
+check-in before setup. Undo works with the queue offline.
 
 Older setups changed sleep and automatic macOS updates without saving the
 original values. Set sleep in System Settings > Energy and Lock Screen, and

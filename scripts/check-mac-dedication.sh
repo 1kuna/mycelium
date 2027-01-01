@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run from the signed-in admin account on a disposable, already joined Mac.
 # Use a signed build of this branch, an isolated queue and the locked job pool.
-# Start with FileVault off and leave the worker stopped until you inspect the results.
+# Start with FileVault off.
 set -euo pipefail
 [[ $(uname -s) == Darwin && $# == 0 ]] || {
   printf '%s\n' 'Usage on macOS: bash scripts/check-mac-dedication.sh' >&2
@@ -29,14 +29,11 @@ fi
 
 report=$(mktemp -d "${TMPDIR:-/tmp}/myce-dedication.XXXXXX")
 printf 'Private snapshots will be saved in %s\n' "$report"
-worker_service="gui/$(id -u)/local.mycelium.worker"
-helper_service=system/local.mycelium.machine
 
 recover() {
   local status=$?
   if (( status != 0 )); then
-    printf '\nIf setup started, wait for jobs to finish, then stop the helper and the worker before retrying undo.\n' >&2
-    printf '  sudo launchctl bootout %s\n  launchctl bootout %s\n  myce dedicate --undo\n' "$helper_service" "$worker_service" >&2
+    printf '\nIf setup started, wait for jobs to finish, then run myce dedicate --undo.\n' >&2
     printf 'If undo reports a saved login password, turn off automatic login and require a password after the screen locks, then retry undo before restarting.\n' >&2
     printf 'Use the private before snapshot to restore any remaining settings in System Settings: %s/before\n' "$report" >&2
   fi
@@ -76,17 +73,12 @@ snapshot() {
 }
 
 snapshot "$report/before"
-printf 'If setup reboots, sign back in and wait for jobs to finish, then run:\n'
-printf '  sudo launchctl bootout %s\n  launchctl bootout %s\n  myce dedicate --undo\n' "$helper_service" "$worker_service"
+printf '%s\n' 'If setup reboots, sign back in and wait for jobs to finish, then run myce dedicate --undo.'
 "$worker" dedicate
 sudo "$support/job-helper" __machine reconcile
 snapshot "$report/dedicated"
-"$worker" host status "$worker_id" --wait --timeout 1s >/dev/null
-sudo launchctl bootout "$helper_service"
-launchctl bootout "$worker_service"
 "$worker" dedicate --undo
 snapshot "$report/after"
 
 printf '\nSettings still different from the original snapshot\n'
 diff -u "$report/before" "$report/after" || [[ $? == 1 ]]
-printf '\nThe worker is stopped. Inspect the snapshots before starting it again.\n'

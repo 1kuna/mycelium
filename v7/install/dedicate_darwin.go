@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -230,25 +231,77 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 	return finish(ctx, tty, n, stdout, stderr)
 }
 
-// CheckDedicatedWorkerStopped checks local launchd and job custody while undo
-// holds the dedication lock, so the helper cannot restart the worker.
-func CheckDedicatedWorkerStopped(ctx context.Context, account string) error {
+// UndoDedicatedWorker runs with the dedication lock held and the helper stopped.
+func UndoDedicatedWorker(ctx context.Context, account string, out io.Writer, undo func() (bool, error)) error {
 	u, err := user.Lookup(account)
 	if err != nil {
 		return err
 	}
-	return installProbe.dedicatedWorkerStopped(ctx, Layout{Home: u.HomeDir, Role: "worker"}, u.Uid)
+	return installProbe.undoDedicatedWorker(ctx, Layout{Home: u.HomeDir, OS: "darwin", Role: "worker"}, u.Uid, out, undo)
 }
 
-func (p workerProbe) dedicatedWorkerStopped(ctx context.Context, l Layout, uid string) error {
+func (p workerProbe) undoDedicatedWorker(ctx context.Context, l Layout, uid string, out io.Writer, undo func() (bool, error)) error {
 	unloaded, noSession := p.macServiceUnloaded(ctx, l.Role, uid)
-	if noSession {
-		return p.macProcessesIdle(ctx, l, uid)
+	loaded := !unloaded && !noSession
+	domain := "gui/" + uid
+	if loaded {
+		if err := macAttemptTreesIdle(l); err != nil {
+			return undoJobError(err)
+		}
+		stopErr := l.stopMacAgent(ctx, domain)
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		unloaded, noSession = p.macServiceUnloaded(checkCtx, l.Role, uid)
+		cancel()
+		if !unloaded && !noSession {
+			return errors.Join(errors.New("could not confirm that the Mac worker stopped"), stopErr)
+		}
 	}
-	if !unloaded {
-		return fmt.Errorf("stop the Mac worker before ending dedication: launchctl bootout gui/%s/local.mycelium.worker", uid)
+
+	err := p.waitForDedicationWorkerExit(ctx, l, uid, loaded, noSession)
+	startedUndo := false
+	if err == nil {
+		startedUndo, err = undo()
 	}
-	return p.macJobsIdle(ctx, l, uid, "asuser", uid, "/bin/launchctl", "list")
+	if err != nil && startedUndo {
+		return fmt.Errorf("undo failed and the worker was left stopped: %w", err)
+	}
+	if !loaded {
+		return err
+	}
+	restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if startErr := l.startMacAgent(restartCtx, domain); startErr != nil {
+		return errors.Join(err, fmt.Errorf("could not restart the worker: %w. To start it, run as the worker account: launchctl bootstrap %s \"$HOME/Library/LaunchAgents/local.mycelium.worker.plist\"", startErr, domain))
+	}
+	fmt.Fprintln(out, "Restarted the Mac worker.")
+	return err
+}
+
+func (p workerProbe) waitForDedicationWorkerExit(ctx context.Context, l Layout, uid string, stopped, noSession bool) error {
+	// bootout can return while the worker exits. Wait for that process
+	// only; a live job blocks undo immediately.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var err error
+		if noSession {
+			err = p.macProcessesIdle(ctx, l, uid)
+		} else {
+			err = p.macJobsIdle(ctx, l, uid, "asuser", uid, "/bin/launchctl", "list")
+		}
+		if !stopped || !errors.Is(err, errWorkerProcess) || time.Now().After(deadline) {
+			return undoJobError(err)
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func undoJobError(err error) error {
+	if errors.Is(err, errWorkerBusy) && !errors.Is(err, errWorkerProcess) {
+		return errors.New("wait until this Mac's Mycelium jobs finish, then retry undo")
+	}
+	return err
 }
 
 func finishLocalSetup(ctx context.Context, apply, check, join func(context.Context) error) error {
@@ -503,6 +556,10 @@ func finish(ctx context.Context, tty io.Writer, n contract.NodeConfig, stdout, s
 
 func elevate(ctx context.Context, stdout, stderr io.Writer, exe, action string) error {
 	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", exe, machine.Command, action)
+	if action == "release" {
+		// Let sudo forward cancellation so undo can finish service recovery.
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
 	return cmd.Run()
 }

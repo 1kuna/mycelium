@@ -206,26 +206,43 @@ func (s Setup) checkMacWorkerProcessesIdle(ctx context.Context) error {
 }
 
 func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout, uid string) error {
-	if err := p.executableIdle(ctx, l, "comm", uid); err != nil {
+	processErr := p.executableIdle(ctx, l, "comm", uid)
+	if processErr != nil && !errors.Is(processErr, errWorkerProcess) {
+		return processErr
+	}
+	if err := macAttemptTreesIdle(l); err != nil {
 		return err
 	}
-	// A supervisor that already exited can still have live descendants.
+	return processErr
+}
+
+// A supervisor that already exited can still have live descendants.
+func macAttemptTreesIdle(l Layout) error {
 	runner := runtime.New(runtime.Config{}).(interface{ Exited(contract.Custody) bool })
 	idle, err := worker.AttemptTreesExited(l.State(), runner)
-	if err == nil && !idle {
+	if err != nil {
+		return err
+	}
+	if !idle {
 		return errWorkerBusy
 	}
-	return err
+	return nil
 }
+
+var errWorkerProcess = fmt.Errorf("%w: worker process is still running", errWorkerBusy)
 
 // The installed executable is also every other role on the machine and its
 // CLI. Only a worker or an attempt's supervisor makes the worker busy.
 func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid string) error {
 	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", uid, "-o", "pid=,"+column+"=")
 	if err != nil {
+		if psNoMatch(err) {
+			return nil
+		}
 		return err
 	}
 	self := strconv.Itoa(os.Getpid())
+	var workerErr error
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, executable, _ := strings.Cut(strings.TrimSpace(line), " ")
 		if pid == self || strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") != l.Binary() {
@@ -233,14 +250,26 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column, uid s
 		}
 		args, err := p.output(ctx, "/bin/ps", "-ww", "-p", pid, "-o", "args=")
 		if err != nil {
+			if psNoMatch(err) {
+				continue // This process exited between the two ps calls.
+			}
 			return err
 		}
 		words := strings.Fields(string(args))
-		if slices.Contains(words, "join") || slices.Contains(words, runtime.ChildArg) {
+		if slices.Contains(words, runtime.ChildArg) {
 			return errWorkerBusy
 		}
+		if slices.Contains(words, "join") {
+			workerErr = errWorkerProcess
+		}
 	}
-	return nil
+	return workerErr
+}
+
+// ps exits 1 without a diagnostic when no process matches the selection.
+func psNoMatch(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1 && len(exit.Stderr) == 0
 }
 
 // The LaunchAgent is loaded in the GUI domain of the installation's home.

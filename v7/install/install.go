@@ -745,8 +745,8 @@ func (s Setup) start(ctx context.Context) error {
 		return nil
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = Service(ctx, "launchctl", "bootout", domain+"/local.mycelium."+s.Role) // not loaded is fine
-	if err := Service(ctx, "launchctl", "bootstrap", domain, s.Unit()); err != nil {
+	_ = s.stopMacAgent(ctx, domain) // not loaded is fine
+	if err := s.startMacAgent(ctx, domain); err != nil {
 		return err
 	}
 	if s.Node.PersonalApp {
@@ -762,7 +762,15 @@ func (l Layout) stop(ctx context.Context) error {
 	if l.OS == "linux" {
 		return Service(ctx, "systemctl", "--user", "disable", "--now", filepath.Base(l.Unit()))
 	}
-	return Service(ctx, "launchctl", "bootout", fmt.Sprintf("gui/%d/local.mycelium.%s", os.Getuid(), l.Role))
+	return l.stopMacAgent(ctx, fmt.Sprintf("gui/%d", os.Getuid()))
+}
+
+func (l Layout) stopMacAgent(ctx context.Context, domain string) error {
+	return Service(ctx, "launchctl", "bootout", domain+"/local.mycelium."+l.Role)
+}
+
+func (l Layout) startMacAgent(ctx context.Context, domain string) error {
+	return Service(ctx, "launchctl", "bootstrap", domain, l.Unit())
 }
 
 // uninstallCmd moves this machine's work off, stops its role and removes

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -121,11 +122,16 @@ func ReadStatus() (Status, error) {
 }
 
 // Run handles the hidden privileged commands.
-func Run(args []string, stdin io.Reader, stdout io.Writer, version string, checkStopped func(context.Context, string) error) error {
+func Run(args []string, stdin io.Reader, stdout io.Writer, version string, undoWorker func(context.Context, string, io.Writer, func() (bool, error)) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	if len(args) != 1 {
 		return errors.New("one machine action is required")
+	}
+	if args[0] == "release" {
+		var stop func()
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
 	}
 	if args[0] == "supported" {
 		return nil
@@ -208,13 +214,21 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string, check
 		if err := CheckWorkerBuild(m.Binary, false); err != nil {
 			return err
 		}
-		if otherWork(ctx) {
-			return errors.New("wait until the GitHub Actions job finishes before ending dedication")
-		}
-		if err := checkStopped(ctx, m.User); err != nil {
+		if err := checkUndoOtherWork(ctx); err != nil {
 			return err
 		}
-		return m.release(ctx, stdout)
+		return withHelperStopped(ctx, run, func() (bool, error) {
+			var started bool
+			err := undoWorker(ctx, m.User, stdout, func() (bool, error) {
+				if err := checkUndoOtherWork(ctx); err != nil {
+					return false, err
+				}
+				var err error
+				started, err = m.release(ctx, stdout)
+				return started, err
+			})
+			return started, err
+		})
 	}
 	return fmt.Errorf("unknown machine action %q", args[0])
 }
@@ -365,12 +379,49 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	return err
 }
 
+type helperCommand func(context.Context, string, ...string) (string, error)
+
+func withHelperStopped(ctx context.Context, run helperCommand, undo func() (bool, error)) error {
+	// Older helpers do not take the dedication lock around repairs.
+	active, err := helperActive(ctx, run)
+	if err != nil {
+		return err
+	}
+	if active {
+		if err := stopMachineHelper(ctx, run); err != nil {
+			return err
+		}
+	}
+	started, err := undo()
+	if active && !started {
+		restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, restartErr := run(restartCtx, "/bin/launchctl", "bootstrap", "system", daemonPlist)
+		if restartErr != nil {
+			return errors.Join(err, fmt.Errorf("could not restart the dedication helper: %w", restartErr))
+		}
+	}
+	return err
+}
+
+func helperActive(ctx context.Context, run helperCommand) (bool, error) {
+	out, err := run(ctx, "/bin/launchctl", "print", "system/"+label)
+	if err != nil && strings.Contains(out, "Could not find service") {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func stopHelper(ctx context.Context) error {
+	return stopMachineHelper(ctx, run)
+}
+
+func stopMachineHelper(ctx context.Context, run helperCommand) error {
 	_, stopErr := run(ctx, "/bin/launchctl", "bootout", "system/"+label)
 	// bootout returns while a running check is still stopping.
 	return eventually(ctx, func() error {
-		out, err := run(ctx, "/bin/launchctl", "print", "system/"+label)
-		if err != nil && strings.Contains(out, "Could not find service") {
+		active, err := helperActive(ctx, run)
+		if !active && err == nil {
 			return nil
 		}
 		return errors.Join(errors.New("could not confirm the dedicated machine helper has stopped"), stopErr, err)

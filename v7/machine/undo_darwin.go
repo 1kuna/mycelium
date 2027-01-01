@@ -269,15 +269,21 @@ func removeIfPresent(path string) error {
 	return localfs.SyncParent(path)
 }
 
-func (m *mac) release(ctx context.Context, stdout io.Writer) error {
-	if err := stopHelper(ctx); err != nil {
-		return err
+func checkUndoOtherWork(ctx context.Context) error {
+	if otherWork(ctx) {
+		return errors.New("wait until the GitHub Actions job finishes before ending dedication")
 	}
+	return nil
+}
 
+func (m *mac) release(ctx context.Context, stdout io.Writer) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	m.Releasing = true
 	startupErr := m.importStartup(ctx)
 	if err := m.Record.save(); err != nil {
-		return err
+		return false, err
 	}
 
 	if m.LegacyUndo {
@@ -382,19 +388,19 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		errs = append(errs, removeIfPresent(path))
 	}
 	if err := errors.Join(errs...); err != nil {
-		return err
+		return true, err
 	}
 	if len(m.Undo) != 0 {
-		return errors.New("the Mac still has settings to restore")
+		return true, errors.New("the Mac still has settings to restore")
 	}
 	if err := removeIfPresent(recordPath); err != nil {
-		return err
+		return true, err
 	}
 	fmt.Fprintln(stdout, "Mac dedication ended. Remote Login and Screen Sharing stay on.")
 	if m.Host != "" {
-		fmt.Fprintf(stdout, "To take work again, run as the worker account:\n  launchctl bootstrap gui/$(id -u) \"$HOME/Library/LaunchAgents/local.mycelium.worker.plist\"\n  myce host on %s\n", m.Host)
+		fmt.Fprintf(stdout, "If you put this Mac on hold, lift it with: myce host on %s\n", m.Host)
 	}
-	return nil
+	return true, nil
 }
 
 func (m *mac) undoPreferences(ctx context.Context, uidErr error) []undoSetting {

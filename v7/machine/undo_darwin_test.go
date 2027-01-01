@@ -278,3 +278,52 @@ func TestUndoWithoutRecordRefusesAutomaticLogin(t *testing.T) {
 		t.Fatalf("undo changed the backup: %v", err)
 	}
 }
+
+func TestUndoRestoresPreviouslyLoadedHelperOnRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		loaded, started, want bool
+	}{
+		{name: "job appeared before settings changed", loaded: true, want: true},
+		{name: "settings restoration failed", loaded: true, started: true},
+		{name: "helper was already unloaded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			loaded := tc.loaded
+			refusal := errors.New("test undo failure")
+			run := func(ctx context.Context, name string, args ...string) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				if name != "/bin/launchctl" {
+					t.Fatalf("unexpected helper command %q", name)
+				}
+				switch strings.Join(args, " ") {
+				case "print system/" + label:
+					if !loaded {
+						return "Could not find service", errors.New("service absent")
+					}
+				case "bootout system/" + label:
+					loaded = false
+				case "bootstrap system " + daemonPlist:
+					loaded = true
+				default:
+					t.Fatalf("unexpected launchctl arguments: %v", args)
+				}
+				return "", nil
+			}
+			err := withHelperStopped(ctx, run, func() (bool, error) {
+				if loaded {
+					t.Fatal("undo probed jobs before the helper stopped")
+				}
+				cancel()
+				return tc.started, refusal
+			})
+			if !errors.Is(err, refusal) || loaded != tc.want {
+				t.Fatalf("undo returned %v, helper loaded %t, want %t", err, loaded, tc.want)
+			}
+		})
+	}
+}

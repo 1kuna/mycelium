@@ -153,31 +153,85 @@ func TestDedicateUndoSkipsQueuePreflight(t *testing.T) {
 }
 
 func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
-	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
-	if err := writeJSON(l.Config(), contract.NodeConfig{
-		Host: "test-worker", Queue: "http://127.0.0.1:1", StateRoot: l.State(),
-	}); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
-		name, agents                string
-		loaded, detached, noSession bool
-		want                        string
+		name                                      string
+		loaded, noSession, detached, newJob       bool
+		beforeUndoFails, restoreFails, startFails bool
+		interruptDuringStop                       bool
+		wantError                                 string
+		wantEvents                                []string
 	}{
-		{name: "unloaded with unreachable queue"},
-		{name: "no GUI session", noSession: true},
-		{name: "loaded worker with no PID", loaded: true, want: "stop the Mac worker"},
-		{name: "legacy attempt", agents: "100 0 local.mycelium.attempt.test", want: "worker_install_busy"},
-		{name: "detached supervisor", detached: true, want: "worker_install_busy"},
-		{name: "detached supervisor without GUI", detached: true, noSession: true, want: "worker_install_busy"},
+		{name: "unloaded", wantEvents: []string{"undo"}},
+		{name: "no GUI session", noSession: true, wantEvents: []string{"undo"}},
+		{name: "loaded and idle", loaded: true, wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "job already running", loaded: true, detached: true, wantError: "jobs finish"},
+		{name: "job starts during stop", loaded: true, newJob: true, wantError: "jobs finish", wantEvents: []string{"bootout", "bootstrap"}},
+		{name: "undo refuses before changing settings", loaded: true, beforeUndoFails: true, wantError: "could not begin undo", wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "cancelled during stop", loaded: true, interruptDuringStop: true, wantError: "context canceled", wantEvents: []string{"bootout", "bootstrap"}},
+		{name: "undo fails", loaded: true, restoreFails: true, wantError: "left stopped", wantEvents: []string{"bootout", "undo"}},
+		{name: "restart fails", loaded: true, startFails: true, wantError: "launchctl bootstrap gui/501", wantEvents: []string{"bootout", "undo", "bootstrap"}},
+		{name: "detached supervisor without GUI", detached: true, noSession: true, wantError: "jobs finish"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := workerProbe{output: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+			if err := writeJSON(l.Config(), contract.NodeConfig{
+				Host: "test-worker", Queue: "http://127.0.0.1:1", StateRoot: l.State(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.loaded && tc.detached {
+				root := filepath.Join(l.State(), "attempts", "job-1")
+				ref := contract.AttemptRef{Job: "job", Attempt: 1}
+				dirs := contract.AttemptDirs{
+					Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"),
+					Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch"),
+				}
+				// Without exit proof the real custody check refuses to stop.
+				if err := writeJSON(filepath.Join(l.State(), "custody", "job-1.json"), map[string]any{
+					"ref": ref, "dirs": dirs, "custody": contract.Custody{Ref: ref, Dirs: dirs},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var events []string
+			loaded, detached := tc.loaded, tc.detached
+			service := Service
+			t.Cleanup(func() { Service = service })
+			Service = func(ctx context.Context, name string, args ...string) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if name != "launchctl" {
+					t.Fatalf("unexpected service command: %s %v", name, args)
+				}
+				switch strings.Join(args, " ") {
+				case "bootout gui/501/local.mycelium.worker":
+					events = append(events, "bootout")
+					loaded, detached = false, tc.newJob
+					if tc.interruptDuringStop {
+						cancel()
+					}
+				case "bootstrap gui/501 " + l.Unit():
+					events = append(events, "bootstrap")
+					if tc.startFails {
+						return errors.New("could not load test agent")
+					}
+				default:
+					t.Fatalf("unexpected launchctl operation: %v", args)
+				}
+				return nil
+			}
+			p := workerProbe{output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				switch name {
 				case "/bin/launchctl":
 					switch strings.Join(args, " ") {
 					case "print gui/501/local.mycelium.worker":
-						if tc.loaded {
+						if loaded {
 							return nil, nil
 						}
 						return nil, launchctlServiceNotFound{}
@@ -187,20 +241,41 @@ func TestUndoChecksLocalWorkWithQueueUnreachable(t *testing.T) {
 						}
 						return nil, nil
 					case "asuser 501 /bin/launchctl list":
-						return []byte(tc.agents), nil
+						if loaded {
+							return []byte("103 0 local.mycelium.worker\n"), nil
+						}
+						return nil, nil
 					}
 				case "/bin/ps":
-					if args[0] == "-xww" && args[2] != "501" {
-						t.Fatalf("checked ps for UID %s, want the worker UID", args[2])
+					if args[0] == "-xww" {
+						if args[2] != "501" {
+							t.Fatalf("checked ps for UID %s, want the worker UID", args[2])
+						}
 					}
-					return sharedBinaryPS(l, tc.detached, args), nil
+					return sharedBinaryPS(l, detached, args), nil
 				}
 				t.Fatalf("unexpected probe %s %v", name, args)
 				return nil, nil
 			}}
-			err := p.dedicatedWorkerStopped(t.Context(), l, "501")
-			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-				t.Fatalf("stop check returned %v, want %q", err, tc.want)
+			var out bytes.Buffer
+			err := p.undoDedicatedWorker(ctx, l, "501", &out, func() (bool, error) {
+				events = append(events, "undo")
+				if tc.beforeUndoFails {
+					return false, errors.New("could not begin undo")
+				}
+				if tc.restoreFails {
+					return true, errors.New("could not restore test setting")
+				}
+				return true, nil
+			})
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("undo returned %v, want %q", err, tc.wantError)
+			}
+			if !slices.Equal(events, tc.wantEvents) {
+				t.Fatalf("undo ran %v, want %v", events, tc.wantEvents)
+			}
+			if want := slices.Contains(tc.wantEvents, "bootstrap") && !tc.startFails; strings.Contains(out.String(), "Restarted the Mac worker.") != want {
+				t.Fatalf("restart report %q, want success message %t", out.String(), want)
 			}
 		})
 	}
