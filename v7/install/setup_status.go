@@ -49,7 +49,7 @@ func (s Setup) waitForWorker(ctx context.Context, out io.Writer) error {
 
 func workerCheckinError(onHold bool, err error) error {
 	if onHold {
-		return fmt.Errorf("the queue could not confirm a current check-in while this computer is off for maintenance. Older queues cannot report check-in separately from the hold. Update the queue and retry setup: %w", err)
+		return fmt.Errorf("this computer is off for maintenance and the queue has not confirmed a fresh check-in on version %s. The worker may not be checking in, or the queue may be too old to report check-in separately from the hold: %w", Version, err)
 	}
 	return fmt.Errorf("the queue has not seen this computer connect with version %s: %w", Version, err)
 }

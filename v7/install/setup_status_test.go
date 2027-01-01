@@ -65,7 +65,7 @@ func TestWaitForWorkerExplainsMissingHeldCheckin(t *testing.T) {
 	defer cancel()
 	var out bytes.Buffer
 	err := s.waitForWorker(ctx, &out)
-	if err == nil || !strings.Contains(err.Error(), "off for maintenance") || !strings.Contains(err.Error(), "Update the queue") {
+	if err == nil || !strings.Contains(err.Error(), "off for maintenance") || !strings.Contains(err.Error(), "may be too old") {
 		t.Fatalf("held worker: %v, %q", err, out.String())
 	}
 }

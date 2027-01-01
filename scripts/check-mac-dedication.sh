@@ -1,0 +1,63 @@
+#!/bin/bash
+# Run from the signed-in admin account on a disposable, already joined Mac.
+# Use a signed build of this branch, an isolated queue and the locked job pool.
+# Start with FileVault off. Keep the Mac held until you inspect the results.
+set -euo pipefail
+[[ $(uname -s) == Darwin && $# == 1 ]] || {
+  printf '%s\n' 'Usage on macOS: bash scripts/check-mac-dedication.sh WORKER_ID' >&2
+  exit 2
+}
+umask 077
+report=$(mktemp -d "${TMPDIR:-/tmp}/myce-dedication.XXXXXX")
+support='/Library/Application Support/Mycelium'
+worker="$HOME/.local/share/mycelium/worker/myce"
+[[ -x "$worker" ]] || { printf '%s\n' 'Install and join the disposable worker first.' >&2; exit 2; }
+printf 'Private snapshots will be saved in %s\n' "$report"
+sudo -v
+if sudo test -e "$support/dedicated.json" || sudo test -e "$support/dedicated-undo.json"; then
+  printf '%s\n' 'Use a Mac with no dedication or pending undo.' >&2
+  exit 2
+fi
+
+snapshot() {
+  local file=$1 device mount
+  device=$(df -P "$worker" | awk 'END {print $1}')
+  {
+    pmset -g custom
+    sysadminctl -screenLock status 2>&1 | sed 's/^.*sysadminctl\[[^]]*\] //'
+    printf 'Automatic login: '; sudo defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || printf 'unset\n'
+    printf 'Saved login file: '; if sudo test -e /etc/kcpassword; then printf 'present\n'; else printf 'absent\n'; fi
+    printf 'Worker screen saver: '; defaults -currentHost read com.apple.screensaver idleTime 2>/dev/null || printf 'unset\n'
+    printf 'Login screen saver: '; sudo defaults read /Library/Preferences/com.apple.screensaver loginWindowIdleTime 2>/dev/null || printf 'unset\n'
+    printf 'Inactivity logout: '; sudo defaults read /Library/Preferences/.GlobalPreferences com.apple.autologout.AutoLogOutDelay 2>/dev/null || printf 'unset\n'
+    printf 'Install macOS updates: '; sudo defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null || printf 'unset\n'
+    sudo /usr/sbin/systemsetup -getrestartfreeze
+    sudo /usr/sbin/systemsetup -getremotelogin
+    if sudo launchctl print system/com.apple.screensharing >/dev/null 2>&1; then printf 'Screen Sharing: loaded\n'; else printf 'Screen Sharing: unloaded\n'; fi
+    mount=$(/usr/sbin/diskutil info -plist "$device" | /usr/bin/plutil -extract MountPoint raw -o - -)
+    sudo /usr/bin/mdutil -s "$mount"
+    printf 'Audio in the signed-in session: '; "$worker" __machine sound-status
+    printf 'Audio as undo reads it: '; sudo "$worker" __machine sound-status
+    for file in "$support/job-helper" /etc/sudoers.d/90-mycelium-dedicated; do
+      if sudo test -e "$file"; then printf '%s: present\n' "$file"; else printf '%s: absent\n' "$file"; fi
+    done
+    printf 'Local Network preferences checksum: '
+    sudo shasum /Library/Preferences/com.apple.network.local-network.plist 2>/dev/null | awk '{print $1}' || printf 'absent\n'
+  } > "$file"
+}
+
+myce host off --wait --reason 'Testing dedication undo' "$1"
+snapshot "$report/before"
+myce dedicate
+snapshot "$report/dedicated"
+printf '%s\n' 'In System Settings > Lock Screen, change the display-off delay to a different value from the starting value.'
+read -r -p 'Press Return as soon as you make that change. ' _
+snapshot "$report/owner"
+myce dedicate --undo
+snapshot "$report/after"
+
+printf '\nSettings changed by the owner after dedication\n'
+diff -u "$report/dedicated" "$report/owner" || [[ $? == 1 ]]
+printf '\nSettings still different from the original snapshot\n'
+diff -u "$report/before" "$report/after" || [[ $? == 1 ]]
+printf '\nVerify the display-off delay matches the owner snapshot. Remote Login and Screen Sharing can remain enabled. The worker is still held.\n'

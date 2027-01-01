@@ -166,28 +166,18 @@ func TestMissingIdlePreferenceDistinguishesReadFailure(t *testing.T) {
 	}
 }
 
-func TestUndoStartupPower(t *testing.T) {
-	for _, tt := range []struct {
-		name, custom, current string
-		want                  powerSetting
-	}{
-		{"restore after power failure", " autorestart 1\n autorestartatconnect 0\n", startOnConnect, powerSetting{startAfterLoss, "1"}},
-		{"restore never on newer Mac", " autorestart 0\n autorestartatconnect 0\n", startOnConnect, powerSetting{startOnConnect, "0"}},
-		{"restore never on older Mac", " autorestart 0\n", startAfterLoss, powerSetting{startAfterLoss, "0"}},
-		{"restore always", " autorestart 0\n autorestartatconnect 1\n", startAfterLoss, powerSetting{startOnConnect, "1"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			before := startupPower(powerValues(tt.custom))
-			if got, err := startupPowerUndo(before, tt.current); err != nil || got != tt.want {
-				t.Errorf("undo %s from %s = %v, %v, want %v", before, tt.current, got, err, tt.want)
-			}
-			if got, err := startupPowerUndo(before, before); err != nil || got != (powerSetting{}) {
-				t.Errorf("undo retry = %v, %v, want no writes", got, err)
-			}
-		})
+func TestStartupFlagsHaveSeparateUndoEntries(t *testing.T) {
+	r := Record{Undo: map[string]undoValue{undoStartup: {Before: startAfterLoss, Applied: startOnConnect}}}
+	if err := r.importStartup(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := startupPowerUndo("", startAfterLoss); err != nil || got != (powerSetting{}) {
-		t.Errorf("legacy undo = %v, %v, want no writes", got, err)
+	if len(r.Undo) != 1 || r.Undo[startOnConnect+":-c"] != (undoValue{Before: "0", Applied: "1"}) {
+		t.Fatalf("legacy startup journal %v", r.Undo)
+	}
+	for _, key := range []string{startOnConnect, startAfterLoss} {
+		if setting, ok := powerUndoSetting(t.Context(), key+":-c"); !ok || setting.name != key {
+			t.Fatalf("missing setting for %s", key)
+		}
 	}
 }
 

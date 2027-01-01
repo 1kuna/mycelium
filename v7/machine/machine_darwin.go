@@ -30,6 +30,7 @@ import (
 const (
 	support        = "/Library/Application Support/Mycelium"
 	recordPath     = support + "/dedicated.json"
+	lockPath       = support + "/dedication.lock"
 	undoRecordPath = support + "/dedicated-undo.json"
 	statusPath     = support + "/machine-status.json"
 	// restartPath exists from an automatic restart until its setting took
@@ -55,19 +56,18 @@ const (
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
 type Record struct {
-	path           string
-	Hardware       string               `json:"hardware"`
-	User           string               `json:"user"`
-	Host           string               `json:"host"`
-	Binary         string               `json:"binary"`              // the installed worker
-	Preparing      bool                 `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
-	Releasing      bool                 `json:"releasing,omitempty"`
-	Slots          int                  `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
-	StartupBefore  string               `json:"startup_before,omitempty"`
-	IdleBefore     map[string]string    `json:"idle_before,omitempty"`
-	SettingsBefore map[string]string    `json:"settings_before,omitempty"` // read from older records
-	Undo           map[string]undoValue `json:"undo"`
-	LegacyUndo     bool                 `json:"legacy_undo,omitempty"`
+	path          string
+	Hardware      string               `json:"hardware"`
+	User          string               `json:"user"`
+	Host          string               `json:"host"`
+	Binary        string               `json:"binary"`              // the installed worker
+	Preparing     bool                 `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
+	Releasing     bool                 `json:"releasing,omitempty"`
+	Slots         int                  `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
+	StartupBefore string               `json:"startup_before,omitempty"`
+	IdleBefore    map[string]string    `json:"idle_before,omitempty"`
+	Undo          map[string]undoValue `json:"undo"`
+	LegacyUndo    bool                 `json:"legacy_undo,omitempty"`
 }
 
 func (record *Record) save() error {
@@ -137,12 +137,28 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	if len(args) != 1 {
 		return errors.New("one machine action is required")
 	}
-	if args[0] == "supported" {
+	if args[0] == "supported" || args[0] == "sound-journal-supported" {
 		return nil
+	}
+	if args[0] == "sound-status" {
+		return printAudio(ctx, stdout)
 	}
 	if os.Geteuid() != 0 {
 		return syscall.EPERM
 	}
+	if args[0] == "install" {
+		if err := os.MkdirAll(support, 0o755); err != nil {
+			return err
+		}
+	}
+	lock, err := lockDedication(ctx, lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && args[0] == "release" {
+			return errors.New("this Mac has no dedication record")
+		}
+		return err
+	}
+	defer lock.Close()
 	if args[0] == "install" {
 		return installHelper(ctx, stdin)
 	}
@@ -155,13 +171,24 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	m, err := load(ctx)
 	if err != nil {
 		if args[0] == "release" {
+			if errors.Is(err, os.ErrNotExist) {
+				return releaseSoundBackup(ctx, stdout)
+			}
 			return undoRecordError(err)
+		}
+		if args[0] == "mute" && errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
 		return err
 	}
 	switch args[0] {
 	case "reconcile":
 		return m.reconcile(ctx, version)
+	case "mute":
+		if m.path == recordPath && !m.Releasing {
+			return m.repairOutputs()
+		}
+		return nil
 	case "connected":
 		if err := m.readInstalledHost(); err != nil {
 			return err
@@ -191,6 +218,32 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 		return m.release(ctx, stdout)
 	}
 	return fmt.Errorf("unknown machine action %q", args[0])
+}
+
+// The lock inode stays in place across setup, repair and undo.
+func lockDedication(ctx context.Context, path string) (*localfs.HeldLock, error) {
+	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, &os.PathError{Op: "open dedication lock", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	for {
+		err = localfs.TryLock(f)
+		if err == nil {
+			return &localfs.HeldLock{File: f}, nil
+		}
+		if !localfs.LockBusy(err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	f.Close()
+	return nil, err
 }
 
 func load(ctx context.Context) (*mac, error) {
@@ -276,7 +329,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		}
 		r.Slots = previous.Slots
 		r.LegacyUndo = previous.LegacyUndo
-		r.Undo = previous.Undo
+		r.StartupBefore, r.Undo = previous.StartupBefore, previous.Undo
 	} else if errors.Is(err, os.ErrNotExist) {
 		if _, err := os.Lstat(loginSecret); err == nil {
 			return errors.New("turn off existing automatic login in System Settings before dedicating this Mac")
@@ -287,9 +340,6 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		return err
 	}
 	m := mac{Record: r.Record, uid: u.Uid}
-	if err := os.MkdirAll(support, 0o755); err != nil {
-		return err
-	}
 	if err := os.Remove(statusPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -300,12 +350,8 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := installSigned(ctx, self); err != nil {
 		return err
 	}
-	if _, recorded := m.Undo[undoSound]; !recorded {
-		sound, err := captureSound(ctx)
-		if err != nil {
-			return err
-		}
-		m.Undo[undoSound] = undoValue{Before: sound}
+	if err := errors.Join(m.importStartup(ctx), importSound(ctx, m.Undo)); err != nil {
+		return err
 	}
 	if err := m.Record.save(); err != nil {
 		return err
@@ -512,7 +558,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			return err
 		}})
 	}
-	return append(list, Item{Name: "silence", Check: checkSound, Repair: repairSound, Limit: 20 * time.Second})
+	return append(list, Item{Name: "silence", Check: checkSound, Repair: m.repairSound, Limit: 20 * time.Second})
 }
 
 func (m *mac) readInstalledHost() error {

@@ -20,7 +20,8 @@ const (
 	undoPassword   = "saved login password"
 	undoFreeze     = "restart after a freeze"
 	undoStartup    = "startup after power loss"
-	undoSound      = "sound"
+	undoSound      = "sound" // old snapshots
+	soundBackup    = "legacy sound backup"
 	undoNetwork    = "legacy Local Network exemptions"
 	updatesKey     = "AutomaticallyInstallMacOSUpdates"
 )
@@ -28,8 +29,9 @@ const (
 var undoCleanup = []string{statusPath, restartPath, daemonPlist, Helper, sudoRule}
 
 type undoValue struct {
-	Before  string `json:"before"`
-	Applied string `json:"applied"`
+	Before   string `json:"before"`
+	Applied  string `json:"applied"`
+	Previous string `json:"previous_applied,omitempty"`
 }
 
 type undoSetting struct {
@@ -49,56 +51,85 @@ func (r *Record) importUndo() {
 		undoScreenLock: {Before: "immediate", Applied: "off"},
 		undoPassword:   {}, undoNetwork: {}, undoSound: {},
 	}
-	for _, key := range []string{"sleep", "displaysleep", "womp", updatesKey} {
-		before, ok := r.SettingsBefore[key]
-		if !ok {
-			continue
-		}
-		applied := "0"
-		if key == "womp" {
-			applied = "1"
-		}
-		if key != updatesKey {
-			key += ":-c"
-		}
-		r.Undo[key] = undoValue{before, applied}
-	}
+
 	for key, before := range r.IdleBefore {
-		r.Undo[key] = undoValue{before, "0"}
+		r.Undo[key] = undoValue{Before: before, Applied: "0"}
 	}
-	if r.StartupBefore != "" {
-		// Resolve the old helper's intended mode from the power capabilities.
-		r.Undo[undoStartup] = undoValue{Before: r.StartupBefore}
-	}
+
 	if r.Releasing {
 		for _, path := range undoCleanup {
 			r.Undo[filepath.Base(path)] = undoValue{}
 		}
 	}
-	r.StartupBefore, r.IdleBefore, r.SettingsBefore = "", nil, nil
+	r.IdleBefore = nil
+}
+
+// Convert only the flag the old helper intended to enable. Its original
+// record did not describe the other flag separately.
+func (r *Record) importStartup(ctx context.Context) error {
+	value, draft := r.Undo[undoStartup]
+	if !draft {
+		value.Before = r.StartupBefore
+	}
+	if value.Before == "" {
+		return nil
+	}
+	if value.Applied == "" {
+		caps, err := run(ctx, "/usr/bin/pmset", "-g", "cap")
+		if err != nil {
+			return err
+		}
+		value.Applied = startupTarget(caps)
+	}
+	if value.Before != value.Applied {
+		key := value.Applied + ":-c"
+		if _, exists := r.Undo[key]; !exists {
+			r.Undo[key] = undoValue{Before: "0", Applied: "1"}
+		}
+	}
+	delete(r.Undo, undoStartup)
+	r.StartupBefore = ""
+	return nil
+}
+
+func (m *mac) applySetting(setting undoSetting, applied string) error {
+	before, err := setting.read()
+	if err != nil || before == applied {
+		return err
+	}
+	return m.changeSetting(setting.key, before, applied, func() error { return setting.write(applied) })
 }
 
 func (r *Record) change(key string, value undoValue, save, apply func() error) error {
-	previous, recorded := r.Undo[key]
-	if !recorded || previous.Applied != value.Applied {
-		if recorded {
-			value.Before = previous.Before
-		}
-		r.Undo[key] = value
-		if err := save(); err != nil {
-			if recorded {
-				r.Undo[key] = previous
-			} else {
-				delete(r.Undo, key)
-			}
-			return err
-		}
+	old, recorded := r.Undo[key]
+	if recorded && old.Applied == value.Applied {
+		return apply()
 	}
-	return apply()
+	if recorded && (value.Before == old.Applied || value.Before == old.Previous && old.Previous != "") {
+		value.Previous, value.Before = value.Before, old.Before
+	}
+	r.Undo[key] = value
+	if err := save(); err != nil {
+		if recorded {
+			r.Undo[key] = old
+		} else {
+			delete(r.Undo, key)
+		}
+		return err
+	}
+	if err := apply(); err != nil || value.Previous == "" {
+		return err
+	}
+	r.Undo[key] = undoValue{Before: value.Before, Applied: value.Applied}
+	if err := save(); err != nil {
+		r.Undo[key] = value
+		return err
+	}
+	return nil
 }
 
 func (m *mac) changeSetting(key, before, applied string, apply func() error) error {
-	return m.Record.change(key, undoValue{before, applied}, m.Record.save, apply)
+	return m.Record.change(key, undoValue{Before: before, Applied: applied}, m.Record.save, apply)
 }
 
 func (r *Record) finish(key string, save func() error, apply func(undoValue) error) error {
@@ -122,7 +153,7 @@ func compareRestore(setting undoSetting, value undoValue, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if current != value.Applied {
+	if current != value.Applied && (value.Previous == "" || current != value.Previous) {
 		fmt.Fprintf(out, "Left %s as it is because it no longer has Mycelium's setting.\n", setting.name)
 		return nil
 	}
@@ -271,21 +302,11 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if err := stopHelper(ctx); err != nil {
 		return err
 	}
-	current, err := load(ctx)
-	if err != nil {
-		return undoRecordError(err)
-	}
-	m.Record = current.Record
-	if err := m.requireDrained(ctx); err != nil {
-		return err
-	}
+
 	// The old worker uses the presence of the active record to enforce
 	// silence. Moving it stops that enforcement while keeping undo durable.
 	if m.Record.path == recordPath {
-		if err := os.Rename(recordPath, undoRecordPath); err != nil {
-			return err
-		}
-		if err := localfs.SyncParent(undoRecordPath); err != nil {
+		if err := localfs.RenameDurable(recordPath, undoRecordPath); err != nil {
 			return err
 		}
 		m.Record.path = undoRecordPath
@@ -296,6 +317,8 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		}
 		m.Releasing = true
 	}
+	startupErr := m.importStartup(ctx)
+	soundErr := importSound(ctx, m.Undo)
 	if err := m.Record.save(); err != nil {
 		return err
 	}
@@ -303,9 +326,12 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if m.LegacyUndo {
 		fmt.Fprintln(stdout, "An older setup changed sleep and automatic macOS updates without recording their original values. Set sleep in System Settings > Energy and Lock Screen, and updates in General > Software Update.")
 	}
-	var errs []error
+	errs := []error{startupErr, soundErr}
+	finishEntry := func(key string, apply func(undoValue) error) error {
+		return m.Record.finish(key, m.Record.save, apply)
+	}
 	finish := func(key string, apply func(undoValue) error) {
-		if err := m.Record.finish(key, m.Record.save, apply); err != nil {
+		if err := finishEntry(key, apply); err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", key, err))
 		}
 	}
@@ -319,8 +345,8 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	restore(undoSetting{undoAutoLogin, undoAutoLogin, readLogin, func(string) error {
 		return deletePreference(ctx, loginWindow, "autoLoginUser")
 	}})
-	m.uid, err = run(ctx, "/usr/bin/id", "-u", m.User)
-	uidErr := err
+	uid, uidErr := run(ctx, "/usr/bin/id", "-u", m.User)
+	m.uid = uid
 	restore(undoSetting{undoScreenLock, undoScreenLock, func() (string, error) {
 		if uidErr != nil {
 			return "", uidErr
@@ -358,22 +384,13 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 
 	for _, setting := range m.undoPreferences(ctx, uidErr) {
-		finish(setting.key, func(value undoValue) error {
-			if setting.key == undoStartup && value.Applied == "" {
-				caps, err := run(ctx, "/usr/bin/pmset", "-g", "cap")
-				if err != nil {
-					return err
-				}
-				value.Applied = startupTarget(caps)
-			}
-			return compareRestore(setting, value, stdout)
-		})
+		restore(setting)
 	}
 	for key := range m.Undo {
-		if uuid, ok := strings.CutPrefix(key, spotlightUndoPrefix); ok {
-			finish(key, func(value undoValue) error {
-				return restoreSpotlight(ctx, key, uuid, value, stdout)
-			})
+		if setting, ok := powerUndoSetting(ctx, key); ok {
+			restore(setting)
+		} else if uuid, ok := strings.CutPrefix(key, spotlightUndoPrefix); ok {
+			finish(key, func(value undoValue) error { return restoreSpotlight(ctx, key, uuid, value, stdout) })
 		}
 	}
 	finish(undoNetwork, func(undoValue) error {
@@ -383,7 +400,13 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		}
 		return err
 	})
-	finish(undoSound, func(value undoValue) error { return restoreSound(ctx, value.Before, stdout) })
+	if soundErr == nil {
+		if err := m.stopLegacyMute(ctx); err != nil {
+			errs = append(errs, err)
+		} else {
+			errs = append(errs, restoreAudio(ctx, m.Undo, stdout, finishEntry))
+		}
+	}
 	for _, path := range undoCleanup {
 		finish(filepath.Base(path), func(undoValue) error { return removeIfPresent(path) })
 	}
@@ -404,18 +427,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 }
 
 func (m *mac) undoPreferences(ctx context.Context, uidErr error) []undoSetting {
-	startup := func() (string, error) {
-		values, err := readPower(ctx)
-		return startupPower(values["-c"]), err
-	}
 	settings := []undoSetting{
-		{undoStartup, undoStartup, startup, func(before string) error {
-			current, err := startup()
-			if err != nil {
-				return err
-			}
-			return restoreStartupPower(ctx, before, current)
-		}},
 		{updatesKey, "automatic macOS updates", func() (string, error) {
 			return readPreference(ctx, updates, updatesKey)
 		}, func(before string) error { return writeUpdates(ctx, before) }},
@@ -432,18 +444,6 @@ func (m *mac) undoPreferences(ctx context.Context, uidErr error) []undoSetting {
 			}
 			return p.read(ctx, m)
 		}, func(before string) error { return p.set(ctx, m, before) }})
-	}
-	for _, key := range []string{"sleep", "displaysleep", "womp"} {
-		for _, source := range []string{"-c", "-b", "-u"} {
-			journalKey := key + ":" + source
-			if _, pending := m.Undo[journalKey]; !pending {
-				continue
-			}
-			settings = append(settings, undoSetting{journalKey, key, func() (string, error) {
-				values, err := readPower(ctx)
-				return values[source][key], err
-			}, func(before string) error { return (powerSetting{key, before}).applyTo(ctx, source) }})
-		}
 	}
 	return settings
 }

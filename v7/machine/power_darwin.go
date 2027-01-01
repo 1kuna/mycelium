@@ -10,14 +10,9 @@ import (
 const (
 	startOnConnect = "autorestartatconnect"
 	startAfterLoss = "autorestart"
-	startNever     = "never"
 )
 
 type powerSetting struct{ key, value string }
-
-func (s powerSetting) apply(ctx context.Context) error {
-	return s.applyTo(ctx, "-c")
-}
 
 func (s powerSetting) applyTo(ctx context.Context, source string) error {
 	_, err := run(ctx, "/usr/bin/pmset", source, s.key, s.value)
@@ -106,7 +101,9 @@ func pendingPower(ctx context.Context) ([]powerChange, error) {
 				if source != "-c" {
 					continue
 				}
-				before = startupPower(values)
+				if before == "" {
+					before = "0"
+				}
 			}
 			pending = append(pending, powerChange{change, source, before})
 		}
@@ -123,26 +120,13 @@ func checkPower(ctx context.Context) error {
 	return fmt.Errorf("%s is %s, want %s", change.key, change.before, change.value)
 }
 
-func startupPower(values map[string]string) string {
-	for _, key := range []string{startOnConnect, startAfterLoss} {
-		if values[key] == "1" {
-			return key
-		}
-	}
-	return startNever
-}
-
 func (m *mac) repairPower(ctx context.Context) error {
 	changes, err := pendingPower(ctx)
 	if err != nil {
 		return err
 	}
 	for _, change := range changes {
-		key, applied := change.key+":"+change.source, change.value
-		if change.key == startOnConnect || change.key == startAfterLoss {
-			key, applied = undoStartup, change.key
-		}
-		if err := m.changeSetting(key, change.before, applied, func() error {
+		if err := m.changeSetting(change.key+":"+change.source, change.before, change.value, func() error {
 			return change.applyTo(ctx, change.source)
 		}); err != nil {
 			return err
@@ -151,32 +135,18 @@ func (m *mac) repairPower(ctx context.Context) error {
 	return nil
 }
 
-func startupPowerUndo(before, current string) (powerSetting, error) {
-	if before == "" || before == current {
-		return powerSetting{}, nil
+func powerUndoSetting(ctx context.Context, journalKey string) (undoSetting, bool) {
+	key, source, ok := strings.Cut(journalKey, ":")
+	if !ok || !slices.Contains([]string{"-c", "-b", "-u"}, source) ||
+		!slices.Contains([]string{"sleep", "displaysleep", "womp", startOnConnect, startAfterLoss}, key) {
+		return undoSetting{}, false
 	}
-	switch before {
-	case startOnConnect, startAfterLoss:
-		return powerSetting{before, "1"}, nil
-	case startNever:
-		return powerSetting{current, "0"}, nil
-	default:
-		return powerSetting{}, fmt.Errorf("invalid saved power startup setting %q", before)
-	}
-}
-
-func restoreStartupPower(ctx context.Context, before, current string) error {
-	change, err := startupPowerUndo(before, current)
-	if err != nil || change.key == "" {
-		return err
-	}
-	if err := change.apply(ctx); err != nil || before == startNever {
-		return err
-	}
-	// When both keys are supported, enabling one need not disable the other.
-	profiles, err := readPower(ctx)
-	if err != nil || startupPower(profiles["-c"]) != current {
-		return err
-	}
-	return (powerSetting{current, "0"}).apply(ctx)
+	return undoSetting{journalKey, key, func() (string, error) {
+		values, err := readPower(ctx)
+		value := values[source][key]
+		if value == "" && source == "-c" && (key == startOnConnect || key == startAfterLoss) {
+			value = "0"
+		}
+		return value, err
+	}, func(before string) error { return (powerSetting{key, before}).applyTo(ctx, source) }}, true
 }

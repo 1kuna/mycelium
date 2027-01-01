@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSettingJournalSurvivesInterruptedWrite(t *testing.T) {
@@ -54,7 +55,7 @@ func TestSettingJournalSurvivesInterruptedWrite(t *testing.T) {
 				return string(data), err
 			}
 			setting := undoSetting{"displaysleep", "display sleep", read, write}
-			entry := undoValue{"12", "0"}
+			entry := undoValue{Before: "12", Applied: "0"}
 			if err := write(entry.Before); err != nil {
 				t.Fatal(err)
 			}
@@ -105,17 +106,16 @@ func TestSettingJournalSurvivesInterruptedWrite(t *testing.T) {
 
 func TestImportUndoKeepsOnlyRecordedValues(t *testing.T) {
 	r := Record{
-		StartupBefore:  startNever,
-		IdleBefore:     map[string]string{workerSaverTime: "120"},
-		SettingsBefore: map[string]string{"sleep": "2", "spotlight": "on"},
+		StartupBefore: "never",
+		IdleBefore:    map[string]string{workerSaverTime: "120"},
 	}
 	r.importUndo()
-	for key, want := range map[string]string{undoStartup: startNever, workerSaverTime: "120", "sleep:-c": "2", undoScreenLock: "immediate"} {
+	for key, want := range map[string]string{workerSaverTime: "120", undoScreenLock: "immediate"} {
 		if got := r.Undo[key].Before; got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
 	}
-	for _, key := range []string{"spotlight", "displaysleep"} {
+	for _, key := range []string{"spotlight", "sleep:-c", "displaysleep:-c"} {
 		if _, ok := r.Undo[key]; ok {
 			t.Errorf("inferred an old value for %s", key)
 		}
@@ -141,5 +141,84 @@ func TestFindMissingSpotlightVolume(t *testing.T) {
 	const absentUUID = "4F351F1F-6EBE-435B-95EA-5136255C2F17"
 	if _, err := findSpotlightDisk(t.Context(), absentUUID); !errors.Is(err, errSpotlightVolumeAbsent) {
 		t.Fatalf("missing volume: %v", err)
+	}
+}
+
+func TestDedicationLockExcludesAnotherPass(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dedication.lock")
+	first, err := lockDedication(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if second, err := lockDedication(ctx, path); !errors.Is(err, context.DeadlineExceeded) {
+		if err == nil {
+			second.Close()
+		}
+		first.Close()
+		t.Fatalf("competing pass got %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	third, err := lockDedication(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer third.Close()
+}
+
+func TestReadNativeAudioRoutes(t *testing.T) {
+	var out bytes.Buffer
+	if err := printAudio(t.Context(), &out); err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]string
+	if err := json.Unmarshal(out.Bytes(), &values); err != nil {
+		t.Fatal(err)
+	}
+	routes := 0
+	for key, value := range values {
+		if strings.HasPrefix(key, soundPrefix+"route/") && value != "" {
+			routes++
+		}
+	}
+	if routes == 0 {
+		t.Skip("this Mac has no routed audio device")
+	}
+	t.Logf("read %d native routes and %d additional audio settings", routes, len(values)-routes)
+}
+
+func TestAudioRouteUndoDuringRetarget(t *testing.T) {
+	for _, current := range []string{"first fallback", "second fallback", "owner output"} {
+		t.Run(current, func(t *testing.T) {
+			const key = "audio/route/0"
+			record := Record{Undo: map[string]undoValue{
+				key: {Before: "original output", Applied: "first fallback"},
+			}}
+			err := record.change(key, undoValue{Before: "first fallback", Applied: "second fallback"},
+				func() error { return nil }, func() error { return context.Canceled })
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			value := current
+			setting := undoSetting{key, "sound output", func() (string, error) {
+				return value, nil
+			}, func(restore string) error {
+				value = restore
+				return nil
+			}}
+			if err := compareRestore(setting, record.Undo[key], io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			want := "original output"
+			if current == "owner output" {
+				want = current
+			}
+			if value != want {
+				t.Fatalf("restored route = %q, want %q", value, want)
+			}
+		})
 	}
 }
