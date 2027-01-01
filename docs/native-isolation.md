@@ -54,6 +54,14 @@ worker explicitly hides. Pass any access a job needs as a declared input.
   Files created during the job directly in a parent of a denied path (such as
   `~/.gitconfig` rewritten by rename) aren't readable by that job.
 
+Linux workers block access to Intel `xe` card and render nodes detected at
+launch for jobs and setup without an XPU allocation. Force-stopping a process
+with a card open can reset the card. A library may still list the device but
+report permission denied or no usable GPU when it tries to open it. The
+worker receives no notification of that attempt. To use a discrete XPU, run
+`myce run --gpu xpu -- COMMAND`. Integrated `xe` graphics are also blocked
+and cannot be requested separately. The older `i915` driver is unaffected.
+
 Linux workers refuse direct container-runtime commands, including simple
 inline shell invocations, with `job_container_escape`. Plain jobs can use
 Unix sockets in their workspace. When the worker can access a standard local
