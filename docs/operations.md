@@ -710,11 +710,16 @@ container and checks surviving files, including siblings of the standard
 temp and cache roots. Each file must be private or pass a kernel access
 check under the replacement UID and job group. The slot stays quarantined
 when the helper cannot establish isolation. Maintenance empties only the private
-cache and temp folders (`C` and `T`) after the old account is gone and neither
-its real nor effective UID has processes. It leaves the folders themselves
+cache and temp folders (`C` and `T`) when neither the retired account's real
+nor effective UID has processes. It leaves the folders themselves
 and their siblings in place. It checks the recorded container's inode and
 ownership and uses the current system volume, since device numbers can
 change on reboot.
+
+The helper removes the old account from the job group and renames it. The
+record remains locked so late macOS service requests can still resolve its
+UID. Keep these records. Deleting one can leave an orphaned launchd domain
+that blocks Core Audio when a system service waits on it.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory

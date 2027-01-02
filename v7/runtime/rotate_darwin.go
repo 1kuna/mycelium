@@ -326,9 +326,6 @@ func (ledger *darwinRotationLedger) publishReplacement(ctx context.Context) erro
 		}
 		return ledger.recordPublishedReplacement()
 	}
-	if err := darwinJobIdle(old.UID); err != nil {
-		return err
-	}
 	name := old.replacementName()
 	if err := checkDarwinSchedulerPolicy(name); err != nil {
 		return err
@@ -336,7 +333,7 @@ func (ledger *darwinRotationLedger) publishReplacement(ctx context.Context) erro
 	roster[idx] = old.Replacement
 	if err := runDarwinReplacement(
 		func() error { return stageDarwinReplacement(ctx, old.Replacement, name) },
-		func() error { return removeDarwinRetiredAccount(ctx, old.UID) },
+		func() error { return retireDarwinAccount(ctx, old.UID) },
 		func() error { return commitDarwinRoster(roster) },
 		func() error { return activateDarwinReplacement(ctx, old.Replacement, name) },
 	); err != nil {
@@ -469,8 +466,16 @@ func verifyDarwinRetiredUID(uid uint32) error {
 		return errors.New("retired macOS UID is outside the managed range")
 	}
 	id := strconv.FormatUint(uint64(uid), 10)
-	if _, err := user.LookupId(id); !errors.As(err, new(user.UnknownUserIdError)) {
-		return errors.Join(errors.New("retired macOS UID still has an account"), err)
+	if account, err := user.LookupId(id); err == nil {
+		group, err := user.LookupGroup(darwinStagingGroup)
+		if err != nil {
+			return err
+		}
+		if account.Username != darwinRetiredName(id) || account.Gid != group.Gid || account.HomeDir != "/var/empty" {
+			return errors.New("retired macOS UID resolves to an unexpected account")
+		}
+	} else if !errors.As(err, new(user.UnknownUserIdError)) {
+		return err
 	}
 	// A process can have a different effective and real UID.
 	if pids, err := listPids(procUIDOnly, uid); err != nil || len(pids) != 0 {
@@ -635,17 +640,17 @@ func checkDarwinLocalJobRecord(ctx context.Context, id, name, gid string) error 
 	cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-read", "/Users/"+name)
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("read replacement directory-service record: %w", err)
+		return fmt.Errorf("read macOS job directory-service record: %w", err)
 	}
 	lines := strings.Split(string(out), "\n")
 	for _, expected := range []string{"RecordName: " + name, "UniqueID: " + id, "PrimaryGroupID: " + gid,
 		"NFSHomeDirectory: /var/empty", "UserShell: /usr/bin/false", "Password: *"} {
 		if !slices.Contains(lines, expected) {
-			return errors.New("replacement account does not have the expected locked directory-service record")
+			return errors.New("macOS job account does not have the expected locked directory-service record")
 		}
 	}
 	if slices.ContainsFunc(lines, func(line string) bool { return strings.HasPrefix(line, "AuthenticationAuthority:") }) {
-		return errors.New("replacement account has directory-service login authority")
+		return errors.New("macOS job account has directory-service login authority")
 	}
 	return nil
 }
@@ -719,35 +724,48 @@ func parseDarwinLocalUID(out []byte, id string) (string, error) {
 	return fields[0], nil
 }
 
-func removeDarwinRetiredAccount(ctx context.Context, uid uint32) error {
-	return retireDarwinLocalUID(func() (string, error) { return lookupDarwinLocalUID(ctx, uid) }, func(name string) error {
-		u, err := darwinJobAccount(uid)
-		if err != nil || u.Username != name {
-			return errors.Join(errors.New("local account differs from the managed macOS job UID"), err)
+func darwinRetiredName(id string) string { return "_myce_retired_" + id }
+
+func retireDarwinAccount(ctx context.Context, uid uint32) error {
+	id := strconv.FormatUint(uint64(uid), 10)
+	retired := darwinRetiredName(id)
+	name, err := lookupDarwinLocalUID(ctx, uid)
+	switch {
+	case err != nil:
+		return err
+	case name == "":
+		// An older helper may have deleted this UID before publishing.
+		return darwinJobIdle(uid)
+	case name == retired:
+		return checkDarwinLocalJobRecord(ctx, id, retired, darwinStagingGID)
+	case !strings.HasPrefix(name, "_myce_job_"):
+		return errors.New("local account differs from the managed macOS job UID")
+	}
+	if err := darwinJobIdle(uid); err != nil {
+		if stopErr := bootoutDarwinJob(ctx, uid); stopErr != nil {
+			return errors.Join(err, stopErr)
 		}
-		if err := darwinJobIdle(uid); err != nil {
+	}
+	record := "/Users/" + name
+	// Keep the UID resolvable for late requests by macOS system daemons.
+	// Revoke the job group before freeing the scheduler-denied slot name.
+	// A retry can find either the demoted record or the final retired name.
+	if err := checkDarwinLocalJobRecord(ctx, id, name, darwinStagingGID); err != nil {
+		jobs, err := user.LookupGroup(darwinJobGroup)
+		if err != nil {
 			return err
 		}
-		cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-delete", "/Users/"+name)
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("retire macOS job account: %w", err)
+		if err := checkDarwinLocalJobRecord(ctx, id, name, jobs.Gid); err != nil {
+			return err
 		}
-		return nil
-	})
-}
-
-func retireDarwinLocalUID(lookup func() (string, error), remove func(string) error) error {
-	name, err := lookup()
-	if err != nil || name == "" {
-		return err
+		cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-change", record, "PrimaryGroupID", jobs.Gid, darwinStagingGID)
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("revoke retired macOS job group: %w", err)
+		}
 	}
-	if err := remove(name); err != nil {
-		return err
+	cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-change", record, "RecordName", name, retired)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("rename retired macOS job account: %w", err)
 	}
-	// Verify deletion against the node we changed. getpwuid can continue to
-	// return the deleted record from the name-service cache.
-	if name, err := lookup(); err != nil || name != "" {
-		return errors.Join(errors.New("could not confirm UID retirement in local directory service"), err)
-	}
-	return nil
+	return checkDarwinLocalJobRecord(ctx, id, retired, darwinStagingGID)
 }

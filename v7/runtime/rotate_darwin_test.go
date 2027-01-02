@@ -16,40 +16,37 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestDarwinRotationConfirmsRetirementInLocalDirectoryService(t *testing.T) {
-	const old = "_myce_job_slot_1"
-	for _, fixture := range []struct {
-		name          string
-		before, after string
-		wantDeletes   int
-		wantError     bool
-	}{
-		{"local deletion confirmed despite stale name service", old, "", 1, false},
-		{"retry after record already deleted", "", "", 0, false},
-		{"record survives delete", old, old, 1, true},
-	} {
-		t.Run(fixture.name, func(t *testing.T) {
-			name, deletes := fixture.before, 0
-			err := retireDarwinLocalUID(func() (string, error) { return name, nil }, func(removed string) error {
-				if removed != old {
-					t.Fatalf("unexpected record targeted for removal: %q", removed)
-				}
-				deletes++
-				name = fixture.after
-				return nil
-			})
-			if (err != nil) != fixture.wantError || deletes != fixture.wantDeletes {
-				t.Fatalf("retirement returned %v after %d deletions", err, deletes)
-			}
-		})
+// Run as root with a disposable locked record named _myce_job_test_<uid>.
+// The fixture can start in the job group or be demoted before the first call
+// to exercise recovery after an interrupted retirement.
+func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
+	raw := os.Getenv("MYCE_TEST_RETIRE_UID")
+	if raw == "" || os.Geteuid() != 0 {
+		t.Skip("requires a disposable macOS job account")
 	}
-	refused := errors.New("directory service unavailable")
-	err := retireDarwinLocalUID(func() (string, error) { return "", refused }, func(string) error {
-		t.Fatal("directory-service failure was taken as permission to delete")
-		return nil
-	})
-	if !errors.Is(err, refused) {
-		t.Fatalf("directory-service failure was taken as absence: %v", err)
+	uid, err := parseDarwinJobUID(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if name, err := lookupDarwinLocalUID(ctx, uid); err != nil || name != "_myce_job_test_"+raw {
+		t.Fatalf("refusing to retire an account outside the test fixture: %q, %v", name, err)
+	}
+	for range 2 {
+		if err := retireDarwinAccount(ctx, uid); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyDarwinRetiredUID(uid); err != nil {
+			t.Fatal(err)
+		}
+		out, err := darwinDirectoryCommand(ctx, "/usr/bin/id", "-un", raw).Output()
+		if err != nil || string(out) != darwinRetiredName(raw)+"\n" {
+			t.Fatalf("retired UID could not resolve through the name service: %q, %v", out, err)
+		}
+		if _, err := darwinJobAccount(uid); err == nil {
+			t.Fatal("retired UID still qualifies as a job account")
+		}
 	}
 }
 
