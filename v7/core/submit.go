@@ -249,7 +249,7 @@ func (q *Queue) admit(a *admission, rows map[string]*store.Job) (*store.Job, err
 		}
 	}
 	if !r.Replicas && !r.QueueReplicas && a.preflight == nil {
-		if err := q.checkRequiredTools(spec, a.variants); err != nil {
+		if err := q.checkRequiredCapabilities(spec, a.variants); err != nil {
 			return nil, err
 		}
 	}
@@ -953,7 +953,7 @@ func pinsOf(s contract.Spec) (host, device string) {
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
 	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines,
-		Closed: q.policy.Closed(s.EffectiveClass()), PinHost: host, PinDevice: device}
+		Closed: q.policy.Closed(s.EffectiveClass()), PinHost: host, PinDevice: device, NeedsNAS: s.NeedsNAS()}
 	setDisk(&v, &store.Job{Spec: s})
 	return v
 }
@@ -985,22 +985,31 @@ func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) erro
 	return nil
 }
 
-// Refuse only when each compatible route has confirmed a tool is missing.
-// Production and dependent jobs retain their existing scheduling behavior.
-func (q *Queue) checkRequiredTools(s contract.Spec, variants []contract.Variant) error {
-	if s.EffectiveClass() == "production" || s.After != nil ||
-		!slices.ContainsFunc(variants, func(v contract.Variant) bool { return len(v.Tools) > 0 }) {
+// Refuse only when each compatible route reports a missing prerequisite.
+func (q *Queue) checkRequiredCapabilities(s contract.Spec, variants []contract.Variant) error {
+	checkTools := s.EffectiveClass() != "production" && s.After == nil &&
+		slices.ContainsFunc(variants, func(v contract.Variant) bool { return len(v.Tools) > 0 })
+	j := q.staticJob(s)
+	if !j.NeedsNAS && !checkTools {
 		return nil
 	}
-	j := q.staticJob(s)
 	j.Class = s.EffectiveClass()
 	missing, now := map[string]bool{}, q.clock.Now()
+	missingNAS := false
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)
 		for i := range variants {
 			v := &variants[i]
-			if why, _ := j.Never(v, &mv, true); why != "" {
+			switch why, _ := j.Never(v, &mv, true); why {
+			case contract.NASRootRequired:
+				missingNAS = true
 				continue
+			case "":
+			default:
+				continue
+			}
+			if !checkTools {
+				return nil
 			}
 			why, _ := j.Never(v, &mv, false)
 			tool, absent := strings.CutPrefix(why, "missing tool ")
@@ -1010,14 +1019,21 @@ func (q *Queue) checkRequiredTools(s contract.Spec, variants []contract.Variant)
 			missing[tool] = true
 		}
 	}
-	if len(missing) == 0 {
+	var findings []string
+	if missingNAS {
+		findings = append(findings, contract.NASRootRequired)
+	}
+	switch {
+	case len(missing) == 1 && missing["xcodebuild"]:
+		findings = append(findings, "No compatible computer reports full Xcode; retry when one is available or ask whoever runs the computers")
+	case len(missing) > 0:
+		findings = append(findings, "No compatible computer reports the required tools: "+strings.Join(slices.Sorted(maps.Keys(missing)), ", ")+
+			"; add them to the project lock or send them with the job, or ask whoever runs the computers to install them")
+	}
+	if len(findings) == 0 {
 		return nil
 	}
-	if len(missing) == 1 && missing["xcodebuild"] {
-		return apiErr(400, contract.CodeNoQualifiedTarget, "No compatible computer reports full Xcode; retry when one is available or ask whoever runs the computers")
-	}
-	return apiErr(400, contract.CodeNoQualifiedTarget, "No compatible computer reports the required tools: "+strings.Join(slices.Sorted(maps.Keys(missing)), ", ")+
-		"; add them to the project lock or send them with the job, or ask whoever runs the computers to install them")
+	return apiErr(400, contract.CodeNoQualifiedTarget, strings.Join(findings, ". "))
 }
 
 // checkLoadable refuses a model that no registered machine can hold. Its

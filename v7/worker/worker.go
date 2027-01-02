@@ -798,6 +798,7 @@ func (w *worker) start(ctx context.Context) error {
 		}
 	}
 	w.ramProbeInventory(&inv)
+	inv.NoNASRoot = w.cfg.Node.NASRoot == ""
 	inv.WheelImages, inv.SourceParts = false, true
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
@@ -2543,6 +2544,7 @@ func (w *worker) refreshInventory(ctx context.Context) bool {
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinPlainJobFailure = w.inventory.DarwinPlainJobFailure
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
+	inv.NoNASRoot = w.inventory.NoNASRoot
 	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure

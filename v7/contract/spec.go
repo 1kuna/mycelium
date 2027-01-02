@@ -435,6 +435,20 @@ type SharedInput struct {
 	Manifest      FileManifest `json:"manifest,omitempty" yaml:"manifest,omitempty"`
 }
 
+// UsesNAS reports whether staging reads this input from the shared NAS.
+func (in SharedInput) UsesNAS() bool {
+	return in.NAS != "" || in.ManifestFile != "" || len(in.Manifest) > 0
+}
+
+func (s Spec) NeedsNAS() bool {
+	for _, in := range s.SharedInputs {
+		if in.UsesNAS() {
+			return true
+		}
+	}
+	return false
+}
+
 type ModelSnapshot struct {
 	Repo     string   `json:"repo" yaml:"repo"`
 	Revision string   `json:"revision" yaml:"revision"`

@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// NASRootRequired is the placement finding for a worker with no NAS configured.
+const NASRootRequired = "shared inputs need a NAS root configured; allow a computer with NAS access or ask whoever runs the computers to configure its NAS root"
+
 // Never says why m can never run j as v, whatever else runs there and however
 // long j waits: "" means it can. How much memory, disk or how many cards j
 // needs is not its concern. pending names a tool the worker has not looked for
@@ -76,6 +79,9 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 			!slices.ContainsFunc(inv.Devices, func(d Device) bool { return d.ID == row.Device && d.Fingerprint == row.Fingerprint }) {
 			return "its measured machine or GPU changed", ""
 		}
+	}
+	if j.NeedsNAS && inv.NoNASRoot {
+		return NASRootRequired, ""
 	}
 	if lasting {
 		return "", ""

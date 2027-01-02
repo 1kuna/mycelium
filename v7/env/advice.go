@@ -1068,7 +1068,7 @@ func (report *PortabilityReport) ShowParity(project, work string, kinds []string
 }
 
 func adviceJob(s contract.Spec) contract.JobView {
-	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
+	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines, NeedsNAS: s.NeedsNAS()}
 	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 		j.PinDevice = s.Needs.GPU.Devices[0]
 	}
