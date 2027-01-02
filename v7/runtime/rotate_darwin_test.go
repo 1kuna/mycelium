@@ -16,40 +16,83 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestDarwinRotationConfirmsRetirementInLocalDirectoryService(t *testing.T) {
-	const old = "_myce_job_slot_1"
-	for _, fixture := range []struct {
-		name          string
-		before, after string
-		wantDeletes   int
-		wantError     bool
-	}{
-		{"local deletion confirmed despite stale name service", old, "", 1, false},
-		{"retry after record already deleted", "", "", 0, false},
-		{"record survives delete", old, old, 1, true},
-	} {
-		t.Run(fixture.name, func(t *testing.T) {
-			name, deletes := fixture.before, 0
-			err := retireDarwinLocalUID(func() (string, error) { return name, nil }, func(removed string) error {
-				if removed != old {
-					t.Fatalf("unexpected record targeted for removal: %q", removed)
-				}
-				deletes++
-				name = fixture.after
-				return nil
-			})
-			if (err != nil) != fixture.wantError || deletes != fixture.wantDeletes {
-				t.Fatalf("retirement returned %v after %d deletions", err, deletes)
-			}
-		})
+func TestDarwinRetiredRecordsKeepNewestAndContinueAfterFailure(t *testing.T) {
+	ledger := darwinRotationLedger{}
+	present := make(map[uint32]bool)
+	for i := range darwinRetiredAccountLimit + 3 {
+		uid := uint32(1<<30 + i)
+		ledger.Retired = append(ledger.Retired, darwinRetiredAccount{UID: uid})
+		present[uid] = true
 	}
-	refused := errors.New("directory service unavailable")
-	err := retireDarwinLocalUID(func() (string, error) { return "", refused }, func(string) error {
-		t.Fatal("directory-service failure was taken as permission to delete")
+	want := []uint32{1 << 30, 1<<30 + 1, 1<<30 + 2}
+	candidates := ledger.retiredPruneCandidates(present, nil)
+	if !slices.Equal(candidates, want) {
+		t.Fatalf("prune candidates = %v, want %v", candidates, want)
+	}
+	stuck := errors.New("record busy")
+	var removed []uint32
+	err := pruneDarwinRecords(t.Context(), candidates, 0, func(_ context.Context, uid uint32) error {
+		if uid == candidates[0] {
+			return stuck
+		}
+		removed = append(removed, uid)
 		return nil
 	})
-	if !errors.Is(err, refused) {
-		t.Fatalf("directory-service failure was taken as absence: %v", err)
+	if !errors.Is(err, stuck) || !slices.Equal(removed, want[1:]) {
+		t.Fatalf("removed %v, error %v", removed, err)
+	}
+}
+
+// Run as root with a disposable locked record named _myce_job_test_<uid>.
+// The fixture can start in the job group or be demoted before the first call
+// to exercise recovery after an interrupted retirement. Run the test again
+// in a fresh process after retirement to check the maintenance lookup.
+func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
+	raw := os.Getenv("MYCE_TEST_RETIRE_UID")
+	if raw == "" || os.Geteuid() != 0 {
+		t.Skip("requires a disposable macOS job account")
+	}
+	uid, err := parseDarwinJobUID(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	if os.Getenv("MYCE_TEST_RETIRE_PHASE") == "prune" {
+		ledger := darwinRotationLedger{}
+		for i := range darwinRetiredAccountLimit + 3 {
+			ledger.Retired = append(ledger.Retired, darwinRetiredAccount{UID: uid + uint32(i)})
+		}
+		for range 2 {
+			if attempted, err := ledger.pruneRetiredAccounts(ctx, nil); !attempted || err == nil {
+				t.Fatalf("prune pass attempted = %t, err = %v", attempted, err)
+			} else {
+				t.Log(err)
+			}
+			ledger.Sweep++
+		}
+		return
+	}
+	name, err := lookupDarwinLocalUID(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name == darwinRetiredName(raw) {
+		if err := verifyDarwinRetiredUID(uid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := darwinJobAccount(uid); err == nil {
+			t.Fatal("retired UID still qualifies as a job account")
+		}
+		return
+	}
+	if name != "_myce_job_test_"+raw {
+		t.Fatalf("refusing to retire an account outside the test fixture: %q", name)
+	}
+	for range 2 {
+		if err := retireDarwinAccount(ctx, uid); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
