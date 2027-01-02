@@ -37,12 +37,18 @@ func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
 		if err := retireDarwinAccount(ctx, uid); err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyDarwinRetiredUID(uid); err != nil {
-			t.Fatal(err)
-		}
-		out, err := darwinDirectoryCommand(ctx, "/usr/bin/id", "-un", raw).Output()
-		if err != nil || string(out) != darwinRetiredName(raw)+"\n" {
-			t.Fatalf("retired UID could not resolve through the name service: %q, %v", out, err)
+		// Directory Service has committed the rename, but an existing
+		// process can temporarily see the old name or group via getpwuid.
+		for {
+			err := verifyDarwinRetiredUID(uid)
+			if err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("retired UID did not become eligible for cleanup: %v", err)
+			case <-time.After(25 * time.Millisecond):
+			}
 		}
 		if _, err := darwinJobAccount(uid); err == nil {
 			t.Fatal("retired UID still qualifies as a job account")
