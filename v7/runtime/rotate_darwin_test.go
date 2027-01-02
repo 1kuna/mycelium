@@ -18,7 +18,8 @@ import (
 
 // Run as root with a disposable locked record named _myce_job_test_<uid>.
 // The fixture can start in the job group or be demoted before the first call
-// to exercise recovery after an interrupted retirement.
+// to exercise recovery after an interrupted retirement. Run the test again
+// in a fresh process after retirement to check the maintenance lookup.
 func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
 	raw := os.Getenv("MYCE_TEST_RETIRE_UID")
 	if raw == "" || os.Geteuid() != 0 {
@@ -30,28 +31,25 @@ func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if name, err := lookupDarwinLocalUID(ctx, uid); err != nil || name != "_myce_job_test_"+raw {
-		t.Fatalf("refusing to retire an account outside the test fixture: %q, %v", name, err)
+	name, err := lookupDarwinLocalUID(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name == darwinRetiredName(raw) {
+		if err := verifyDarwinRetiredUID(uid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := darwinJobAccount(uid); err == nil {
+			t.Fatal("retired UID still qualifies as a job account")
+		}
+		return
+	}
+	if name != "_myce_job_test_"+raw {
+		t.Fatalf("refusing to retire an account outside the test fixture: %q", name)
 	}
 	for range 2 {
 		if err := retireDarwinAccount(ctx, uid); err != nil {
 			t.Fatal(err)
-		}
-		// Directory Service has committed the rename, but an existing
-		// process can temporarily see the old name or group via getpwuid.
-		for {
-			err := verifyDarwinRetiredUID(uid)
-			if err == nil {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("retired UID did not become eligible for cleanup: %v", err)
-			case <-time.After(25 * time.Millisecond):
-			}
-		}
-		if _, err := darwinJobAccount(uid); err == nil {
-			t.Fatal("retired UID still qualifies as a job account")
 		}
 	}
 }
