@@ -115,7 +115,7 @@ func darwinRetiredDomainPresent(ctx context.Context, id string) (bool, error) {
 		for raw := range strings.SplitSeq(subdomains, "\n") {
 			switch strings.TrimSpace(raw) {
 			case "user/" + id, "gui/" + id:
-				return false, errors.New("retired macOS job domain is still in use")
+				return true, nil
 			case "}":
 				return false, nil
 			}
