@@ -717,16 +717,31 @@ ownership and uses the current system volume, since device numbers can
 change on reboot.
 
 The helper removes the old account from the job group and renames it. The
-record remains locked so late macOS service requests can still resolve its
-UID. Keep these records. Deleting one can leave an orphaned launchd domain
-that blocks Core Audio when a system service waits on it.
+locked record keeps the UID resolvable for late macOS service requests.
+After 30 minutes, maintenance removes the record once its launchd domain
+and processes are gone. A Mac keeps at most 256 of these records. If all
+256 are still needed, other workers can take new jobs until maintenance
+frees a slot. The retired UIDs themselves are never reused.
+
+macOS can still recreate a domain after the record expires. Account
+maintenance clears orphaned domains belonging to this worker's retired
+UIDs. When a volume query also stalls, it restarts CoreMediaIO's registration
+helper before clearing those domains. This check continues when the worker is idle.
+Worker uninstall and `myce dedicate --undo` remove the temporary records.
+
+When downgrading, wait for any pending rotation to finish with the current
+helper. An older helper can keep running jobs with the published roster,
+but it skips cache cleanup for any retired UID that still resolves. To
+finish that cleanup, let the current worker expire the temporary records
+before going back, or let the next upgrade pick them up again.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
 space. Rotation stops only at the 50 GB free-space floor. The inventory field
-`pending_cleanup` counts cache and temp folders awaiting cleanup. Maintenance
+`pending_cleanup` counts cache and temp folders awaiting cleanup.
+`kept_accounts` counts locked records awaiting expiration. Maintenance
 wakes when work first appears and runs about once a minute while work remains.
 It visits the largest measured folders first in bounded passes outside the
 rotation lock. Busy accounts and unfinished passes retry after two minutes.

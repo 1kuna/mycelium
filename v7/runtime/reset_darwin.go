@@ -86,10 +86,8 @@ func bootoutDarwinJob(ctx context.Context, uid uint32) error {
 	if err := checkDarwinJobServices(uid); err != nil {
 		return err
 	}
-	bootout := exec.CommandContext(ctx, "/bin/launchctl", "bootout", "user/"+strconv.FormatUint(uint64(uid), 10))
-	bootout.Env = []string{"LC_ALL=C"}
-	if out, err := bootout.CombinedOutput(); err != nil && strings.TrimSpace(string(out)) != "Boot-out failed: 3: No such process" {
-		return fmt.Errorf("reset plain macOS account bootstrap domain: %w: %s", err, strings.TrimSpace(string(out)))
+	if err := bootoutDarwinDomain(ctx, uid); err != nil {
+		return err
 	}
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
@@ -104,6 +102,15 @@ func bootoutDarwinJob(ctx context.Context, uid uint32) error {
 		case <-tick.C:
 		}
 	}
+}
+
+func bootoutDarwinDomain(ctx context.Context, uid uint32) error {
+	domain := "user/" + strconv.FormatUint(uint64(uid), 10)
+	cmd := darwinDirectoryCommand(ctx, "/bin/launchctl", "bootout", domain)
+	if out, err := cmd.CombinedOutput(); err != nil && strings.TrimSpace(string(out)) != "Boot-out failed: 3: No such process" {
+		return fmt.Errorf("reset plain macOS account bootstrap domain: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func darwinAccountDirectory(ctx context.Context, uid uint32) (string, error) {

@@ -27,6 +27,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
+	jobruntime "mycelium/v7/runtime"
 )
 
 const (
@@ -922,6 +923,9 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	// First, so a check can't put back what follows. Reload after stopping
 	// because the last check may have just saved the undo value.
 	if err := stopHelper(ctx); err != nil {
+		return err
+	}
+	if err := jobruntime.PurgeDarwinRetiredAccounts(ctx); err != nil {
 		return err
 	}
 	current, err := load(ctx)

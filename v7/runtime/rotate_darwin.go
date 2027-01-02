@@ -45,6 +45,7 @@ type darwinRetiredAccount struct {
 	Name         string          `json:",omitempty"`
 	Residue      []darwinResidue `json:",omitempty"`
 	RetryCleanup int64           `json:",omitempty"`
+	ResolveUntil int64           `json:",omitempty"`
 }
 
 // Record a replacement before importing its account. Keep retired UIDs even
@@ -82,6 +83,9 @@ func readDarwinRetirementStatus(path string) contract.DarwinJobRetirement {
 func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 	status := contract.DarwinJobRetirement{Retired: len(ledger.Retired), Fault: ledger.Fault}
 	for _, account := range ledger.Retired {
+		if account.ResolveUntil != 0 {
+			status.KeptAccounts++
+		}
 		for _, residue := range account.Residue {
 			if residue.Name == "C" || residue.Name == "T" {
 				status.PendingCleanup++
@@ -172,10 +176,13 @@ func maintainDarwinRotations(ctx context.Context) error {
 	publicTemp, stopTemp := context.WithTimeout(sweep, 10*time.Second)
 	batch.cleanPublicTemp(publicTemp, roster)
 	stopTemp()
-	if !batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue) {
-		return nil
+	reap, stopReap := context.WithTimeout(sweep, 8*time.Second)
+	pruned, pruneErr := batch.pruneRetiredAccounts(reap, roster, false)
+	stopReap()
+	if !batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue) && !pruned {
+		return errors.Join(pruneErr, batch.repairRetiredAudio(ctx))
 	}
-	return withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
+	saveErr := withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
 		// Rotations only append. Ignore a superseded maintenance pass.
 		if ledger.Sweep != batch.Sweep || len(ledger.Retired) < len(batch.Retired) {
 			return nil
@@ -192,6 +199,7 @@ func maintainDarwinRotations(ctx context.Context) error {
 		}
 		return writeDarwinRotationStatus(ledger.status())
 	})
+	return errors.Join(pruneErr, saveErr, batch.repairRetiredAudio(ctx))
 }
 
 // An interrupted reset can reach here even when the old directory-service
@@ -247,6 +255,9 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 				return errors.New("another macOS job rotation needs recovery")
 			}
 			return ledger.publishReplacement(ctx)
+		}
+		if ledger.keptAccounts() >= darwinRetiredAccountLimit {
+			return ledger.block("macOS job rotation is waiting for expired accounts to be removed")
 		}
 		u, err := darwinJobAccount(uid)
 		if err != nil {
@@ -367,6 +378,7 @@ func (ledger *darwinRotationLedger) recordPublishedReplacement() error {
 	// will verify the retired UID and use the durable audit to reopen its folders.
 	old := *ledger.Pending
 	old.Name, old.Replacement = "", 0
+	old.ResolveUntil = time.Now().Add(darwinRetiredAccountGrace).Unix()
 	ledger.Retired = append(ledger.Retired, old)
 	ledger.Pending = nil
 	ledger.Fault = ""

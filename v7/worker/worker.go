@@ -478,8 +478,14 @@ func (w *worker) repairDarwinAccounts() time.Duration {
 	if len(withheld) == 0 {
 		if retired, ok := accounts.(interface {
 			DarwinJobRetirement() contract.DarwinJobRetirement
-		}); ok && retired.DarwinJobRetirement().PendingCleanup > 0 {
-			return time.Minute
+		}); ok {
+			status := retired.DarwinJobRetirement()
+			if status.PendingCleanup > 0 || status.KeptAccounts > 0 {
+				return time.Minute
+			}
+			if status.Retired > 0 {
+				return 5 * time.Minute
+			}
 		}
 		return 0
 	}
@@ -2161,8 +2167,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
 		previous := w.inventory.DarwinJobRetirement
-		if inv.DarwinJobRetirement.PendingCleanup > 0 &&
-			(previous.PendingCleanup == 0 || previous.Retired != inv.DarwinJobRetirement.Retired) {
+		backlog := inv.DarwinJobRetirement.PendingCleanup + inv.DarwinJobRetirement.KeptAccounts
+		if backlog > 0 && (previous.PendingCleanup+previous.KeptAccounts == 0 ||
+			previous.Retired != inv.DarwinJobRetirement.Retired) {
 			select {
 			case w.repairWake <- struct{}{}:
 			default:

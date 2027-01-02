@@ -16,6 +16,70 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestDarwinLaunchDomainsListsOnlyManagedSubdomains(t *testing.T) {
+	out := "system = {\n\tservices = {\n\t\tuser/1073741825\n\t}\n\tsubdomains = {\n" +
+		"\t\tuser/501\n\t\tuser/1073741826\n\t\tgui/1073741827\n\t}\n}\n"
+	got, err := parseDarwinLaunchDomains(out)
+	if err != nil || len(got) != 2 || !got[1073741826] || !got[1073741827] {
+		t.Fatalf("managed launchd domains = %v, %v", got, err)
+	}
+	if _, err := parseDarwinLaunchDomains("system = {\n}"); err == nil {
+		t.Fatal("treated an unfamiliar launchctl response as an empty domain list")
+	}
+}
+
+// Run as root against a fixture retired by TestDarwinRetirementKeepsUIDResolvable.
+// The "late" phase runs after a request recreates the deleted account's domain.
+func TestDarwinRetireRecordExpiry(t *testing.T) {
+	raw := os.Getenv("MYCE_TEST_EXPIRY_UID")
+	if raw == "" || os.Geteuid() != 0 {
+		t.Skip("requires a disposable macOS job account")
+	}
+	uid, err := parseDarwinJobUID(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	name, err := lookupDarwinLocalUID(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: uid}}}
+	if os.Getenv("MYCE_TEST_EXPIRY_PHASE") == "late" {
+		if name != "" {
+			t.Fatal("late phase requires a deleted fixture")
+		}
+		if got, err := ledger.orphanedDomains(ctx); err != nil || !slices.Equal(got, []uint32{uid}) {
+			t.Fatalf("orphaned fixture domains = %v, %v", got, err)
+		}
+		if err := ledger.repairRetiredAudio(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := darwinLaunchDomains(ctx); err != nil || got[uid] {
+			t.Fatalf("late fixture domain survived maintenance: %v, %v", got[uid], err)
+		}
+		return
+	}
+	if name != darwinRetiredName(raw) {
+		t.Fatalf("unexpected locked retirement fixture %q", name)
+	}
+	ledger.Retired[0].ResolveUntil = time.Now().Add(time.Minute).Unix()
+	if changed, err := ledger.pruneRetiredAccounts(ctx, nil, false); changed || err != nil {
+		t.Fatalf("unexpired retirement was touched: %v, %v", changed, err)
+	}
+	ledger.Retired[0].ResolveUntil = time.Now().Add(-time.Minute).Unix()
+	if changed, err := ledger.pruneRetiredAccounts(ctx, []uint32{uid}, false); changed || err != nil {
+		t.Fatalf("an expired UID on the active roster was touched: %v, %v", changed, err)
+	}
+	if changed, err := ledger.pruneRetiredAccounts(ctx, nil, false); !changed || err != nil || ledger.keptAccounts() != 0 {
+		t.Fatalf("expired retirement was kept: %v, %v", changed, err)
+	}
+	if got, err := darwinLaunchDomains(ctx); err != nil || got[uid] {
+		t.Fatalf("domain survived fixture expiration: %v, %v", got[uid], err)
+	}
+}
+
 // Run as root with a disposable locked record named _myce_job_test_<uid>.
 // The fixture can start in the job group or be demoted before the first call
 // to exercise recovery after an interrupted retirement. Run the test again
