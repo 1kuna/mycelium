@@ -923,6 +923,51 @@ func TestGitCheckoutWithThousandsOfInputs(t *testing.T) {
 	}
 }
 
+func TestNameFilesAfterShellCD(t *testing.T) {
+	dir, run := checkout(t, map[string]string{
+		"scripts/check/.gitkeep": "",
+		"docs/index.md":          "index",
+	})
+	outside := filepath.Join(filepath.Dir(dir), "report.json")
+	text := "cd scripts/check; test -f '../../docs/index.md'; echo ok > " + outside
+	command := [][]string{{"sh", "-exc", text}}
+	tree := strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))
+	n, err := nameFiles(t.Context(), dir, tree, command, nil, nil, nil, false, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped := command[0][2]
+	if !strings.Contains(mapped, "test -f '../../docs/index.md'") ||
+		strings.Contains(mapped, outside) || len(n.outside) != 1 {
+		t.Fatalf("mapped command %q, result folders %v", mapped, n.outside)
+	}
+	input := filepath.Join(filepath.Dir(dir), "input.txt")
+	if err := os.WriteFile(input, []byte("input"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"(cd scripts; :); cat ../input.txt", "cd scripts | :; cat ../input.txt", "cd scripts & cat ../input.txt"} {
+		command := [][]string{{"sh", "-c", text}}
+		n, err := nameFiles(t.Context(), dir, tree, command, nil, nil, nil, false, "", "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(n.inputs) != 1 || strings.Contains(command[0][2], "../") {
+			t.Fatalf("%q sent %v as %q", text, n.inputs, command[0][2])
+		}
+	}
+	for text, rest := range map[string]string{
+		"cd scripts && cat ../docs/index.md":                 "cat ../docs/index.md",
+		"echo a; cd scripts 2>/dev/null && ls ../docs":       "ls ../docs",
+		"{\n cd scripts\n cat ../docs/index.md\n}":           "cat ../docs/index.md\n}",
+		"if cd scripts; then cat ../docs/index.md; fi":       "cat ../docs/index.md; fi",
+		"cd scripts && true || exit 1; cat ../docs/index.md": "cat ../docs/index.md",
+	} {
+		if at := afterShellCD(text); at < 0 || !strings.HasSuffix(text[at:], rest) || strings.Contains(text[at:], "cd ") {
+			t.Fatalf("%q: cd ends at %d", text, at)
+		}
+	}
+}
+
 // Naming a file sends it, whether Git ignores it or it lies elsewhere.
 func TestNameFiles(t *testing.T) {
 	ctx := context.Background()

@@ -62,14 +62,11 @@ address and TLS pin.
 
 ## Install and upgrade
 
-### 0. Ask the user
+### Choose the hub and workers
 
-1. Which computer is the **hub**? Pick one that stays on, running Linux or an
-   Apple Silicon Mac. It keeps the job list and can also run jobs.
-2. Which other computers should join, and how can you reach each one (a terminal
-   on it, SSH, or the user pasting commands)?
-3. Is there a shared network drive (NAS) to use, and where is it mounted? It is
-   optional.
+The hub stays on, runs Linux or an Apple Silicon Mac, and keeps the job list.
+It can also run jobs. Identify the workers, how to reach them, and the mount
+path of any NAS being used.
 
 ### Shared orchestration hosts
 
@@ -745,17 +742,27 @@ container and checks surviving files, including siblings of the standard
 temp and cache roots. Each file must be private or pass a kernel access
 check under the replacement UID and job group. The slot stays quarantined
 when the helper cannot establish isolation. Maintenance empties only the private
-cache and temp folders (`C` and `T`) after the old account is gone and neither
-its real nor effective UID has processes. It leaves the folders themselves
+cache and temp folders (`C` and `T`) when neither the retired account's real
+nor effective UID has processes. It leaves the folders themselves
 and their siblings in place. It checks the recorded container's inode and
 ownership and uses the current system volume, since device numbers can
 change on reboot.
+
+Retirement removes the job group and keeps the old UID resolvable through a
+renamed, locked account. Maintenance keeps the newest 256 records and prunes
+older ones after their launchd domains and processes are gone. Busy records
+and deletion failures can temporarily raise the count. Each slot still gets
+a fresh UID. Uninstall and `myce dedicate --undo` leave the locked job accounts,
+including retired accounts, in Directory Service.
+
+To go back, drain the worker and check that `Pending` is null in the retirement
+ledger before swapping to the older helper.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops only at the 50 GB free-space floor. The inventory field
+space. Rotation stops at the 50 GB free-space floor. The inventory field
 `pending_cleanup` counts cache and temp folders awaiting cleanup. Maintenance
 wakes when work first appears and runs about once a minute while work remains.
 It visits the largest measured folders first in bounded passes outside the

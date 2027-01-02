@@ -248,6 +248,11 @@ func (q *Queue) admit(a *admission, rows map[string]*store.Job) (*store.Job, err
 			return nil, apiErr(400, contract.CodeNoQualifiedTarget, "no eligible Apple silicon worker supports opt-in CUDA translation; update the Mac worker and check placement restrictions")
 		}
 	}
+	if !r.Replicas && !r.QueueReplicas && a.preflight == nil {
+		if err := q.checkRequiredTools(spec, a.variants); err != nil {
+			return nil, err
+		}
+	}
 	var j *store.Job
 	err := q.tx(func(w *txn) error {
 		w.rows = rows
@@ -962,9 +967,7 @@ func (q *Queue) staticMachine(m *machine) contract.MachineView {
 	return mv
 }
 
-// checkPossible refuses only what no machine could ever run, because the
-// request contradicts itself or the project's policy. Work that today's
-// machines can't run waits for one that can.
+// checkPossible refuses requests contradicting themselves or project policy.
 func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) error {
 	j := q.staticJob(s)
 	if j.Allowed != nil && !slices.ContainsFunc(j.Allowed, func(m string) bool { return !slices.Contains(j.Excluded, m) }) {
@@ -980,6 +983,41 @@ func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) erro
 		return apiErr(400, contract.CodeNoQualifiedTarget, "needs.platform excludes every way to run this job")
 	}
 	return nil
+}
+
+// Refuse only when each compatible route has confirmed a tool is missing.
+// Production and dependent jobs retain their existing scheduling behavior.
+func (q *Queue) checkRequiredTools(s contract.Spec, variants []contract.Variant) error {
+	if s.EffectiveClass() == "production" || s.After != nil ||
+		!slices.ContainsFunc(variants, func(v contract.Variant) bool { return len(v.Tools) > 0 }) {
+		return nil
+	}
+	j := q.staticJob(s)
+	j.Class = s.EffectiveClass()
+	missing, now := map[string]bool{}, q.clock.Now()
+	for _, m := range q.machines {
+		mv := q.staticMachine(m)
+		for i := range variants {
+			v := &variants[i]
+			if why, _ := j.Never(v, &mv, true); why != "" {
+				continue
+			}
+			why, _ := j.Never(v, &mv, false)
+			tool, absent := strings.CutPrefix(why, "missing tool ")
+			if !absent || !q.machineView(m, now, nil).Fresh {
+				return nil // available, not checked, blocked for another reason, or offline and may return with it
+			}
+			missing[tool] = true
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if len(missing) == 1 && missing["xcodebuild"] {
+		return apiErr(400, contract.CodeNoQualifiedTarget, "No compatible computer reports full Xcode; retry when one is available or ask whoever runs the computers")
+	}
+	return apiErr(400, contract.CodeNoQualifiedTarget, "No compatible computer reports the required tools: "+strings.Join(slices.Sorted(maps.Keys(missing)), ", ")+
+		"; add them to the project lock or send them with the job, or ask whoever runs the computers to install them")
 }
 
 // checkLoadable refuses a model that no registered machine can hold. Its

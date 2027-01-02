@@ -336,7 +336,9 @@ func darwinJobProcesses(action, rawUID string, keep []string) error {
 		if os.Geteuid() != 0 {
 			return syscall.EPERM
 		}
-		return stopDarwinJobServices(uid)
+		return runDarwinRotationAction(45*time.Second, func(ctx context.Context) error {
+			return stopDarwinJobServices(ctx, uid)
+		})
 	}
 	if action == "maintain" {
 		if os.Geteuid() != 0 {

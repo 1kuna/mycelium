@@ -181,7 +181,13 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 	return localfs.PublishTemp(dest, ".myce-*.tmp", func(tmp *os.File) error {
 		h := sha256.New()
 		dst := io.MultiWriter(drainingFile{newDrain(tmp, 0)}, h)
-		n, err := io.Copy(dst, io.LimitReader(src, ref.SizeBytes))
+		// Large inputs can come from remote storage. Read more per call
+		// while keeping each write smaller than a writeback window.
+		var buf []byte
+		if ref.SizeBytes >= drainWindow {
+			buf = make([]byte, 256<<10)
+		}
+		n, err := io.CopyBuffer(dst, io.LimitReader(src, ref.SizeBytes), buf)
 		if err == nil && n == ref.SizeBytes {
 			var extra [1]byte
 			switch _, readErr := io.ReadFull(src, extra[:]); readErr {

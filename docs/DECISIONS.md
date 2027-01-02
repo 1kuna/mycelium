@@ -28,6 +28,7 @@ The maintainer’s words are in quotes. The [design](design-proposal.md) describ
 - 2026-11-12 and 2026-11-16 · GPU priority covers “only the gpu not the whole machine.” For production, “we can pause other projects or move them to other machines” so production can start immediately. Lower-ranked work never displaces production.
 - 2026-12-24 · On interrupting lower priority work, “I thought we saved work at every step, and that was how it would continue on other machines.” Warn submitters about the risk of running without saves (2026-11-23).
 - 2026-12-09 and 2026-12-11 · “yes add an interactive tier” for live models. Approved preemption only by production or higher rank, with full grace to finish the request.
+- 2027-01-01 · Asked whether an operator may force-stop a job on an Intel card when it ignored the normal stop and its card shows no work, with busy cards off-limits: “Yes, and from now on”.
 
 ## Job results
 

@@ -17,18 +17,19 @@ import (
 
 // Look at the selected command and its literal callees, not all source in
 // the checkout. Unsupported or conditional code leaves placement open.
-func (n *named) hostTools(tree string, command []string) []string {
+func (n *named) hostTools(tree string, command []string) (hints []string, requiresXcode bool) {
 	scan := toolScan{named: n, tree: tree, seen: map[string]bool{}, tools: map[string]bool{}}
 	scan.command(n.dir, command, false)
-	return slices.Sorted(maps.Keys(scan.tools))
+	return slices.Sorted(maps.Keys(scan.tools)), scan.requiresXcode
 }
 
 type toolScan struct {
 	*named
-	tree  string
-	seen  map[string]bool
-	tools map[string]bool
-	reads int
+	tree          string
+	seen          map[string]bool
+	tools         map[string]bool
+	reads         int
+	requiresXcode bool
 }
 
 const toolScanFiles = 16
@@ -101,7 +102,7 @@ func (s *toolScan) command(dir string, argv []string, nested bool) {
 	switch tool {
 	case "sh", "bash", "dash", "ksh", "zsh":
 		if len(args) == 2 && args[0] == "-c" {
-			s.shell(dir, args[1])
+			s.shell(dir, args[1], !nested)
 		} else if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			s.script(dir, args[0], "shell")
 		}
@@ -145,7 +146,7 @@ func (s *toolScan) script(dir, name, language string) {
 			}
 		}
 	case language == "shell" || shellScript(name, text):
-		s.shell(dir, text)
+		s.shell(dir, text, false)
 	}
 }
 
@@ -158,13 +159,15 @@ var (
 	pythonCommand           = regexp.MustCompile(`(?m)^subprocess\.(?:run|check_call|check_output|call|Popen)\(\s*[\[(]\s*((?:["'][A-Za-z0-9_./+-]+["']\s*,\s*)*["'][A-Za-z0-9_./+-]+["'])\s*,?\s*[\])]`)
 )
 
-func (s *toolScan) shell(dir, text string) {
+func (s *toolScan) shell(dir, text string, inline bool) {
 	f, err := syntax.NewParser().Parse(strings.NewReader(text), "")
 	if err != nil {
 		return
 	}
-	for _, stmt := range f.Stmts {
+	errexit := false
+	for i, stmt := range f.Stmts {
 		if stmt.Background || stmt.Negated {
+			inline = false
 			continue
 		}
 		call, ok := stmt.Cmd.(*syntax.CallExpr)
@@ -180,6 +183,19 @@ func (s *toolScan) shell(dir, text string) {
 		for _, assign := range call.Assigns {
 			if assign.Name.Value == "PATH" {
 				return
+			}
+			if assign.Name.Value == "DEVELOPER_DIR" {
+				inline = false
+			}
+		}
+		// Require full Xcode only if the inline recipe starts with
+		// xcodebuild and its failure would fail the recipe.
+		if inline && len(args) > 0 {
+			if shellErrexit(args) {
+				errexit = true
+			} else {
+				s.requiresXcode = args[0] == "xcodebuild" && (errexit || i == len(f.Stmts)-1)
+				inline = false
 			}
 		}
 		if len(args) == 0 {
@@ -203,6 +219,13 @@ func (s *toolScan) shell(dir, text string) {
 			s.command(dir, args, true)
 		}
 	}
+}
+
+func shellErrexit(args []string) bool {
+	return slices.Equal(args, []string{"set", "-e"}) ||
+		slices.Equal(args, []string{"set", "-eu"}) ||
+		slices.Equal(args, []string{"set", "-euo", "pipefail"}) ||
+		slices.Equal(args, []string{"set", "-e", "-o", "pipefail"})
 }
 
 func literalShellWord(word *syntax.Word) string {
@@ -265,7 +288,7 @@ func (s *toolScan) npm(dir string, args []string) {
 	}
 	// A dependency can provide a local executable on npm's augmented PATH.
 	prior := maps.Clone(s.tools)
-	s.shell(dir, pkg.Scripts[target])
+	s.shell(dir, pkg.Scripts[target], false)
 	for _, dependencies := range []map[string]string{pkg.Dependencies, pkg.DevDependencies, pkg.OptionalDependencies} {
 		for name := range dependencies {
 			bin := path.Base(name)
@@ -304,7 +327,7 @@ func (s *toolScan) make(dir string, args []string) {
 				if target != "" && target == selected && !strings.ContainsAny(line, "$\\") {
 					recipe := strings.TrimSpace(line)
 					if !strings.HasPrefix(strings.TrimLeft(recipe, "@+"), "-") {
-						s.shell(dir, strings.TrimLeft(recipe, "@+"))
+						s.shell(dir, strings.TrimLeft(recipe, "@+"), false)
 					}
 				}
 				continue

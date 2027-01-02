@@ -158,6 +158,14 @@ destination creates the matching device if missing. For a custom name, run
 `xcodebuild` share the set until the attempt ends. Use a single job for
 create, boot and test. Devices and their IDs do not persist across attempts.
 
+If XCTest reports accessibility automation error 18 on a fresh iOS 27.3
+simulator, set Boolean `AccessibilityEnabled`, `ApplicationAccessibilityEnabled`,
+and `AutomationEnabled` to true in the device's
+`data/Library/Preferences/com.apple.Accessibility.plist` before the first boot.
+Use the device's `dataPath` from `xcrun simctl list -j devices` to find its
+`Library/Preferences` directory. Keep these settings in the job's disposable
+simulator.
+
 Explicit device sets and absolute tool paths bypass automatic device set
 selection. Xcode may still log a warning about its default set under
 `/var/empty` while using
