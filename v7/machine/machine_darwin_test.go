@@ -3,7 +3,6 @@ package machine
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +10,28 @@ import (
 	"testing"
 	"time"
 )
+
+func TestUndoRemovesLegacyNetworkExemptionWithoutARecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local-network.plist")
+	const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>AllowedWiFiLocalNetworkAddresses</key><array><string>10.0.0.0/8</string><string>172.16.0.0/12</string><string>192.168.0.0/16</string><string>169.254.0.0/16</string><string>fc00::/7</string><string>fe80::/10</string></array>
+<key>AllowedEthernetLocalNetworkAddresses</key><array><string>192.0.2.0/24</string></array>
+</dict></plist>`
+	if err := os.WriteFile(path, []byte(plist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := removeLegacyNetworkExemptions(t.Context(), path); err != nil || !changed {
+		t.Fatalf("legacy cleanup: changed=%t, %v", changed, err)
+	}
+	out, err := run(t.Context(), "/usr/bin/plutil", "-convert", "json", "-o", "-", path)
+	if err != nil || strings.Contains(out, "AllowedWiFi") || !strings.Contains(out, "192.0.2.0") {
+		t.Fatalf("wrong preferences left after cleanup: %s, %v", out, err)
+	}
+	if changed, err := removeLegacyNetworkExemptions(t.Context(), path); err != nil || changed {
+		t.Fatalf("second cleanup: changed=%t, %v", changed, err)
+	}
+}
 
 func TestConnectivityChecksLeadStatusWithBlockedLastItem(t *testing.T) {
 	first := connectivityItems()
@@ -98,7 +119,11 @@ func TestPowerChanges(t *testing.T) {
 		{"repair only drift", both, "AC Power:\n womp 0\n sleep 10\n displaysleep 0\n autorestartatconnect 1\n", []powerSetting{{"sleep", "0"}, {"womp", "1"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := powerChanges(tt.capabilities, powerValues(tt.custom)); !slices.Equal(got, tt.want) {
+			profiles, err := parsePower(tt.custom)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := powerChanges(tt.capabilities, profiles["-c"]); !slices.Equal(got, tt.want) {
 				t.Errorf("changes = %v, want %v", got, tt.want)
 			}
 		})
@@ -113,18 +138,6 @@ func TestIdlePreferenceDefaults(t *testing.T) {
 	}
 	if idlePreferences[0].disabled("") || idlePreferences[1].disabled("") || !idlePreferences[2].disabled("") {
 		t.Error("only automatic logout defaults to off")
-	}
-}
-
-func TestIdleRepairRemembersOriginalValues(t *testing.T) {
-	worker, login, logout := idlePreferences[0], idlePreferences[1], idlePreferences[2]
-	before := rememberIdle(nil, []idleChange{{worker, ""}, {login, "120"}})
-	later := rememberIdle(before, []idleChange{{worker, "60"}, {login, "300"}, {logout, "450.5"}})
-	if want := map[string]string{worker.key: "", login.key: "120", logout.key: "450.5"}; !maps.Equal(later, want) {
-		t.Errorf("undo values = %v, want %v", later, want)
-	}
-	if len(before) != 2 {
-		t.Errorf("repair changed the previous record: %v", before)
 	}
 }
 
@@ -157,28 +170,11 @@ func TestMissingIdlePreferenceDistinguishesReadFailure(t *testing.T) {
 	}
 }
 
-func TestUndoStartupPower(t *testing.T) {
-	for _, tt := range []struct {
-		name, custom, current string
-		want                  powerSetting
-	}{
-		{"restore after power failure", " autorestart 1\n autorestartatconnect 0\n", startOnConnect, powerSetting{startAfterLoss, "1"}},
-		{"restore never on newer Mac", " autorestart 0\n autorestartatconnect 0\n", startOnConnect, powerSetting{startOnConnect, "0"}},
-		{"restore never on older Mac", " autorestart 0\n", startAfterLoss, powerSetting{startAfterLoss, "0"}},
-		{"restore always", " autorestart 0\n autorestartatconnect 1\n", startAfterLoss, powerSetting{startOnConnect, "1"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			before := startupPower(powerValues(tt.custom))
-			if got, err := startupPowerUndo(before, tt.current); err != nil || got != tt.want {
-				t.Errorf("undo %s from %s = %v, %v, want %v", before, tt.current, got, err, tt.want)
-			}
-			if got, err := startupPowerUndo(before, before); err != nil || got != (powerSetting{}) {
-				t.Errorf("undo retry = %v, %v, want no writes", got, err)
-			}
-		})
-	}
-	if got, err := startupPowerUndo("", startAfterLoss); err != nil || got != (powerSetting{}) {
-		t.Errorf("legacy undo = %v, %v, want no writes", got, err)
+func TestStartupFlagsHaveSeparateUndoEntries(t *testing.T) {
+	for _, key := range []string{startOnConnect, startAfterLoss} {
+		if setting, ok := powerUndoSetting(t.Context(), key+":-c"); !ok || setting.name != key {
+			t.Fatalf("missing setting for %s", key)
+		}
 	}
 }
 

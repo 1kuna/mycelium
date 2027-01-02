@@ -689,6 +689,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	if err != nil {
 		return err
 	}
+	l.explainLocalNetwork(stderr)
 	prev, err := readPrevious(l.Config())
 	if err != nil {
 		return err
@@ -751,7 +752,9 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		if err := s.apply(ctx, true); err != nil {
 			return err
 		}
-		c := exec.CommandContext(ctx, s.Binary(), "join", "--config", s.Config())
+		runCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		c := exec.CommandContext(runCtx, s.Binary(), "join", "--config", s.Config())
 		c.Cancel = func() error { return c.Process.Signal(os.Interrupt) }
 		c.WaitDelay = 20 * time.Second
 		log, err := os.Create(filepath.Join(filepath.Dir(s.Config()), "service.log")) // where the service would write
@@ -761,9 +764,20 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		defer log.Close()
 		c.Stdout, c.Stderr = log, log
 		if err = c.Start(); err == nil {
-			go func() { _ = s.firstWork(ctx, stdout) }() // only tells the person here
-			if err = c.Wait(); ctx.Err() != nil {
+			ended := make(chan error, 1)
+			go func() {
+				ended <- c.Wait()
+				stop()
+			}()
+			checkErr := s.waitForWorker(runCtx, stdout)
+			if checkErr != nil {
+				stop()
+			}
+			err = <-ended
+			if ctx.Err() != nil {
 				err = nil // Ctrl-C is how a computer lent for a while leaves
+			} else if checkErr != nil && (err == nil || !errors.Is(checkErr, context.Canceled)) {
+				err = checkErr
 			}
 		}
 		if err != nil { // the log goes with the rest, so show why
@@ -796,7 +810,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 			fmt.Fprintf(stderr, "Until you set up bubblewrap here, jobs that bring their own Python packages go to other computers, and files that jobs leave in /dev/shm keep holding memory: %s\n", bubblewrapHelp)
 		}
 	}
-	if err := s.firstWork(ctx, stdout); err != nil {
+	if err := s.waitForWorker(ctx, stdout); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "To take it out again: %s uninstall\n", commandHere())
@@ -884,53 +898,21 @@ type AttachedSelf struct {
 	Finished int  `json:"finished"`
 }
 
-// unseenHint is several check-in periods: a service that works is seen in one.
-const unseenHint = 10 * time.Second
-
-// unseen says why a computer that was let in may still not be there.
-func (s Setup) unseen() string {
-	if s.OS == "darwin" {
-		return "Approved, but macOS may be keeping myce off your network. If it asks to find devices on your local network, click Allow.\nNo question? Turn on myce in System Settings > Privacy & Security > Local Network. Still waiting..."
+// Explain the prompt before this setup tries to contact a peer.
+func (l Layout) explainLocalNetwork(out io.Writer) {
+	if l.OS == "darwin" {
+		fmt.Fprintln(out, "If macOS asks whether Mycelium can find devices on your local network, click Allow. If joining stays here with no alert, look for Mycelium in System Settings > Privacy & Security > Local Network and turn it on if listed.")
 	}
-	return "Approved, but the service here hasn't reached the queue yet. To see why: journalctl --user -u " + filepath.Base(s.Unit()) + "\nStill waiting..."
 }
 
-// firstWork waits until this computer has finished its first piece of work,
-// or the queue has seen it and has nothing for it.
-func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
-	c, err := client.FromInstalled(s.Config())
-	if err != nil {
-		return err
+func (s Setup) joinStatusClient() (*client.Client, error) {
+	var cfg client.Config
+	if s.OS == "darwin" {
+		// The local terminal can reach a healthy queue while macOS blocks
+		// the worker. The generic queue restart notice obscures the setup step.
+		cfg.RetryOutput = io.Discard
 	}
-	said, idle := false, 0
-	for started, hinted := time.Now(), false; ; {
-		var me AttachedSelf
-		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); err != nil {
-			return err
-		}
-		if me.Seen && !said {
-			said = true
-			fmt.Fprintln(stdout, "Attached.")
-		}
-		if !me.Seen && !hinted && time.Since(started) > unseenHint {
-			hinted = true
-			fmt.Fprintln(stdout, s.unseen())
-		}
-		if me.Finished > 0 {
-			fmt.Fprintln(stdout, "First piece of work finished. You can walk away.")
-			return nil
-		}
-		if idle++; me.Running > 0 || !me.Seen {
-			idle = 0
-		}
-		if idle > 5 {
-			fmt.Fprintln(stdout, "Nothing is waiting right now. It takes the next work that fits. You can walk away.")
-			return nil
-		}
-		if err := pause(ctx); err != nil {
-			return err
-		}
-	}
+	return client.Resolve(s.Config(), cfg)
 }
 
 // pairAnywhere knocks at every queue the network announces, each with its

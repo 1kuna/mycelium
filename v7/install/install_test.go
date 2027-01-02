@@ -412,6 +412,47 @@ func TestReleaseApproval(t *testing.T) {
 
 // A ticket redeems once, only over the pinned identity; the joined machine
 // is installed with the pin and reaches the queue through it.
+func TestJoinValidatesInviteBeforePreparingTheWorker(t *testing.T) {
+	validPin := strings.Repeat("a", 64)
+	for _, tc := range []struct{ queue, pin, failure string }{
+		{"https://example.invalid", "", "--pin"},
+		{"http://example.invalid", validPin, "HTTPS"},
+		{"https://example.invalid", "bad", "fingerprint"},
+	} {
+		if _, err := planJoin([]string{"--queue", tc.queue, "--pin", tc.pin, "--ticket", "example"}, io.Discard); err == nil || !strings.Contains(err.Error(), tc.failure) {
+			t.Fatalf("invalid invite failed without %q: %v", tc.failure, err)
+		}
+	}
+}
+
+type networkNotice struct{ shown atomic.Bool }
+
+func (n *networkNotice) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("Local Network")) {
+		n.shown.Store(true)
+	}
+	return len(p), nil
+}
+
+func TestJoinExplainsLocalNetworkBeforeRedeeming(t *testing.T) {
+	var notice networkNotice
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !notice.shown.Load() {
+			t.Error("contacted the queue before explaining Local Network access")
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		reply(w, contract.APIError{Code: "invite_invalid", Message: "expired invite"})
+	}))
+	defer srv.Close()
+	j := workerJoin{
+		setup: Setup{Layout: Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}, Node: contract.NodeConfig{Host: "new-worker"}},
+		queue: srv.URL, pin: contract.Fingerprint(srv.Certificate().Raw), ticket: "example",
+	}
+	if err := j.run(t.Context(), io.Discard, &notice); err == nil || !strings.Contains(err.Error(), "expired invite") {
+		t.Fatalf("join did not report the failed redemption: %v", err)
+	}
+}
+
 func TestInviteRedeemJoin(t *testing.T) {
 	noService(t)
 	// Like the real browse, the stream ends only when its context does.
@@ -436,7 +477,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	mux.Handle("/api/fleet/", fleet)
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+fleetToken {
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		cfg, err := client.ReadInstalled(l.Config())
@@ -444,7 +485,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		json.NewEncoder(w).Encode(contract.CompactStatus{Machines: []contract.CompactMachine{{ID: cfg.Host}}})
+		reply(w, contract.CompactStatus{Machines: []contract.CompactMachine{{ID: cfg.Host, State: "idle", Version: Version}}})
 	})
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -459,11 +500,28 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if _, _, err := redeem(context.Background(), srv.URL, "wrong-pin", inv.Ticket, "machine"); err == nil {
 		t.Fatal("redeemed against an unpinned identity")
 	}
+	const expired = "expired-test-invite"
+	body, err := json.Marshal(InviteRecord{Expires: time.Now().Add(-time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.SetSetting(t.Context(), InviteKey(expired), body); err != nil {
+		t.Fatal(err)
+	}
+	var rejected bytes.Buffer
+	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", expired, "--root", root}, io.Discard, &rejected); code == 0 || !strings.Contains(rejected.String(), "expired") {
+		t.Fatalf("expired invite exit %d: %s", code, rejected.String())
+	}
+	for _, path := range []string{l.Config(), l.JoiningFile(), l.Unit()} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired invite left %s: %v", filepath.Base(path), err)
+		}
+	}
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root, "--storage-gb", "500"}, &out, &errOut); code != 0 {
 		t.Fatalf("join exit %d: %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
+	if !strings.Contains(out.String(), "connected and current") || !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatalf("join output %q %q", out.String(), errOut.String())
 	}
 	cfg, err := client.ReadInstalled(l.Config())

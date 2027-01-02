@@ -35,6 +35,12 @@ func restartHoldAlone(st contract.HostState) bool {
 // when the machine next restarts.
 var ErrRestart = errors.New("takes effect at the next restart")
 
+// An advisory describes a limit of the machine that can be shown without
+// blocking setup.
+type advisory string
+
+func (a advisory) Error() string { return string(a) }
+
 // Item is one part of the wanted state.
 type Item struct {
 	Name string
@@ -59,6 +65,7 @@ const (
 	Restart  State = "restart"
 	Person   State = "person"
 	Failed   State = "failed"
+	Note     State = "note"
 )
 
 type Finding struct {
@@ -111,9 +118,12 @@ func reconcileItem(ctx context.Context, item Item) Finding {
 		}
 	}
 	if err != nil {
+		var note advisory
 		f.Detail, f.State = err.Error(), Failed
 		if errors.Is(err, ErrRestart) {
 			f.State = Restart
+		} else if errors.As(err, &note) {
+			f.State = Note
 		} else if item.Person != "" {
 			f.State, f.Person, f.Pane = Person, item.Person, item.Pane
 		}
@@ -128,7 +138,7 @@ func Summary(findings []Finding) string {
 		switch f.State {
 		case Person:
 			parts = append(parts, "needs a person: "+f.Name+" ("+f.Person+")")
-		case Failed:
+		case Failed, Note:
 			parts = append(parts, f.Name+": "+f.Detail)
 		case Restart:
 			parts = append(parts, f.Name+" waits for a restart")

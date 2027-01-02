@@ -148,6 +148,13 @@ func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Cust
 	return true, nil
 }
 
+// AttemptsRemain reports whether a stopped worker still has attempts to
+// settle. A record outlives its processes until the attempt's files are gone.
+func AttemptsRemain(stateRoot string) (bool, error) {
+	records, err := readRecords(stateRoot)
+	return len(records) > 0, err
+}
+
 // HasCustodyLedger reports whether an install can keep its machine ID.
 func HasCustodyLedger(stateRoot string) (bool, error) {
 	if id, err := readLedger(custodyDir(stateRoot)); err != nil || id != "" {

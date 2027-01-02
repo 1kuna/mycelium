@@ -578,16 +578,25 @@ are disabled again.
 
 `myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can
 then run with no display, keyboard or typed password. On the new Mac, sign in,
-join its Wi-Fi, leave FileVault off, install the Command Line Tools and run:
+join its Wi-Fi, install the Command Line Tools and run:
 
 ```sh
-myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`
+myce dedicate --queue QUEUE --pin PIN --ticket TICKET   # from `myce invite`
 ```
 
-A Mac that has already joined needs only `myce dedicate`. It asks for the
-computer's name, then the login password, once. It opens the right settings
-page for anything only a person can do and moves on when macOS reports it
-done. Run it again at any time; it changes only what differs.
+A Mac that has already joined needs only `myce dedicate`. Approve Mycelium
+if macOS asks for Local Network access while joining. Dedication asks for the
+computer's name and login password and guides you through any remaining
+settings before a restart, if one is needed. Setup runs a local job under a
+locked account before redeeming the invite, then waits for the queue to see
+the worker connect. If the invite has expired, the local setup stays in place.
+Run the same command with a new invite. If the invite was used and the
+worker was already installed, retry with `myce dedicate`.
+Provision the [locked job account pool](#enable-plain-macos-jobs)
+before dedicating a Mac. That one-time administrator step needs access to the
+macOS scheduler policy files. An ordinary Mac worker can run jobs without
+Full Disk Access. If an older setup granted it to myce or job-helper, remove
+those grants in System Settings. Run setup again to apply settings that differ.
 
 Before moving the Mac, save the destination Wi-Fi while the current
 connection still works, or arrange for Ethernet at the destination.
@@ -601,12 +610,11 @@ and after each worker update. It keeps:
 - the worker's screen saver and the login window's screen saver off, with
   automatic logout on inactivity disabled;
 - Remote Login, Screen Sharing and Wi-Fi on;
-- the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
-- Spotlight indexing off;
-- every sound output and the startup chime silent. Programs can still play, and
-  the worker silences an output as soon as something turns it up;
-- the job accounts, the worker service and the helper's own release.
+- Spotlight indexing off on the volume that holds the worker's files;
+- controllable sound outputs and the startup chime silent. Use the display's
+  own controls if macOS reports that it cannot mute an output;
+- the worker service and the helper's own release.
 
 It also checks that the worker's NAS share is mounted; the
 [remount helper](../deploy/macos-nas-remount.md) mounts it.
@@ -635,17 +643,41 @@ start `sudo`, so they can't read it or use the helper. Anyone who can touch the
 Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
-and the record it writes works only on that Mac's hardware. To go back, run
-`myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-also restores the sound settings and any screen saver or inactivity logout
-preferences the helper changed. If a changed preference was originally
-unset, undo removes the value the helper wrote. Run undo before dedicating
-the same Mac under a different account.
+and the record it writes works only on that Mac's hardware. To go back,
+run `myce dedicate --undo` on the Mac. Undo pauses the worker while it checks
+for live jobs and restores settings, then lets the worker serve again. Undo
+checks for active GitHub Actions jobs once, so keep new Actions jobs off this
+Mac until it finishes. Undo compares the current value
+of each setting with the value Mycelium applied. It restores the saved
+original only when they match, and reports later changes it left in place.
+If the helper reapplies a setting during dedication, undo restores its pre-setup
+value, so run undo before making a permanent change.
+Undo handles automatic login first, then the screen lock. It removes
+Mycelium's saved login password after the screen lock is resolved and that
+step is recorded. If undo says it kept the password, turn off automatic
+login and restore the screen-lock password requirement in System Settings,
+then retry undo before restarting. Setup and undo require the same build
+as the installed worker. After updating the worker, wait for a current
+check-in before setup. Undo works with the queue offline.
+
+Older setups changed sleep and automatic macOS updates without saving the
+original values. Set sleep in System Settings > Energy and Lock Screen, and
+updates in General > Software Update. Undo discards the old sound backup
+and leaves the older setup's sound settings in place. Older setups also
+disabled Spotlight globally. Choose indexing settings on those volumes. If undo reports that
+the worker's storage volume is missing, it may still have indexing off.
+If it returns, run `sudo mdutil -i on /Volumes/VOLUME` for that volume.
+Run undo before dedicating the same Mac under a different account.
 
 ### Enable plain macOS jobs
 
-`myce dedicate` does this for a dedicated Mac and refreshes the helper after
-each update. The steps below are for a Mac that is also used for other things.
+Dedicated Macs use locked accounts. On other Macs, enable them to run jobs
+whose tools need to create their own sandbox. Ordinary jobs use Seatbelt
+without a pool.
+Dedication refreshes the helper after updates on a dedicated Mac. Enabling
+the pool requires an administrator session that can access the protected
+`cron` and `at` scheduler files, so job accounts cannot submit work that
+outlives the job.
 
 On an installed worker with noninteractive administrative access, provision
 a fixed pool of locked standard accounts using the verified release binary.
@@ -2567,11 +2599,9 @@ with nobody at the Mac, so the installer refuses a binary signed otherwise.
 Processes started over SSH aren't subject to it, so test reachability under
 launchd.
 
-A [dedicated Mac](#dedicate-a-mac) needs no approval. Its private networks are
-listed in Apple's `com.apple.network.local-network` settings, which exempt
-every program from the prompt after the next restart
-([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
-The rest of this section is for other Macs.
+The same approval applies when setting up a newly dedicated Mac.
+An existing dedicated Mac may already have a system-wide network exemption
+from an earlier setup. See [Apple's explanation of Local Network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
 
 That refresh happens only while no Local Network alert for the identifier
 is waiting on the Mac's screen. Never start a copy signed

@@ -48,9 +48,10 @@ const overlaySetupTimeout = 10 * time.Second
 
 // Config is the runner's installed configuration.
 type Config struct {
-	WorkerDir string // installed worker control directory, outside its state tree
-	StateRoot string // the worker's state root (custody records are the worker's own)
-	Installed bool   // allow administrator-provisioned host facilities
+	Executable string // installed launcher path when checking setup before the service starts
+	WorkerDir  string // installed worker control directory, outside its state tree
+	StateRoot  string // the worker's state root (custody records are the worker's own)
+	Installed  bool   // allow administrator-provisioned host facilities
 	// Disposable supervisors must end their attempts if the dev harness dies.
 	Disposable bool
 	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
@@ -127,7 +128,10 @@ func (r *Runner) initContext(ctx context.Context) error {
 }
 
 func (r *Runner) prepare(ctx context.Context) {
-	exe, err := os.Executable()
+	exe, err := r.cfg.Executable, error(nil)
+	if exe == "" {
+		exe, err = os.Executable()
+	}
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
 	}

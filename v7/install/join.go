@@ -404,6 +404,19 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 // joinCmd redeems an invite over the pinned identity, installs the worker,
 // starts it and waits until the fleet sees this machine.
 func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	join, err := planJoin(args, stderr)
+	if err != nil {
+		return err
+	}
+	return join.run(ctx, stdout, stderr)
+}
+
+type workerJoin struct {
+	setup              Setup
+	queue, pin, ticket string
+}
+
+func planJoin(args []string, stderr io.Writer) (workerJoin, error) {
 	f := flag.NewFlagSet("join", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	queue := f.String("queue", "", "the queue's https joining address")
@@ -412,18 +425,26 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	root := f.String("root", "", "install under this directory instead of / (tests)")
 	storage := f.Float64("storage-gb", 0, storageUsage)
 	if err := f.Parse(args); err != nil {
-		return err
+		return workerJoin{}, err
 	}
-	if *queue == "" || *pin == "" || *ticket == "" || f.NArg() != 0 {
-		return errors.New("usage: paste the line from myce invite")
+	if *queue == "" || *pin == "" || strings.TrimSpace(*ticket) == "" || f.NArg() != 0 {
+		return workerJoin{}, errors.New("joining needs --queue, --pin and --ticket from myce invite")
+	}
+	addr, err := url.Parse(*queue)
+	if err != nil || addr.Scheme != "https" || addr.Hostname() == "" || addr.User != nil {
+		return workerJoin{}, errors.New("joining needs the HTTPS queue address from myce invite")
+	}
+	fingerprint, err := hex.DecodeString(*pin)
+	if err != nil || len(fingerprint) != sha256.Size {
+		return workerJoin{}, errors.New("joining needs the certificate fingerprint from myce invite")
 	}
 	l, err := localLayout(*root, "worker")
 	if err != nil {
-		return err
+		return workerJoin{}, err
 	}
 	prev, err := readPrevious(l.Config())
 	if err != nil {
-		return err
+		return workerJoin{}, err
 	}
 	// An invite can change fleets. Keep only the storage the owner lends, not
 	// settings such as the native roots granted to the previous fleet.
@@ -434,22 +455,27 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	s, err := plan(l, n, prev)
 	if err != nil {
-		return err
+		return workerJoin{}, err
 	}
+	return workerJoin{setup: s, queue: *queue, pin: strings.ToLower(*pin), ticket: *ticket}, nil
+}
+
+func (j workerJoin) run(ctx context.Context, stdout, stderr io.Writer) error {
+	s := j.setup
+	s.Layout.explainLocalNetwork(stderr)
 	if err := s.checkWorkerIdle(ctx); err != nil {
 		return err
 	}
-	addr, token, err := redeem(ctx, *queue, *pin, *ticket, s.Node.Host)
+	addr, token, err := redeem(ctx, j.queue, j.pin, j.ticket, s.Node.Host)
 	if err != nil {
 		return err
 	}
-	s.Authorize(addr, token, *pin)
+	s.Authorize(addr, token, j.pin)
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
 	fmt.Fprint(stderr, s.Describe())
-	fmt.Fprintf(stderr, "waiting until the fleet sees %s\n", s.Node.Host)
-	if err := waitSeen(ctx, l.Config(), s.Node.Host); err != nil {
+	if err := s.waitForWorker(ctx, stdout); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "joined: %s is in the fleet\n", s.Node.Host)
@@ -494,30 +520,6 @@ func redeemAt(ctx context.Context, addr, pin, ticket, host string) (string, erro
 	}
 	err = c.Call(ctx, http.MethodPost, "/api/invites/redeem", map[string]string{"ticket": ticket, "host": host}, &r)
 	return r.Token, err
-}
-
-// waitSeen reads status until the queue lists this machine.
-func waitSeen(ctx context.Context, config, host string) error {
-	c, err := client.FromInstalled(config)
-	if err != nil {
-		return err
-	}
-	for {
-		var st contract.CompactStatus
-		if err := c.Call(ctx, http.MethodGet, "/api/status?sections=machines", nil, &st); err != nil {
-			return err
-		}
-		for _, m := range st.Machines {
-			if m.ID == host {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
 }
 
 const mdnsService = "_mycelium._tcp"

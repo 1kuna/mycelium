@@ -1,6 +1,9 @@
 package machine
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestAudibleNamesOutputsThatCanMakeSound(t *testing.T) {
 	mute := func(element uint32, v float32) control { return control{Mute: true, Element: element, Value: v} }
@@ -9,18 +12,21 @@ func TestAudibleNamesOutputsThatCanMakeSound(t *testing.T) {
 		name     string
 		controls []control
 		silent   bool
+		note     bool
 	}{
-		{"muted at full volume", []control{mute(0, 1), volume(0, 1)}, true},
-		{"unmuted at zero", []control{mute(0, 0), volume(0, 0)}, true},
-		{"turned up", []control{mute(0, 0), volume(0, 0.1)}, false},
-		{"both channels at zero", []control{volume(1, 0), volume(2, 0)}, true},
-		{"one channel up", []control{volume(1, 0), volume(2, 0.1)}, false},
-		{"one channel without a control", []control{volume(1, 0)}, false},
-		{"display without a volume", nil, false},
+		{"muted at full volume", []control{mute(0, 1), volume(0, 1)}, true, false},
+		{"unmuted at zero", []control{mute(0, 0), volume(0, 0)}, true, false},
+		{"turned up", []control{mute(0, 0), volume(0, 0.1)}, false, false},
+		{"both channels at zero", []control{volume(1, 0), volume(2, 0)}, true, false},
+		{"one channel up", []control{volume(1, 0), volume(2, 0.1)}, false, false},
+		{"one channel without a control", []control{volume(1, 0)}, false, false},
+		{"display without a volume", nil, false, true},
 	} {
 		speaker := output{name: "Speaker", channels: 2, Controls: []control{mute(0, 1)}}
 		err := audible([]output{speaker, {name: "Other", channels: 2, Controls: c.controls}})
-		if (err == nil) != c.silent || err != nil && err.Error() != "Other can make sound" {
+		var note advisory
+		if (err == nil) != c.silent || errors.As(err, &note) != c.note ||
+			err != nil && !c.note && err.Error() != "Other can make sound" {
 			t.Errorf("%s: %v", c.name, err)
 		}
 	}
