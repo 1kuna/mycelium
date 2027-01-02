@@ -173,11 +173,11 @@ func maintainDarwinRotations(ctx context.Context) error {
 	batch.cleanPublicTemp(publicTemp, roster)
 	stopTemp()
 	reap, stopReap := context.WithTimeout(sweep, 8*time.Second)
-	pruneAttempted, pruneErr := batch.pruneRetiredAccounts(reap, roster, darwinRetiredAccountLimit)
+	pruneAttempted, pruneErr := batch.pruneRetiredAccounts(reap, roster)
 	stopReap()
 	cleanup := batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
 	if !cleanup && !pruneAttempted {
-		return errors.Join(pruneErr, batch.repairRetiredAudio(ctx))
+		return pruneErr
 	}
 	saveErr := withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
 		// Rotations only append. Ignore a superseded maintenance pass.
@@ -196,7 +196,7 @@ func maintainDarwinRotations(ctx context.Context) error {
 		}
 		return writeDarwinRotationStatus(ledger.status())
 	})
-	return errors.Join(pruneErr, saveErr, batch.repairRetiredAudio(ctx))
+	return errors.Join(pruneErr, saveErr)
 }
 
 // An interrupted reset can reach here even when the old directory-service
@@ -712,11 +712,15 @@ func importDarwinReplacement(ctx context.Context, id, name, gid string) error {
 }
 
 func lookupDarwinLocalUID(ctx context.Context, uid uint32) (string, error) {
+	return lookupDarwinDirectoryUID(ctx, "/Local/Default", uid)
+}
+
+func lookupDarwinDirectoryUID(ctx context.Context, node string, uid uint32) (string, error) {
 	id := strconv.FormatUint(uint64(uid), 10)
-	cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-search", "/Users", "UniqueID", id)
+	cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", node, "-search", "/Users", "UniqueID", id)
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("search local directory service for macOS UID: %w", err)
+		return "", fmt.Errorf("search macOS Directory Service node %s: %w", node, err)
 	}
 	return parseDarwinLocalUID(out, id)
 }
@@ -749,7 +753,7 @@ func retireDarwinAccount(ctx context.Context, uid uint32) error {
 		return errors.New("local account differs from the managed macOS job UID")
 	}
 	if err := checkDarwinRetiredProcesses(uid); err != nil {
-		if stopErr := bootoutDarwinJob(ctx, uid); stopErr != nil {
+		if stopErr := bootoutDarwinResolvedUID(ctx, uid, name); stopErr != nil {
 			return errors.Join(err, stopErr)
 		}
 		if err := checkDarwinRetiredProcesses(uid); err != nil {

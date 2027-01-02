@@ -27,7 +27,6 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
-	jobruntime "mycelium/v7/runtime"
 )
 
 const (
@@ -317,8 +316,6 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 	if same, err := sameFile(m.Binary, Helper); err == nil && !same {
 		if err := installSigned(ctx, m.Binary); err == nil {
 			return syscall.Exec(Helper, os.Args, os.Environ())
-		} else {
-			findings = append(findings, Finding{Name: "job helper update", State: Failed, Detail: err.Error()})
 		}
 	}
 	uid, err := run(ctx, "/usr/bin/id", "-u", m.User)
@@ -805,12 +802,7 @@ func installSigned(ctx context.Context, source string) error {
 	if _, err := run(ctx, next, Command, "supported"); err != nil {
 		return err
 	}
-	cmd := command(ctx, "/bin/bash", "-s", "--", "--publish-verified-helper", next)
-	cmd.Stdin = bytes.NewReader(jobPool)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("replace macOS job helper: %w: %s", err, bytes.TrimSpace(out))
-	}
-	return nil
+	return os.Rename(next, Helper)
 }
 
 // restartWhenIdle restarts for settings that need it: hold new work, let
@@ -932,9 +924,6 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if err := stopHelper(ctx); err != nil {
 		return err
 	}
-	if err := jobruntime.PurgeDarwinRetiredAccounts(ctx); err != nil {
-		return err
-	}
 	current, err := load(ctx)
 	if err != nil {
 		return err
@@ -966,7 +955,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 	// Last: without the record, the worker leaves the sound alone.
 	errs = append(errs, restoreSound(ctx))
-	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. Restart it to restore the local network prompt. It takes no new work until you run: myce host on "+m.Host)
+	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts, including retired ones, are still there. Restart it to restore the local network prompt. It takes no new work until you run: myce host on "+m.Host)
 	return errors.Join(errs...)
 }
 

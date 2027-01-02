@@ -812,13 +812,6 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if l.Role == "worker" && l.OS == "darwin" && l.Root == "" && !cfg.PersonalApp {
-		if runner, ok := any(&jobruntime.Runner{}).(interface{ RemoveDarwinRetiredAccounts() error }); ok {
-			if err := runner.RemoveDarwinRetiredAccounts(); err != nil {
-				return fmt.Errorf("remove retired macOS job accounts: %w", err)
-			}
-		}
-	}
 	if *role == "worker" { // nobody is left here to end this computer's copy of the queue
 		q := l
 		q.Role = "queue"

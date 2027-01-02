@@ -344,12 +344,6 @@ func darwinJobProcesses(action, rawUID string, keep []string) error {
 		}
 		return runDarwinRotationAction(45*time.Second, maintainDarwinRotations)
 	}
-	if action == "purge-retired" {
-		if os.Geteuid() != 0 {
-			return syscall.EPERM
-		}
-		return runDarwinRotationAction(60*time.Second, PurgeDarwinRetiredAccounts)
-	}
 	if action == "read" {
 		if os.Geteuid() != 0 {
 			return syscall.EPERM

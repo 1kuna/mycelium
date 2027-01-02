@@ -491,7 +491,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / "uid").exists())
             self.assertFalse((support / "job-pool").exists())
 
-    def test_refresh_refuses_pending_rotation_and_provisions_scheduler_policy(self):
+    def test_refresh_provisions_scheduler_policy_for_new_and_pending_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             script, release, support, env = self.install_fixture(root)
@@ -501,21 +501,8 @@ class MacJobPoolInstallTests(unittest.TestCase):
             ledger = support / "job-retirements"
             ledger.write_text(json.dumps({"Pending": {"UID": 1108937890, "Replacement": 1073741824}}))
             command = ["bash", script, "--refresh-helper", release]
-            names = ["_myce_job_rotate_1_a", "_myce_job_rotate_1_b",
-                     "_myce_job_rotate_2_a", "_myce_job_rotate_2_b"]
-            installed = support / "job-helper"
-            installed.write_text("previous helper")
-            refresh = subprocess.run(command, env=env, text=True, capture_output=True)
-            self.assertNotEqual(refresh.returncode, 0)
-            self.assertIn("rotation is pending", refresh.stderr)
-            self.assertEqual(installed.read_text(), "previous helper")
-            # Check the publication guard itself, which holds the rotation lock.
-            publish = ["bash", script, "--publish-verified-helper", release]
-            refresh = subprocess.run(publish, env=env, text=True, capture_output=True)
-            self.assertNotEqual(refresh.returncode, 0)
-            self.assertIn("rotation is pending", refresh.stderr)
-            self.assertEqual(installed.read_text(), "previous helper")
-            ledger.write_text(json.dumps({"Pending": None}))
+            names = ["_myce_job_rotate_1_a", "_myce_job_rotate_1_b", "_myce_job_rotate_2_a",
+                     "_myce_job_rotate_2_b", "_myce_job_slot_1073741824"]
             policy = support / "job-scheduler-policy"
             at_deny = root / "at" / "at.deny"
             incomplete = "\n".join(["other-denied-user", *names])
@@ -525,7 +512,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
             self.assertIn("unterminated at deny entry", refresh.stderr)
             self.assertEqual(at_deny.read_text(), incomplete)
             self.assertFalse(policy.exists())
-            self.assertEqual(installed.read_text(), "previous helper")
+            self.assertFalse((support / "job-helper").exists())
 
             at_deny.write_text(incomplete + "\n")
             for _ in range(2):
@@ -535,6 +522,11 @@ class MacJobPoolInstallTests(unittest.TestCase):
             self.assertEqual((root / "at" / "cron.deny").read_text().split(), names)
             self.assertEqual(at_deny.read_text().split(), ["other-denied-user", *names])
             self.assertEqual(roster.read_text(), "1108937890\n1108937891\n")
+
+            ledger.write_text(json.dumps({"Pending": None}))
+            refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertEqual(refresh.returncode, 0, refresh.stderr)
+            self.assertEqual(policy.read_text().splitlines(), names[:-1])
 
             (root / "at" / "cron.allow").write_text(names[0] + "\n")
             release.write_text("replacement must not be installed\n")

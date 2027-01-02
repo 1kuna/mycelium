@@ -25,7 +25,7 @@ func TestDarwinRetiredRecordsKeepNewestAndContinueAfterFailure(t *testing.T) {
 		present[uid] = true
 	}
 	want := []uint32{1 << 30, 1<<30 + 1, 1<<30 + 2}
-	candidates := ledger.retiredPruneCandidates(present, nil, darwinRetiredAccountLimit)
+	candidates := ledger.retiredPruneCandidates(present, nil)
 	if !slices.Equal(candidates, want) {
 		t.Fatalf("prune candidates = %v, want %v", candidates, want)
 	}
@@ -40,37 +40,6 @@ func TestDarwinRetiredRecordsKeepNewestAndContinueAfterFailure(t *testing.T) {
 	})
 	if !errors.Is(err, stuck) || !slices.Equal(removed, want[1:]) {
 		t.Fatalf("removed %v, error %v", removed, err)
-	}
-}
-
-func TestDarwinRetiredPurgeReadsReplacementRoster(t *testing.T) {
-	roster := []uint32{1}
-	got, err := readDarwinPurgeRoster(true, func() error {
-		roster = []uint32{2}
-		return nil
-	}, func() ([]uint32, error) { return roster, nil })
-	if err != nil || !slices.Equal(got, []uint32{2}) {
-		t.Fatalf("purge read roster %v: %v", got, err)
-	}
-}
-
-func TestDarwinAudioRestartsOnlyAfterTimeout(t *testing.T) {
-	for _, stall := range []bool{false, true} {
-		restarts := 0
-		err := probeDarwinAudio(t.Context(), 250*time.Millisecond, func(ctx context.Context) error {
-			if stall {
-				<-ctx.Done()
-				return ctx.Err()
-			}
-			time.Sleep(25 * time.Millisecond)
-			return nil
-		}, func() error {
-			restarts++
-			return nil
-		})
-		if err != nil || (restarts == 1) != stall {
-			t.Fatalf("stall %t: %d restarts, %v", stall, restarts, err)
-		}
 	}
 }
 
@@ -89,19 +58,18 @@ func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
-	phase := os.Getenv("MYCE_TEST_RETIRE_PHASE")
-	if phase == "prune" || phase == "late" {
-		ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: uid}}}
-		if phase == "late" {
-			err = ledger.repairRetiredAudio(ctx)
-		} else {
-			_, err = ledger.pruneRetiredAccounts(ctx, nil, 0)
+	if os.Getenv("MYCE_TEST_RETIRE_PHASE") == "prune" {
+		ledger := darwinRotationLedger{}
+		for i := range darwinRetiredAccountLimit + 3 {
+			ledger.Retired = append(ledger.Retired, darwinRetiredAccount{UID: uid + uint32(i)})
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got, err := darwinLaunchDomains(ctx); err != nil || got[uid] {
-			t.Fatalf("fixture domain remains: %v, %v", got[uid], err)
+		for range 2 {
+			if attempted, err := ledger.pruneRetiredAccounts(ctx, nil); !attempted || err == nil {
+				t.Fatalf("prune pass attempted = %t, err = %v", attempted, err)
+			} else {
+				t.Log(err)
+			}
+			ledger.Sweep++
 		}
 		return
 	}
