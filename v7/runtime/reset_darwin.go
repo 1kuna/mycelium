@@ -43,11 +43,17 @@ func resetDarwinUserDirs(action context.Context, uid uint32) error {
 	return rotateDarwinJob(action, uid, dir)
 }
 
-func stopDarwinJobServices(uid uint32) error {
+func stopDarwinJobServices(action context.Context, uid uint32) error {
 	if _, err := darwinJobAccount(uid); err != nil {
-		return err
+		// An interrupted rotation may have already taken this account out of
+		// the job group. Finishing it also stops what still runs there.
+		recovered, resumeErr := resumeDarwinRotation(action, uid)
+		if resumeErr != nil || !recovered {
+			return errors.Join(err, resumeErr)
+		}
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(action, 10*time.Second)
 	defer cancel()
 	return bootoutDarwinJob(ctx, uid)
 }
