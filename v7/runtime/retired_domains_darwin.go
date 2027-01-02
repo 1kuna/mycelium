@@ -71,11 +71,18 @@ func pruneDarwinAccount(ctx context.Context, uid uint32) error {
 	if err := checkDarwinLocalJobRecord(ctx, id, name, darwinStagingGID); err != nil {
 		return err
 	}
-	if err := bootoutDarwinResolvedUID(ctx, uid, name); err != nil {
+	// Bootout can instantiate a missing domain while resolving its target.
+	present, err := darwinRetiredDomainPresent(ctx, id)
+	if err != nil {
 		return err
 	}
-	if err := confirmDarwinDomainEnded(ctx, id); err != nil {
-		return err
+	if present {
+		if err := bootoutDarwinResolvedUID(ctx, uid, name); err != nil {
+			return err
+		}
+		if present, err := darwinRetiredDomainPresent(ctx, id); err != nil || present {
+			return errors.Join(errors.New("retired macOS job domain still in use or its exit could not be confirmed"), err)
+		}
 	}
 	if err := checkDarwinRetiredProcesses(uid); err != nil {
 		return err
@@ -98,21 +105,21 @@ func bootoutDarwinResolvedUID(ctx context.Context, uid uint32, name string) erro
 }
 
 // Printing an individual target can activate it. Read the system's list instead.
-func confirmDarwinDomainEnded(ctx context.Context, id string) error {
+func darwinRetiredDomainPresent(ctx context.Context, id string) (bool, error) {
 	out, err := darwinDirectoryCommand(ctx, "/bin/launchctl", "print", "system").Output()
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, subdomains, ok := strings.Cut(string(out), "subdomains = {\n")
 	if ok {
 		for raw := range strings.SplitSeq(subdomains, "\n") {
 			switch strings.TrimSpace(raw) {
 			case "user/" + id, "gui/" + id:
-				return errors.New("retired macOS job domain is still in use")
+				return false, errors.New("retired macOS job domain is still in use")
 			case "}":
-				return nil
+				return false, nil
 			}
 		}
 	}
-	return errors.New("launchctl did not list macOS subdomains")
+	return false, errors.New("launchctl did not list macOS subdomains")
 }
