@@ -51,11 +51,12 @@ type darwinRetiredAccount struct {
 // Record a replacement before importing its account. Keep retired UIDs even
 // after the OS removes their last files so the allocator never releases them.
 type darwinRotationLedger struct {
-	Next    uint32
-	Sweep   uint64 `json:",omitempty"`
-	Fault   string `json:",omitempty"`
-	Pending *darwinRetiredAccount
-	Retired []darwinRetiredAccount
+	Next               uint32
+	Sweep              uint64 `json:",omitempty"`
+	Fault              string `json:",omitempty"`
+	KeptRecordsIndexed bool   `json:",omitempty"`
+	Pending            *darwinRetiredAccount
+	Retired            []darwinRetiredAccount
 }
 
 func (r *Runner) DarwinJobRetirement() contract.DarwinJobRetirement {
@@ -149,6 +150,19 @@ func withDarwinRotation(ctx context.Context, fn func(*darwinRotationLedger) erro
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if !ledger.KeptRecordsIndexed {
+		if len(ledger.Retired) > 0 {
+			if err := ledger.indexKeptAccounts(ctx); err != nil {
+				return err
+			}
+			ledger.Sweep++
+			if err := errors.Join(ledger.save(), writeDarwinRotationStatus(ledger.status())); err != nil {
+				return err
+			}
+		} else {
+			ledger.KeptRecordsIndexed = true
+		}
 	}
 	return fn(&ledger)
 }

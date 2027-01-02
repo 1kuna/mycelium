@@ -17,6 +17,33 @@ const (
 	darwinRetiredAccountLimit = 256
 )
 
+// An older helper can rewrite the ledger without the expiry fields. Discover
+// the locked records it left behind once, then persist the recovered index.
+func (ledger *darwinRotationLedger) indexKeptAccounts(ctx context.Context) error {
+	out, err := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-list", "/Users", "UniqueID").Output()
+	if err != nil {
+		return fmt.Errorf("find locked macOS retirement records: %w", err)
+	}
+	present := make(map[uint32]bool)
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == darwinRetiredName(fields[1]) {
+			if uid, err := parseDarwinJobUID(fields[1]); err == nil {
+				present[uid] = true
+			}
+		}
+	}
+	until := time.Now().Add(darwinRetiredAccountGrace).Unix()
+	for i := range ledger.Retired {
+		account := &ledger.Retired[i]
+		if present[account.UID] && account.ResolveUntil == 0 {
+			account.ResolveUntil = until
+		}
+	}
+	ledger.KeptRecordsIndexed = true
+	return nil
+}
+
 func (ledger *darwinRotationLedger) keptAccounts() int {
 	count := 0
 	for _, account := range ledger.Retired {

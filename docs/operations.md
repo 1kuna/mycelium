@@ -729,17 +729,19 @@ UIDs. When a volume query also stalls, it restarts CoreMediaIO's registration
 helper before clearing those domains. This check continues when the worker is idle.
 Worker uninstall and `myce dedicate --undo` remove the temporary records.
 
-When downgrading, wait for any pending rotation to finish with the current
-helper. An older helper can keep running jobs with the published roster,
-but it skips cache cleanup for any retired UID that still resolves. To
-finish that cleanup, let the current worker expire the temporary records
-before going back, or let the next upgrade pick them up again.
+Before downgrading, drain the worker and let the current helper finish any
+pending rotation. The old helper cannot finish a rotation already partway
+through renaming the account, and the slot can stay unavailable. With a
+published roster, older workers can run jobs and rotate slots. They skip
+cache cleanup for retired UIDs whose locked records still exist. When
+upgraded again, the helper discovers any records the older ledger did not
+track and gives them a fresh grace period.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops only at the 50 GB free-space floor. The inventory field
+space. Rotation also pauses at the 50 GB free-space floor. The inventory field
 `pending_cleanup` counts cache and temp folders awaiting cleanup.
 `kept_accounts` counts locked records awaiting expiration. Maintenance
 wakes when work first appears and runs about once a minute while work remains.

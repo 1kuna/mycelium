@@ -64,7 +64,10 @@ func TestDarwinRetireRecordExpiry(t *testing.T) {
 	if name != darwinRetiredName(raw) {
 		t.Fatalf("unexpected locked retirement fixture %q", name)
 	}
-	ledger.Retired[0].ResolveUntil = time.Now().Add(time.Minute).Unix()
+	// Simulate the previous helper writing a ledger without expiry fields.
+	if err := ledger.indexKeptAccounts(ctx); err != nil || ledger.keptAccounts() != 1 || !ledger.KeptRecordsIndexed {
+		t.Fatalf("could not recover the locked record after downgrade: %v", err)
+	}
 	if changed, err := ledger.pruneRetiredAccounts(ctx, nil, false); changed || err != nil {
 		t.Fatalf("unexpired retirement was touched: %v, %v", changed, err)
 	}
