@@ -490,8 +490,9 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	if in.NAS != "" && !cleanName(in.NAS) || in.ManifestFile != "" && !cleanName(in.ManifestFile) {
 		return "", 0, fail("input_staging", "invalid", "", errors.New("shared input paths are relative to the NAS root"))
 	}
-	if in.NAS != "" && s.nas == "" {
-		return "", 0, fail("input_staging", "storage_unavailable", "", errors.New("this machine has no NAS root"))
+	if in.UsesNAS() && s.nas == "" {
+		return "", 0, nameInput(contract.NASRootRequired,
+			fail("input_staging", "storage_unconfigured", "", errors.New("this machine has no NAS root")))
 	}
 	key := contract.SharedInputKey(in)
 	var build func(context.Context, string, func(uint64) error) (uint64, error)

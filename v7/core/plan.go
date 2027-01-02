@@ -669,7 +669,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
-	v.LostOverRAM, v.ResidentStage = j.LostOverRAM, pipelineResident(j)
+	v.LostOverRAM, v.ResidentStage, v.NeedsNAS = j.LostOverRAM, pipelineResident(j), s.NeedsNAS()
 	if s.WallTime != "" {
 		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
 			v.WallTime = d

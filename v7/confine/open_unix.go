@@ -28,6 +28,9 @@ func Open(dir, rel string) (*os.File, error) {
 	}
 	fd, err := openRelative(dir, rel, unix.O_NONBLOCK)
 	if err != nil {
+		if rootErr, ok := err.(*fs.PathError); ok {
+			return nil, rootErr
+		}
 		return nil, &fs.PathError{Op: "open", Path: full, Err: refusal(err)}
 	}
 	f := os.NewFile(uintptr(fd), full)
@@ -44,8 +47,11 @@ func Open(dir, rel string) (*os.File, error) {
 
 func openRelative(dir, rel string, lastFlags int) (int, error) {
 	fd, err := openat(unix.AT_FDCWD, dir, unix.O_DIRECTORY)
-	if err != nil || rel == "." {
-		return fd, err
+	if err != nil {
+		return fd, &fs.PathError{Op: "open", Path: dir, Err: refusal(err)}
+	}
+	if rel == "." {
+		return fd, nil
 	}
 	parts := strings.Split(rel, "/")
 	for i, part := range parts {

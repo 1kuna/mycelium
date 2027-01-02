@@ -24,24 +24,27 @@ func Open(dir, rel string) (*os.File, error) {
 	if !clean(rel) || strings.ContainsAny(rel, "\\:") {
 		return fail(fs.ErrInvalid)
 	}
+	failRoot := func(err error) (*os.File, error) {
+		return nil, &fs.PathError{Op: "open", Path: dir, Err: err}
+	}
 	dirName, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
-		return fail(err)
+		return failRoot(err)
 	}
 	const read = windows.FILE_GENERIC_READ
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	root, err := windows.CreateFile(dirName, read, share, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return fail(err)
+		return failRoot(err)
 	}
 	defer windows.CloseHandle(root)
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(root, &info); err != nil {
-		return fail(err)
+		return failRoot(err)
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
-		return fail(ErrNotRegular)
+		return failRoot(ErrNotRegular)
 	}
 	name, err := windows.NewNTUnicodeString(filepath.FromSlash(rel))
 	if err != nil {

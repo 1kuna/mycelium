@@ -90,7 +90,8 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	RAMProbes      bool   `json:"ram_probes,omitempty"` // worker supports enforced limits on native CPU payloads
+	NoNASRoot      bool   `json:"no_nas_root,omitempty"` // explicitly unconfigured; omitted by older workers
+	RAMProbes      bool   `json:"ram_probes,omitempty"`  // worker supports enforced limits on native CPU payloads
 	ResidentStages bool   `json:"resident_stages,omitempty"`
 	BinarySHA256   string `json:"binary_sha256,omitempty"`
 	WorkerService  string `json:"worker_service,omitempty"`
@@ -1569,6 +1570,7 @@ type JobView struct {
 	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
 	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	Needs         []string                     `json:",omitempty"` // and only where a lane has these Features
+	NeedsNAS      bool                         `json:",omitempty"`
 	SourceInParts bool                         `json:",omitempty"` // only a worker that knows parts can unpack it (Inventory.SourceParts)
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
