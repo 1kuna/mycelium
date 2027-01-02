@@ -989,10 +989,10 @@ func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) erro
 func (q *Queue) checkRequiredCapabilities(s contract.Spec, variants []contract.Variant) error {
 	checkTools := s.EffectiveClass() != "production" && s.After == nil &&
 		slices.ContainsFunc(variants, func(v contract.Variant) bool { return len(v.Tools) > 0 })
-	j := q.staticJob(s)
-	if !j.NeedsNAS && !checkTools {
+	if !checkTools && !s.NeedsNAS() {
 		return nil
 	}
+	j := q.staticJob(s)
 	j.Class = s.EffectiveClass()
 	missing, now := map[string]bool{}, q.clock.Now()
 	missingNAS := false
