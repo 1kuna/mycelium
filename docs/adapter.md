@@ -158,6 +158,10 @@ destination creates the matching device if missing. For a custom name, run
 `xcodebuild` share the set until the attempt ends. Use a single job for
 create, boot and test. Devices and their IDs do not persist across attempts.
 
+After `simctl bootstatus -b`, give a fresh simulator up to ten minutes to settle
+and start XCTest when its `launchd_sim` process tree uses at most one CPU core
+in seven consecutive samples taken five seconds apart.
+
 If XCTest reports accessibility automation error 18 on a fresh iOS 27.3
 simulator, set Boolean `AccessibilityEnabled`, `ApplicationAccessibilityEnabled`,
 and `AutomationEnabled` to true in the device's
