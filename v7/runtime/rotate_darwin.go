@@ -45,18 +45,16 @@ type darwinRetiredAccount struct {
 	Name         string          `json:",omitempty"`
 	Residue      []darwinResidue `json:",omitempty"`
 	RetryCleanup int64           `json:",omitempty"`
-	ResolveUntil int64           `json:",omitempty"`
 }
 
 // Record a replacement before importing its account. Keep retired UIDs even
 // after the OS removes their last files so the allocator never releases them.
 type darwinRotationLedger struct {
-	Next               uint32
-	Sweep              uint64 `json:",omitempty"`
-	Fault              string `json:",omitempty"`
-	KeptRecordsIndexed bool   `json:",omitempty"`
-	Pending            *darwinRetiredAccount
-	Retired            []darwinRetiredAccount
+	Next    uint32
+	Sweep   uint64 `json:",omitempty"`
+	Fault   string `json:",omitempty"`
+	Pending *darwinRetiredAccount
+	Retired []darwinRetiredAccount
 }
 
 func (r *Runner) DarwinJobRetirement() contract.DarwinJobRetirement {
@@ -84,9 +82,6 @@ func readDarwinRetirementStatus(path string) contract.DarwinJobRetirement {
 func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 	status := contract.DarwinJobRetirement{Retired: len(ledger.Retired), Fault: ledger.Fault}
 	for _, account := range ledger.Retired {
-		if account.ResolveUntil != 0 {
-			status.KeptAccounts++
-		}
 		for _, residue := range account.Residue {
 			if residue.Name == "C" || residue.Name == "T" {
 				status.PendingCleanup++
@@ -151,19 +146,6 @@ func withDarwinRotation(ctx context.Context, fn func(*darwinRotationLedger) erro
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if !ledger.KeptRecordsIndexed {
-		if len(ledger.Retired) > 0 {
-			if err := ledger.indexKeptAccounts(ctx); err != nil {
-				return err
-			}
-			ledger.Sweep++
-			if err := errors.Join(ledger.save(), writeDarwinRotationStatus(ledger.status())); err != nil {
-				return err
-			}
-		} else {
-			ledger.KeptRecordsIndexed = true
-		}
-	}
 	return fn(&ledger)
 }
 
@@ -191,9 +173,10 @@ func maintainDarwinRotations(ctx context.Context) error {
 	batch.cleanPublicTemp(publicTemp, roster)
 	stopTemp()
 	reap, stopReap := context.WithTimeout(sweep, 8*time.Second)
-	pruned, pruneErr := batch.pruneRetiredAccounts(reap, roster, false)
+	pruneAttempted, pruneErr := batch.pruneRetiredAccounts(reap, roster, darwinRetiredAccountLimit)
 	stopReap()
-	if !batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue) && !pruned {
+	cleanup := batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
+	if !cleanup && !pruneAttempted {
 		return errors.Join(pruneErr, batch.repairRetiredAudio(ctx))
 	}
 	saveErr := withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
@@ -269,9 +252,6 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 				return errors.New("another macOS job rotation needs recovery")
 			}
 			return ledger.publishReplacement(ctx)
-		}
-		if ledger.keptAccounts() >= darwinRetiredAccountLimit {
-			return ledger.block("macOS job rotation is waiting for expired accounts to be removed")
 		}
 		u, err := darwinJobAccount(uid)
 		if err != nil {
@@ -392,7 +372,6 @@ func (ledger *darwinRotationLedger) recordPublishedReplacement() error {
 	// will verify the retired UID and use the durable audit to reopen its folders.
 	old := *ledger.Pending
 	old.Name, old.Replacement = "", 0
-	old.ResolveUntil = time.Now().Add(darwinRetiredAccountGrace).Unix()
 	ledger.Retired = append(ledger.Retired, old)
 	ledger.Pending = nil
 	ledger.Fault = ""
@@ -503,6 +482,10 @@ func verifyDarwinRetiredUID(uid uint32) error {
 	} else if !errors.As(err, new(user.UnknownUserIdError)) {
 		return err
 	}
+	return checkDarwinRetiredProcesses(uid)
+}
+
+func checkDarwinRetiredProcesses(uid uint32) error {
 	// A process can have a different effective and real UID.
 	if pids, err := listPids(procUIDOnly, uid); err != nil || len(pids) != 0 {
 		return errors.Join(errors.New("retired macOS UID still in use"), err)
@@ -762,15 +745,19 @@ func retireDarwinAccount(ctx context.Context, uid uint32) error {
 	case name == "":
 		// An older helper may have deleted this UID before publishing.
 		return darwinJobIdle(uid)
-	case name == retired:
-		return checkDarwinLocalJobRecord(ctx, id, retired, darwinStagingGID)
-	case !strings.HasPrefix(name, "_myce_job_"):
+	case name != retired && !strings.HasPrefix(name, "_myce_job_"):
 		return errors.New("local account differs from the managed macOS job UID")
 	}
-	if err := darwinJobIdle(uid); err != nil {
+	if err := checkDarwinRetiredProcesses(uid); err != nil {
 		if stopErr := bootoutDarwinJob(ctx, uid); stopErr != nil {
 			return errors.Join(err, stopErr)
 		}
+		if err := checkDarwinRetiredProcesses(uid); err != nil {
+			return err
+		}
+	}
+	if name == retired {
+		return checkDarwinLocalJobRecord(ctx, id, retired, darwinStagingGID)
 	}
 	record := "/Users/" + name
 	// Keep the UID resolvable for late requests by macOS system daemons.

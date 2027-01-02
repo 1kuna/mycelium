@@ -317,6 +317,8 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 	if same, err := sameFile(m.Binary, Helper); err == nil && !same {
 		if err := installSigned(ctx, m.Binary); err == nil {
 			return syscall.Exec(Helper, os.Args, os.Environ())
+		} else {
+			findings = append(findings, Finding{Name: "job helper update", State: Failed, Detail: err.Error()})
 		}
 	}
 	uid, err := run(ctx, "/usr/bin/id", "-u", m.User)
@@ -803,7 +805,12 @@ func installSigned(ctx context.Context, source string) error {
 	if _, err := run(ctx, next, Command, "supported"); err != nil {
 		return err
 	}
-	return os.Rename(next, Helper)
+	cmd := command(ctx, "/bin/bash", "-s", "--", "--publish-verified-helper", next)
+	cmd.Stdin = bytes.NewReader(jobPool)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("replace macOS job helper: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
 }
 
 // restartWhenIdle restarts for settings that need it: hold new work, let

@@ -194,7 +194,6 @@ type DarwinRepair struct {
 // remains in their protected storage. Free disk already includes its use.
 type DarwinJobRetirement struct {
 	PendingCleanup    int                     `json:"pending_cleanup,omitempty"`
-	KeptAccounts      int                     `json:"kept_accounts,omitempty"`
 	Retired           int                     `json:"retired"`
 	KnownBytes        uint64                  `json:"known_bytes"`
 	Unmeasured        int                     `json:"unmeasured"`

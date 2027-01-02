@@ -673,10 +673,9 @@ from an administrator session with access to the macOS scheduler policy files:
 sudo -n v7/machine/macos-job-pool.sh --refresh-helper RELEASE_BINARY
 ```
 
-The installer denies scheduling for two alternating account names per slot
-and any replacement already staged by an older helper. It leaves the roster
-and leases in place. The LaunchAgent's helper uses that installed policy
-without opening the scheduler files during rotation.
+The installer denies scheduling for two alternating account names per slot.
+It preserves the roster and leases. The LaunchAgent's helper uses that
+installed policy without opening the scheduler files during rotation.
 
 A worker can check in while it retries removal of a released attempt tree.
 If the worker account lacks permission to remove slot-owned descendants, the
@@ -718,24 +717,25 @@ change on reboot.
 
 The helper removes the old account from the job group and renames it. The
 locked record keeps the UID resolvable for late macOS service requests.
-After 30 minutes, maintenance removes the record once its launchd domain
-and processes are gone. A Mac keeps at most 256 of these records. If all
-256 are still needed, other workers can take new jobs until maintenance
-frees a slot. The retired UIDs themselves are never reused.
+Maintenance keeps the newest 256 locked records. It removes older records
+once their launchd domains and processes are gone. Busy or failed deletions
+can put the count over 256 until maintenance catches up. Deletion failures
+do not block slot rotation. If Directory Service cannot delete records at
+all, the count grows with retirements until service recovers or the existing
+disk or UID limits stop rotation. Retired UIDs are never reused.
 
-macOS can still recreate a domain after the record expires. Account
-maintenance clears orphaned domains belonging to this worker's retired
-UIDs. When a volume query also stalls, it restarts CoreMediaIO's registration
-helper before clearing those domains. This check continues when the worker is idle.
-Worker uninstall and `myce dedicate --undo` remove the temporary records.
+macOS can still recreate a domain after the record is deleted. Account
+maintenance clears orphaned domains belonging to this worker's retired UIDs.
+If a volume query still stalls afterwards, it restarts CoreMediaIO's registration
+helper once during that pass. This check continues when the worker is idle.
+Worker uninstall and `myce dedicate --undo` remove the locked retired records.
 
-Before downgrading, drain the worker and let the current helper finish any
-pending rotation. The old helper cannot finish a rotation already partway
-through renaming the account, and the slot can stay unavailable. With a
-published roster, older workers can run jobs and rotate slots. They skip
-cache cleanup for retired UIDs whose locked records still exist. When
-upgraded again, the helper discovers any records the older ledger did not
-track and gives them a fresh grace period.
+To downgrade, drain the worker and run the current installer script with the
+older verified release binary. The script refuses to swap helpers during a
+pending rotation. Let the current helper finish it and rerun the installer.
+With a published roster, older workers can rotate slots and defer cache cleanup
+for retired UIDs that still resolve. The newer helper reads the locked records
+from Directory Service when it comes back.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
@@ -743,8 +743,8 @@ reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
 space. Rotation also pauses at the 50 GB free-space floor. The inventory field
 `pending_cleanup` counts cache and temp folders awaiting cleanup.
-`kept_accounts` counts locked records awaiting expiration. Maintenance
-wakes when work first appears and runs about once a minute while work remains.
+Maintenance wakes when work first appears. It checks for orphaned domains
+and excess locked records at least every five minutes while the worker is idle.
 It visits the largest measured folders first in bounded passes outside the
 rotation lock. Busy accounts and unfinished passes retry after two minutes.
 Protected residue from a completed pass retries hourly. Empty system-pinned

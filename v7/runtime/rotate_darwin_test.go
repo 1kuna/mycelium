@@ -16,70 +16,61 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestDarwinLaunchDomainsListsOnlyManagedSubdomains(t *testing.T) {
-	out := "system = {\n\tservices = {\n\t\tuser/1073741825\n\t}\n\tsubdomains = {\n" +
-		"\t\tuser/501\n\t\tuser/1073741826\n\t\tgui/1073741827\n\t}\n}\n"
-	got, err := parseDarwinLaunchDomains(out)
-	if err != nil || len(got) != 2 || !got[1073741826] || !got[1073741827] {
-		t.Fatalf("managed launchd domains = %v, %v", got, err)
+func TestDarwinRetiredRecordsKeepNewestAndContinueAfterFailure(t *testing.T) {
+	ledger := darwinRotationLedger{}
+	present := make(map[uint32]bool)
+	for i := range darwinRetiredAccountLimit + 3 {
+		uid := uint32(1<<30 + i)
+		ledger.Retired = append(ledger.Retired, darwinRetiredAccount{UID: uid})
+		present[uid] = true
 	}
-	if _, err := parseDarwinLaunchDomains("system = {\n}"); err == nil {
-		t.Fatal("treated an unfamiliar launchctl response as an empty domain list")
+	want := []uint32{1 << 30, 1<<30 + 1, 1<<30 + 2}
+	candidates := ledger.retiredPruneCandidates(present, nil, darwinRetiredAccountLimit)
+	if !slices.Equal(candidates, want) {
+		t.Fatalf("prune candidates = %v, want %v", candidates, want)
+	}
+	stuck := errors.New("record busy")
+	var removed []uint32
+	err := pruneDarwinRecords(t.Context(), candidates, 0, func(_ context.Context, uid uint32) error {
+		if uid == candidates[0] {
+			return stuck
+		}
+		removed = append(removed, uid)
+		return nil
+	})
+	if !errors.Is(err, stuck) || !slices.Equal(removed, want[1:]) {
+		t.Fatalf("removed %v, error %v", removed, err)
 	}
 }
 
-// Run as root against a fixture retired by TestDarwinRetirementKeepsUIDResolvable.
-// The "late" phase runs after a request recreates the deleted account's domain.
-func TestDarwinRetireRecordExpiry(t *testing.T) {
-	raw := os.Getenv("MYCE_TEST_EXPIRY_UID")
-	if raw == "" || os.Geteuid() != 0 {
-		t.Skip("requires a disposable macOS job account")
+func TestDarwinRetiredPurgeReadsReplacementRoster(t *testing.T) {
+	roster := []uint32{1}
+	got, err := readDarwinPurgeRoster(true, func() error {
+		roster = []uint32{2}
+		return nil
+	}, func() ([]uint32, error) { return roster, nil })
+	if err != nil || !slices.Equal(got, []uint32{2}) {
+		t.Fatalf("purge read roster %v: %v", got, err)
 	}
-	uid, err := parseDarwinJobUID(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	name, err := lookupDarwinLocalUID(ctx, uid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: uid}}}
-	if os.Getenv("MYCE_TEST_EXPIRY_PHASE") == "late" {
-		if name != "" {
-			t.Fatal("late phase requires a deleted fixture")
+}
+
+func TestDarwinAudioRestartsOnlyAfterTimeout(t *testing.T) {
+	for _, stall := range []bool{false, true} {
+		restarts := 0
+		err := probeDarwinAudio(t.Context(), 250*time.Millisecond, func(ctx context.Context) error {
+			if stall {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			time.Sleep(25 * time.Millisecond)
+			return nil
+		}, func() error {
+			restarts++
+			return nil
+		})
+		if err != nil || (restarts == 1) != stall {
+			t.Fatalf("stall %t: %d restarts, %v", stall, restarts, err)
 		}
-		if got, err := ledger.orphanedDomains(ctx); err != nil || !slices.Equal(got, []uint32{uid}) {
-			t.Fatalf("orphaned fixture domains = %v, %v", got, err)
-		}
-		if err := ledger.repairRetiredAudio(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := darwinLaunchDomains(ctx); err != nil || got[uid] {
-			t.Fatalf("late fixture domain survived maintenance: %v, %v", got[uid], err)
-		}
-		return
-	}
-	if name != darwinRetiredName(raw) {
-		t.Fatalf("unexpected locked retirement fixture %q", name)
-	}
-	// Simulate the previous helper writing a ledger without expiry fields.
-	if err := ledger.indexKeptAccounts(ctx); err != nil || ledger.keptAccounts() != 1 || !ledger.KeptRecordsIndexed {
-		t.Fatalf("could not recover the locked record after downgrade: %v", err)
-	}
-	if changed, err := ledger.pruneRetiredAccounts(ctx, nil, false); changed || err != nil {
-		t.Fatalf("unexpired retirement was touched: %v, %v", changed, err)
-	}
-	ledger.Retired[0].ResolveUntil = time.Now().Add(-time.Minute).Unix()
-	if changed, err := ledger.pruneRetiredAccounts(ctx, []uint32{uid}, false); changed || err != nil {
-		t.Fatalf("an expired UID on the active roster was touched: %v, %v", changed, err)
-	}
-	if changed, err := ledger.pruneRetiredAccounts(ctx, nil, false); !changed || err != nil || ledger.keptAccounts() != 0 {
-		t.Fatalf("expired retirement was kept: %v, %v", changed, err)
-	}
-	if got, err := darwinLaunchDomains(ctx); err != nil || got[uid] {
-		t.Fatalf("domain survived fixture expiration: %v, %v", got[uid], err)
 	}
 }
 
@@ -96,8 +87,24 @@ func TestDarwinRetirementKeepsUIDResolvable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
+	phase := os.Getenv("MYCE_TEST_RETIRE_PHASE")
+	if phase == "prune" || phase == "late" {
+		ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: uid}}}
+		if phase == "late" {
+			err = ledger.repairRetiredAudio(ctx)
+		} else {
+			_, err = ledger.pruneRetiredAccounts(ctx, nil, 0)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := darwinLaunchDomains(ctx); err != nil || got[uid] {
+			t.Fatalf("fixture domain remains: %v, %v", got[uid], err)
+		}
+		return
+	}
 	name, err := lookupDarwinLocalUID(ctx, uid)
 	if err != nil {
 		t.Fatal(err)

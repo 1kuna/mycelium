@@ -5,24 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/user"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const (
-	darwinRetiredAccountGrace = 30 * time.Minute
-	darwinRetiredAccountLimit = 256
-)
+const darwinRetiredAccountLimit = 256
 
-// An older helper can rewrite the ledger without the expiry fields. Discover
-// the locked records it left behind once, then persist the recovered index.
-func (ledger *darwinRotationLedger) indexKeptAccounts(ctx context.Context) error {
+func darwinLockedRecords(ctx context.Context) (map[uint32]bool, error) {
 	out, err := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-list", "/Users", "UniqueID").Output()
 	if err != nil {
-		return fmt.Errorf("find locked macOS retirement records: %w", err)
+		return nil, fmt.Errorf("list macOS retirement records: %w", err)
 	}
 	present := make(map[uint32]bool)
 	for line := range strings.SplitSeq(string(out), "\n") {
@@ -33,96 +27,80 @@ func (ledger *darwinRotationLedger) indexKeptAccounts(ctx context.Context) error
 			}
 		}
 	}
-	until := time.Now().Add(darwinRetiredAccountGrace).Unix()
-	for i := range ledger.Retired {
-		account := &ledger.Retired[i]
-		if present[account.UID] && account.ResolveUntil == 0 {
-			account.ResolveUntil = until
-		}
-	}
-	ledger.KeptRecordsIndexed = true
-	return nil
+	return present, nil
 }
 
-func (ledger *darwinRotationLedger) keptAccounts() int {
-	count := 0
-	for _, account := range ledger.Retired {
-		if account.ResolveUntil != 0 {
-			count++
-		}
-	}
-	return count
-}
-
-func (ledger *darwinRotationLedger) pruneRetiredAccounts(ctx context.Context, roster []uint32, all bool) (bool, error) {
-	now := time.Now().Unix()
-	var changed bool
-	var failures error
-	for i := range ledger.Retired {
-		if ctx.Err() != nil {
-			break
-		}
-		account := &ledger.Retired[i]
-		if account.ResolveUntil == 0 || (!all && account.ResolveUntil > now) || slices.Contains(roster, account.UID) ||
-			ledger.Pending != nil && (account.UID == ledger.Pending.UID || account.UID == ledger.Pending.Replacement) {
-			continue
-		}
-		removed, err := pruneDarwinAccount(ctx, account.UID)
-		if removed {
-			account.ResolveUntil = 0
-			changed = true
-		}
-		if ctx.Err() == nil {
-			failures = errors.Join(failures, err)
-		}
-	}
-	if all && ledger.keptAccounts() != 0 {
-		failures = errors.Join(failures, errors.New("some retired macOS job accounts are still in use"))
-	}
-	return changed, failures
-}
-
-func pruneDarwinAccount(ctx context.Context, uid uint32) (bool, error) {
-	name, err := lookupDarwinLocalUID(ctx, uid)
-	if err != nil || name == "" {
-		return err == nil, err
-	}
-	id := strconv.FormatUint(uint64(uid), 10)
-	if name != darwinRetiredName(id) {
-		return false, errors.New("retired macOS UID belongs to another account")
-	}
-	if err := checkDarwinLocalJobRecord(ctx, id, name, darwinStagingGID); err != nil {
-		return false, err
-	}
-	domains, err := darwinLaunchDomains(ctx)
+func (ledger *darwinRotationLedger) pruneRetiredAccounts(ctx context.Context, roster []uint32, limit int) (bool, error) {
+	present, err := darwinLockedRecords(ctx)
 	if err != nil {
 		return false, err
 	}
-	if domains[uid] {
-		// Let launchd finish with the account while its UID still resolves.
-		if checkDarwinJobServices(uid) != nil {
-			return false, nil
-		}
-		if err := bootoutDarwinJob(ctx, uid); err != nil {
-			return false, err
-		}
-		domains, err = darwinLaunchDomains(ctx)
-		if err != nil {
-			return false, err
-		}
-	}
-	if domains[uid] || verifyDarwinRetiredUID(uid) != nil {
+	candidates := ledger.retiredPruneCandidates(present, roster, limit)
+	if len(candidates) == 0 {
 		return false, nil
 	}
-	cmd := darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-delete", "/Users/"+name)
-	if err := cmd.Run(); err != nil {
-		return false, fmt.Errorf("delete expired macOS job record: %w", err)
+	return true, pruneDarwinRecords(ctx, candidates, ledger.Sweep, pruneDarwinAccount)
+}
+
+func (ledger *darwinRotationLedger) retiredPruneCandidates(present map[uint32]bool, roster []uint32, limit int) []uint32 {
+	var ordered []uint32
+	for _, account := range ledger.Retired {
+		uid := account.UID
+		if present[uid] && !slices.Contains(roster, uid) &&
+			(ledger.Pending == nil || (uid != ledger.Pending.UID && uid != ledger.Pending.Replacement)) {
+			ordered = append(ordered, uid)
+		}
 	}
-	left, err := lookupDarwinLocalUID(ctx, uid)
-	if err != nil || left != "" {
-		return false, errors.Join(errors.New("could not confirm expired macOS record deletion"), err)
+	return ordered[:max(0, len(ordered)-limit)]
+}
+
+// Every record gets its own budget. Rotate the start of bounded passes so
+// even several stuck records cannot repeatedly consume the whole pass.
+func pruneDarwinRecords(ctx context.Context, uids []uint32, sweep uint64, prune func(context.Context, uint32) error) error {
+	var failures error
+	start := int(sweep % uint64(len(uids)))
+	for i := range uids {
+		if ctx.Err() != nil {
+			return errors.Join(failures, ctx.Err())
+		}
+		uid := uids[(start+i)%len(uids)]
+		record, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := prune(record, uid)
+		cancel()
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("prune retired macOS job UID %d: %w", uid, err))
+		}
 	}
-	return true, nil
+	return failures
+}
+
+func pruneDarwinAccount(ctx context.Context, uid uint32) error {
+	name, err := lookupDarwinLocalUID(ctx, uid)
+	if err != nil || name == "" {
+		return err
+	}
+	id := strconv.FormatUint(uint64(uid), 10)
+	if name != darwinRetiredName(id) {
+		return errors.New("retired macOS UID belongs to another account")
+	}
+	if err := checkDarwinLocalJobRecord(ctx, id, name, darwinStagingGID); err != nil {
+		return err
+	}
+	// Stop launchd services while their UID still resolves.
+	if err := bootoutDarwinJob(ctx, uid); err != nil {
+		return err
+	}
+	domains, err := darwinLaunchDomains(ctx)
+	if err != nil {
+		return err
+	}
+	if domains[uid] {
+		return errors.New("retired macOS job domain is still in use")
+	}
+	if err := checkDarwinRetiredProcesses(uid); err != nil {
+		return err
+	}
+	return darwinDirectoryCommand(ctx, "/usr/bin/dscl", "/Local/Default", "-delete", "/Users/"+name).Run()
 }
 
 // Printing an individual user target can create it. The system listing
@@ -157,79 +135,78 @@ func parseDarwinLaunchDomains(out string) (map[uint32]bool, error) {
 	return nil, errors.New("launchctl did not list macOS subdomains")
 }
 
-func (ledger *darwinRotationLedger) orphanedDomains(ctx context.Context) ([]uint32, error) {
+func (ledger *darwinRotationLedger) clearOrphanedDomains(ctx context.Context) (bool, error) {
 	domains, err := darwinLaunchDomains(ctx)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	var orphaned []uint32
+	var cleared []uint32
+	var failures error
 	for _, account := range ledger.Retired {
 		uid := account.UID
 		if !domains[uid] {
 			continue
 		}
-		if _, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); errors.As(err, new(user.UnknownUserIdError)) &&
-			verifyDarwinRetiredUID(uid) == nil {
-			orphaned = append(orphaned, uid)
+		// Query the search path so a UID reassigned outside the local node
+		// is also excluded. A failed query is not evidence of a missing user.
+		out, err := darwinDirectoryCommand(ctx, "/usr/bin/dscacheutil", "-q", "user", "-a", "uid", strconv.FormatUint(uint64(uid), 10)).Output()
+		if err != nil {
+			failures = errors.Join(failures, err)
+			continue
 		}
+		if len(out) != 0 {
+			continue
+		}
+		if err = checkDarwinRetiredProcesses(uid); err == nil {
+			err = bootoutDarwinDomain(ctx, uid)
+		}
+		if err != nil {
+			failures = errors.Join(failures, err)
+			continue
+		}
+		cleared = append(cleared, uid)
 	}
-	return orphaned, nil
+	if len(cleared) == 0 || failures != nil {
+		return false, failures
+	}
+	remaining, err := darwinLaunchDomains(ctx)
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(cleared, func(uid uint32) bool { return remaining[uid] }) {
+		return false, errors.New("retired macOS job domain reappeared during audio recovery")
+	}
+	return true, nil
 }
 
-// A late Apple request can recreate a domain even after a quiet check and
-// deletion. Recover only when the sound query stalled and the ledger proves
-// that Mycelium retired an account whose domain now has no owner.
 func (ledger *darwinRotationLedger) repairRetiredAudio(ctx context.Context) error {
 	if len(ledger.Retired) == 0 {
 		return nil
 	}
-	orphaned, err := ledger.orphanedDomains(ctx)
-	if err != nil || len(orphaned) == 0 {
+	clear, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cleared, err := ledger.clearOrphanedDomains(clear)
+	cancel()
+	if err != nil || !cleared {
 		return err
 	}
-	for attempt := 0; attempt < 3; attempt++ {
-		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
-		probeErr := darwinDirectoryCommand(probe, "/usr/bin/osascript", "-e", "get volume settings").Run()
-		timedOut := probe.Err() == context.DeadlineExceeded
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !timedOut {
-			// These domains cannot host a valid account even when audio is
-			// still responsive. Clear them before another request uses one.
-			return errors.Join(probeErr, bootoutDarwinOrphans(ctx, orphaned))
-		}
-		if attempt == 2 {
-			break
-		}
-		orphaned, err = ledger.orphanedDomains(ctx)
-		if err != nil {
-			return err
-		}
-		if len(orphaned) == 0 {
-			break
-		}
-		const service = "system/com.apple.cmio.registerassistantservice"
-		killErr := darwinDirectoryCommand(ctx, "/bin/launchctl", "kill", "SIGKILL", service).Run()
-		if err := errors.Join(killErr, bootoutDarwinOrphans(ctx, orphaned)); err != nil {
-			return fmt.Errorf("recover macOS audio after job retirement: %w", err)
-		}
-	}
-	return errors.New("macOS audio still stalls after clearing retired job domains")
+	return probeDarwinAudio(ctx, 12*time.Second,
+		func(probe context.Context) error {
+			return darwinDirectoryCommand(probe, "/usr/bin/osascript", "-e", "get volume settings").Run()
+		},
+		func() error {
+			const service = "system/com.apple.cmio.registerassistantservice"
+			return darwinDirectoryCommand(ctx, "/bin/launchctl", "kill", "SIGKILL", service).Run()
+		})
 }
 
-func bootoutDarwinOrphans(ctx context.Context, uids []uint32) error {
-	var result error
-	for _, uid := range uids {
-		// Recheck after the audio probe. A directory administrator could
-		// have assigned the UID while the probe was waiting.
-		if _, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); errors.As(err, new(user.UnknownUserIdError)) &&
-			verifyDarwinRetiredUID(uid) == nil {
-			result = errors.Join(result, bootoutDarwinDomain(ctx, uid))
-		}
+func probeDarwinAudio(ctx context.Context, timeout time.Duration, query func(context.Context) error, restart func() error) error {
+	probe, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := query(probe)
+	if err != nil && probe.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		return restart()
 	}
-	return result
+	return err
 }
 
 // PurgeDarwinRetiredAccounts removes locked retirement records when their
@@ -241,22 +218,26 @@ func PurgeDarwinRetiredAccounts(ctx context.Context) error {
 		return err
 	}
 	return withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
-		roster, err := readDarwinRoster(darwinRoster)
+		roster, err := readDarwinPurgeRoster(ledger.Pending != nil, func() error {
+			return ledger.publishReplacement(ctx)
+		}, func() ([]uint32, error) {
+			return readDarwinRoster(darwinRoster)
+		})
 		if err != nil {
 			return err
 		}
-		if ledger.Pending != nil {
-			if err := ledger.publishReplacement(ctx); err != nil {
-				return err
-			}
-		}
-		changed, err := ledger.pruneRetiredAccounts(ctx, roster, true)
-		if !changed {
-			return err
-		}
-		ledger.Sweep++
-		return errors.Join(err, ledger.save(), writeDarwinRotationStatus(ledger.status()))
+		_, err = ledger.pruneRetiredAccounts(ctx, roster, 0)
+		return err
 	})
+}
+
+func readDarwinPurgeRoster(pending bool, publish func() error, read func() ([]uint32, error)) ([]uint32, error) {
+	if pending {
+		if err := publish(); err != nil {
+			return nil, err
+		}
+	}
+	return read()
 }
 
 func (*Runner) RemoveDarwinRetiredAccounts() error {
@@ -264,10 +245,14 @@ func (*Runner) RemoveDarwinRetiredAccounts() error {
 		return nil
 	}
 	err := darwinJobHelperAction("purge-retired", 1<<30)
-	if err != nil && strings.HasSuffix(err.Error(), "invalid Darwin job process action") &&
-		readDarwinRetirementStatus(darwinRotationStatusPath).KeptAccounts == 0 {
-		// Earlier helpers never create temporary retirement records.
-		return nil
+	if err != nil && strings.HasSuffix(err.Error(), "invalid Darwin job process action") {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		records, readErr := darwinLockedRecords(ctx)
+		if readErr == nil && len(records) == 0 {
+			return nil
+		}
+		return errors.Join(errors.New("refresh the macOS job helper before removing retained accounts"), readErr)
 	}
 	return err
 }

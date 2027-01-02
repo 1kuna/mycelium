@@ -14,6 +14,30 @@ verify_release() {
     /usr/bin/codesign --verify --strict "-R=$requirement" "$1"
 }
 
+# Hold the same flock as the Go rotation helper across the check and rename.
+publish_verified_helper() {
+    /usr/bin/perl -MJSON::PP -MFcntl=:flock,:DEFAULT -e '
+        my ($support, $helper) = @ARGV;
+        my $ledger = "$support/job-retirements";
+        sysopen(my $lock, "$ledger.lock", O_RDWR | O_CREAT, 0600) or die "open rotation lock: $!\n";
+        flock($lock, LOCK_EX | LOCK_NB) or die "macOS job rotation is running. Drain the worker and retry with its current helper.\n";
+        if (-e $ledger) {
+            open(my $fh, "<", $ledger) or die "read macOS job rotation: $!\n";
+            local $/;
+            my $state = decode_json(<$fh>);
+            die "macOS job rotation is pending. Drain the worker and let its current helper finish the rotation before replacing it.\n"
+                if defined $state->{Pending};
+        }
+        rename($helper, "$support/job-helper") or die "publish macOS job helper: $!\n";
+    ' "$support" "$1"
+}
+
+if [[ "$#" -eq 2 && "$1" == --publish-verified-helper ]]; then
+    verify_release "$2"
+    publish_verified_helper "$2"
+    exit 0
+fi
+
 # Keep the host's existing scheduler permissions for every other user.
 deny_scheduled_work() {
     local kind=$1 name=$2 allow="/var/at/$1.allow" deny="/var/at/$1.deny" status
@@ -44,8 +68,11 @@ deny_scheduled_work() {
 # Pre-deny two alternating names per roster position from the administrator's
 # installer. The root helper reads only this list during rotations.
 provision_scheduler_policy() (
-    local slots=$1 policy name slot suffix pending uid
+    local slots=$1 policy name slot suffix
     [[ "$slots" =~ ^[1-9][0-9]*$ ]] || fail "invalid scheduler policy slot count"
+    if [[ -e "$support/job-retirements" && "$(/usr/bin/plutil -type Pending "$support/job-retirements")" != '(any)' ]]; then
+        fail "macOS job rotation is pending. Drain the worker and let its current helper finish the rotation before replacing it."
+    fi
     policy=$(/usr/bin/mktemp "$support/.job-scheduler-policy.XXXXXX")
     trap '/bin/rm -f -- "$policy"' EXIT
     for ((slot=1; slot<=slots; slot++)); do
@@ -53,19 +80,6 @@ provision_scheduler_policy() (
             printf '_myce_job_rotate_%s_%s\n' "$slot" "$suffix" >> "$policy"
         done
     done
-    if [[ -e "$support/job-retirements" ]]; then
-        pending=$(/usr/bin/plutil -type Pending "$support/job-retirements")
-        if [[ "$pending" == dictionary ]]; then
-            # A pending transaction from an earlier helper may have already
-            # imported a UID-derived name that it must keep on retry.
-            uid=$(/usr/bin/plutil -extract Pending.Replacement raw "$support/job-retirements")
-            [[ "$uid" =~ ^[0-9]{10}$ && "$uid" -ge 1073741824 && "$uid" -lt 2147483648 ]] ||
-                fail "invalid pending job UID"
-            printf '_myce_job_slot_%s\n' "$uid" >> "$policy"
-        elif [[ "$pending" != '(any)' ]]; then
-            fail "invalid pending job rotation"
-        fi
-    fi
     while IFS= read -r name; do
         [[ ! -e "/var/at/tabs/$name" ]] || fail "$name still has a crontab"
         deny_scheduled_work cron "$name"
@@ -89,7 +103,7 @@ if [[ "$#" -eq 2 && "$1" == --refresh-helper ]]; then
     /usr/bin/install -o root -g wheel -m 0755 "$2" "$helper"
     verify_release "$helper"
     provision_scheduler_policy "$(/usr/bin/wc -l < "$roster" | /usr/bin/tr -d '[:space:]')"
-    /bin/mv -f "$helper" "$support/job-helper"
+    publish_verified_helper "$helper"
     exit 0
 fi
 
@@ -169,7 +183,7 @@ provision_scheduler_policy "$slots"
 /usr/bin/install -d -o "$worker" -g wheel -m 0700 "$support/job-leases"
 /usr/sbin/chown root:wheel "$staged"
 /bin/chmod 0644 "$staged"
-/bin/mv -f "$helper" "$support/job-helper"
+publish_verified_helper "$helper"
 # An installed helper can rotate a slot while a repeat install is running.
 # Never replace that roster with the older snapshot used above for validation.
 if ! $existing_roster; then
